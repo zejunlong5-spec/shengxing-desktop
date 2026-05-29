@@ -1,8 +1,15 @@
-# Day2 设计思路文档
+# Day2 设计思路文档（修订版）
 
 > 范围：前端从零搭建到"语音添加事件"跑通
 > 前置条件：Day1 后端全部 API 已可用（curl 验证通过）
-> 产出：上午 — 页面可用、手动增删改查完成；下午 — 语音添加事件端到端跑通
+> 产出：上午 — 页面可用、手动增删改查完成；下午 — 语音四种意图（add/query/delete/update）端到端跑通
+>
+> **修订说明（相对原 Day2 草稿）**
+> - 适配 Day1 的嵌套 ParseResult 结构（`{intent, add, query, delete, update, ...}`）
+> - 对接 Day1 的语音识别响应（`action` 三分支 + `confidence` + `warning`）
+> - 删除原"后端 Whisper 适配"章节（Day1 已用三层降级链 + 预校验替代）
+> - 新增 `RecognitionConfirm` 组件，处理低置信度需用户确认的场景
+> - 补全 `update` 意图的语音流水线（Day1 后端已支持，无需推迟）
 
 ---
 
@@ -30,24 +37,28 @@ moment 已停止维护且体积 200KB+。date-fns 是函数式 API，写日历�
 ```
 src/
 ├── api/
-│   └── index.js          # Axios 实例 + 所有请求函数
+│   └── index.js              # Axios 实例 + 所有请求函数
 ├── composables/
-│   ├── useCalendar.js    # 日历格子计算逻辑
-│   └── useRecorder.js    # 录音逻辑（下午实现）
+│   ├── useCalendar.js        # 日历格子计算逻辑
+│   ├── useRecorder.js        # 录音逻辑（下午实现）
+│   └── useVoicePipeline.js   # 语音结果处理流水线（下午实现）
 ├── stores/
-│   └── calendar.js       # Pinia 全局状态
+│   └── calendar.js           # Pinia 全局状态
 ├── components/
-│   ├── CalendarGrid.vue  # 月历网格
-│   ├── EventList.vue     # 事件列表
-│   ├── EventForm.vue     # 添加/编辑弹窗
-│   └── VoiceButton.vue   # 语音按钮（下午实现）
-├── App.vue               # 根布局
-└── main.js               # 入口
+│   ├── CalendarGrid.vue      # 月历网格
+│   ├── EventList.vue         # 事件列表
+│   ├── EventForm.vue         # 添加/编辑弹窗
+│   ├── RecognitionConfirm.vue # [新增] 低置信度识别文本确认框
+│   └── VoiceButton.vue       # 语音按钮（下午实现）
+├── App.vue                   # 根布局
+└── main.js                   # 入口
 ```
 
 **为什么这么拆？**
 
-原方案只提了"月历组件 + 事件列表 + 语音按钮"三块，但没有分离逻辑层和视图层。`composables/` 下放纯逻辑（日历计算、录音控制），`components/` 下放纯视图。好处是 `useCalendar.js` 可以在任何组件中复用，不和 CalendarGrid 的 DOM 结构耦合。
+原方案只提了"月历组件 + 事件列表 + 语音按钮"三块，但没有分离逻辑层和视图层。`composables/` 下放纯逻辑（日历计算、录音控制、语音流水线），`components/` 下放纯视图。好处是 `useCalendar.js` 可以在任何组件中复用，不和 CalendarGrid 的 DOM 结构耦合。
+
+`RecognitionConfirm.vue` 是新增组件，专门处理 Day1 后端返回的 `action: "confirm_required"` 场景——识别出文字但置信度偏低时，弹一个可编辑的文本框让用户确认或修改再继续。
 
 #### 1.3 入口配置
 
@@ -119,8 +130,10 @@ http.interceptors.response.use(
     return res.data  // 直接返回 { status, message, data }
   },
   (err) => {
-    // 网络错误 / 后端 4xx 5xx
-    const msg = err.response?.data?.detail?.message || '网络异常，请稍后重试'
+    // 网络错误 / 后端 4xx 5xx（HTTPException detail）
+    const msg = err.response?.data?.detail?.message
+             || err.response?.data?.message
+             || '网络异常，请稍后重试'
     ElMessage.error(msg)
     return Promise.reject(err)
   }
@@ -148,13 +161,24 @@ export const updateEvent = (id, data) =>
 export const deleteEvent = (id) =>
   http.delete(`/events/${id}`)
 
-/** 搜索事件 */
+/** 搜索事件（按关键词，可选附加日期） */
 export const searchEvents = (keyword, date) =>
   http.get('/events', { params: { keyword, date } })
 
 // ---- 语音接口（下午用） ----
 
-/** 上传音频 → 识别文字 */
+/**
+ * 上传音频 → 识别文字
+ *
+ * 响应 data 字段（Day1 RecognizeResponse）：
+ *   text          string  识别文本（可能为空字符串）
+ *   confidence    number  置信度 0–1
+ *   model_used    string  small / base / tiny / none
+ *   fallback_used boolean 是否触发了模型降级
+ *   warning       string? 需展示给用户的提示（如"置信度偏低"）
+ *   action        string  proceed | confirm_required | manual_input
+ *   intent        string? 仅 action=proceed 时有值（粗判意图）
+ */
 export const recognizeVoice = (audioBlob) => {
   const form = new FormData()
   form.append('file', audioBlob, 'recording.webm')
@@ -164,14 +188,32 @@ export const recognizeVoice = (audioBlob) => {
   })
 }
 
-/** 文字 → 意图 + 时间 + 标题 */
+/**
+ * 文字 → 结构化意图
+ *
+ * 响应 data 字段（Day1 ParseResult）：
+ *   intent     "add" | "query" | "delete" | "update"
+ *   add        { date, time, title, description }     仅 intent=add 时非空
+ *   query      { start_date, end_date, keyword }      仅 intent=query 时非空
+ *   delete     { date, keyword }                       仅 intent=delete 时非空
+ *   update     { search_date, keyword, new_date, new_time, new_title }
+ *   confidence number  0–1
+ *   ambiguity  string? 歧义说明（如"未指定具体年份"）
+ *   method     "llm" | "fallback"
+ *
+ * 注意：后端嵌套结构，前端要根据 intent 取对应子对象。
+ */
 export const parseVoiceText = (text) =>
   http.post('/voice/parse', { text })
 ```
 
 **为什么 `recognizeVoice` 超时设 30 秒？**
 
-Whisper base 模型在 CPU 上处理 10 秒音频约需 5-15 秒（取决于机器性能）。加上录音上传时间，10 秒超时不够用。30 秒覆盖绝大多数场景，如果真超了说明机器跑不动，该提示用户换手动输入。
+Whisper small/base 模型在 CPU 上处理 10 秒音频约需 5-15 秒（取决于机器性能）。Day1 用了三层降级链，最坏情况要跑三个模型，加上录音上传时间，10 秒超时不够用。30 秒覆盖绝大多数场景，如果真超了说明机器跑不动，该提示用户换手动输入。
+
+**为什么把后端返回的字段都列在注释里？**
+
+前端代码会反复用到 `res.data.action`、`res.data.add.title` 这种深层字段。在调用处写注释来回查文档很慢，集中在 `api/index.js` 一处，IDE 跳转过来就能看到字段说明，对开发体验影响很大。
 
 ---
 
@@ -180,6 +222,8 @@ Whisper base 模型在 CPU 上处理 10 秒音频约需 5-15 秒（取决于机�
 #### 3.1 为什么需要全局状态
 
 日历和事件列表共享"当前选中日期"和"当前日期的事件列表"。语音按钮的状态（录音中/处理中/播报中）需要全局可见，因为录音时日历要禁止点击、事件列表要禁止操作。
+
+此外，识别确认弹窗（低置信度场景）需要在 VoiceButton 触发、在另一个组件 RecognitionConfirm 中渲染——典型的跨组件状态。
 
 如果不用 Pinia，这些数据只能通过 props/emit 层层传递，App.vue 会变成"状态中转站"，很快失控。
 
@@ -209,6 +253,11 @@ export const useCalendarStore = defineStore('calendar', {
     voiceState: 'idle',     // idle | recording | processing | speaking
     formVisible: false,     // 添加/编辑弹窗
     editingEvent: null,     // 正在编辑的事件（null 表示新建）
+    voicePrefill: null,     // 语音预填数据（供 EventForm 读取后清空）
+
+    // ---- 语音识别确认（Day1 action=confirm_required 时用） ----
+    confirmVisible: false,
+    pendingRecognition: null,  // { text, confidence, warning }
   }),
 
   getters: {
@@ -230,7 +279,7 @@ export const useCalendarStore = defineStore('calendar', {
 
     /** 语音相关操作是否应该禁用 UI */
     isBusy(state) {
-      return state.voiceState !== 'idle'
+      return state.voiceState !== 'idle' || state.confirmVisible
     },
   },
 
@@ -305,6 +354,7 @@ export const useCalendarStore = defineStore('calendar', {
 
     openCreateForm(date = null) {
       this.editingEvent = null
+      this.voicePrefill = null
       this.formVisible = true
       // 如果从日历格子点击进来，预填日期
       if (date) this.selectedDate = date
@@ -312,12 +362,29 @@ export const useCalendarStore = defineStore('calendar', {
 
     openEditForm(event) {
       this.editingEvent = { ...event }  // 浅拷贝，避免修改时污染列表
+      this.voicePrefill = null
+      this.formVisible = true
+    },
+
+    /** 语音添加：用解析得到的字段预填 EventForm */
+    openVoiceForm(prefill) {
+      this.editingEvent = null
+      this.voicePrefill = prefill
+      this.selectedDate = prefill.event_date
+      this.formVisible = true
+    },
+
+    /** 语音修改：以编辑模式打开 EventForm，并预填新值 */
+    openVoiceUpdateForm(event, newFields) {
+      this.editingEvent = { ...event, ...newFields }
+      this.voicePrefill = null
       this.formVisible = true
     },
 
     closeForm() {
       this.formVisible = false
       this.editingEvent = null
+      this.voicePrefill = null
     },
 
     // ---- 语音状态 ----
@@ -325,9 +392,25 @@ export const useCalendarStore = defineStore('calendar', {
     setVoiceState(state) {
       this.voiceState = state
     },
+
+    /** 弹出识别文本确认框（action=confirm_required） */
+    openRecognitionConfirm(recognition) {
+      this.pendingRecognition = recognition
+      this.confirmVisible = true
+    },
+
+    closeRecognitionConfirm() {
+      this.confirmVisible = false
+      this.pendingRecognition = null
+    },
   },
 })
 ```
+
+**为什么 `voicePrefill` 和 `editingEvent` 都放 store 而不是用事件传递？**
+
+EventForm 是被 App.vue 挂载的，触发预填的代码可能在 VoiceButton 内或 useVoicePipeline 内——这是典型的"远房组件通信"，跨好几层。Pinia 把状态拍平后，任意位置都能 `store.openVoiceForm(...)`，调用方完全不需要知道 EventForm 在哪儿。
+
 
 ---
 
@@ -769,7 +852,10 @@ async function handleDelete(id) {
 
 #### 6.1 设计决策
 
-同一个弹窗处理"新建"和"编辑"两种场景。区分方式：`store.editingEvent` 为 null 就是新建，否则是编辑。
+同一个弹窗处理"新建"、"编辑"、"语音预填"三种场景。区分方式：
+- `store.editingEvent` 非 null → 编辑模式
+- `store.voicePrefill` 非 null → 语音预填新建
+- 都为 null → 默认新建
 
 表单校验放在前端做一次（即时反馈），后端 Pydantic 再做一次（安全保障）。两层校验规则一致。
 
@@ -779,11 +865,22 @@ async function handleDelete(id) {
 <template>
   <el-dialog
     :model-value="store.formVisible"
-    :title="isEdit ? '编辑事件' : '添加事件'"
+    :title="dialogTitle"
     width="420px"
     @close="store.closeForm"
     :close-on-click-modal="false"
   >
+    <!-- 语音预填来源提示 -->
+    <el-alert
+      v-if="store.voicePrefill"
+      type="info"
+      :closable="false"
+      show-icon
+      style="margin-bottom: 12px"
+    >
+      已根据语音内容预填，请确认后保存
+    </el-alert>
+
     <el-form
       ref="formRef"
       :model="form"
@@ -867,6 +964,11 @@ const titleInput = ref(null)
 const submitting = ref(false)
 
 const isEdit = computed(() => store.editingEvent !== null)
+const dialogTitle = computed(() => {
+  if (isEdit.value) return '编辑事件'
+  if (store.voicePrefill) return '确认语音添加'
+  return '添加事件'
+})
 
 // 表单数据
 const form = ref(getDefaultForm())
@@ -882,11 +984,16 @@ function getDefaultForm() {
   }
 }
 
-// 弹窗打开时：新建用默认值，编辑用已有数据
+// 弹窗打开时：按优先级填充表单
+// 1. editingEvent → 编辑模式
+// 2. voicePrefill → 语音预填
+// 3. 默认值
 watch(() => store.formVisible, async (visible) => {
   if (visible) {
     if (store.editingEvent) {
       form.value = { ...store.editingEvent }
+    } else if (store.voicePrefill) {
+      form.value = { ...store.voicePrefill }
     } else {
       form.value = getDefaultForm()
     }
@@ -936,6 +1043,10 @@ async function handleSubmit() {
 </script>
 ```
 
+**为什么去掉了原 Day2 中通过 `store._voicePrefill` 临时下划线字段传值的写法？**
+
+下划线开头的属性表示"私有"，但放在 Pinia state 之外（直接挂在 store 实例上）破坏了响应式追踪，且容易在 DevTools 里看漏。改成正式的 `voicePrefill` state 字段，访问方式一致、可追踪、可在 DevTools 中查看。
+
 ---
 
 ### 七、根布局
@@ -970,6 +1081,7 @@ async function handleSubmit() {
     </main>
 
     <EventForm />
+    <RecognitionConfirm />
   </div>
 </template>
 
@@ -979,6 +1091,7 @@ import { useCalendarStore } from '@/stores/calendar'
 import CalendarGrid from '@/components/CalendarGrid.vue'
 import EventList from '@/components/EventList.vue'
 import EventForm from '@/components/EventForm.vue'
+import RecognitionConfirm from '@/components/RecognitionConfirm.vue'
 import VoiceButton from '@/components/VoiceButton.vue'
 
 const store = useCalendarStore()
@@ -1062,7 +1175,12 @@ body {
 
 ---
 
-## 下午（4h）：前端录音 + 后端 Whisper + 语音链路
+## 下午（4h）：前端录音 + 与 Day1 后端对接 + 语音四意图链路
+
+> **关键变化（相对原 Day2 草稿）**：
+> 删除"后端 Whisper 适配"章节——Day1 已用三层降级链 (`small→base→tiny`) +
+> `voice_validator` 预校验 + `_calc_confidence` 置信度评分取代了简单的单模型加载。
+> 本节专注前端如何对接 Day1 已经实现的 `/voice/recognize` 和 `/voice/parse` 两个接口。
 
 ### 八、录音模块
 
@@ -1074,15 +1192,24 @@ body {
 - Chromium 和 Firefox 都原生支持，不需要 polyfill
 - Opus 编码压缩率高，10 秒录音约 30-50KB，上传快
 - Whisper 通过 ffmpeg 处理输入，支持 webm/opus
+- Day1 的 `voice_validator.py` 已在 `FORMAT_MAP` 中显式声明支持 `audio/webm`
 
 **不用 WAV 的原因：** WAV 是无压缩格式，10 秒 16kHz 单声道约 320KB，上传慢且没必要——Whisper 内部会重采样到 16kHz mono，上传前压缩过的 webm 解码后质量完全够用。
+
+**与 Day1 voice_validator 的契约：**
+
+| 维度 | Day1 阈值 | 前端配合 |
+|------|----------|---------|
+| 最短时长 | 300 ms | 前端 < 0.3 秒不提交（双层保险） |
+| 最长时长 | 60 秒 | 前端 15 秒自动停止 |
+| 静音检测 | < -50dBFS 的非静音段需 ≥ 250ms | 前端无需关心 |
+| 格式 | webm/ogg/wav/mp4/m4a/mp3/flac | 前端用 webm |
 
 #### 8.2 实现
 
 ```javascript
 // composables/useRecorder.js
 
-import { ref } from 'vue'
 import { useCalendarStore } from '@/stores/calendar'
 import { recognizeVoice } from '@/api'
 import { ElMessage } from 'element-plus'
@@ -1091,11 +1218,14 @@ import { ElMessage } from 'element-plus'
  * 录音组合式逻辑。
  *
  * 对外暴露：
- *   startRecording() - 开始录音
- *   stopRecording()  - 停止录音并返回识别结果
- *   cancelRecording() - 取消录音（不提交）
+ *   startRecording()   - 开始录音
+ *   stopRecording()    - 停止录音并返回完整识别结果（含 action 等）
+ *   cancelRecording()  - 取消录音（不提交）
  *
- * 不直接操作 DOM，不依赖特定组件，可以在任何地方使用。
+ * 重要变化（相对原 Day2 草稿）：
+ *   stopRecording 返回的是 Day1 RecognizeResponse 全量字段，
+ *   而不是只挑 {text, intent}。原因是上层 VoiceButton 需要
+ *   根据 action（proceed/confirm_required/manual_input）走不同分支。
  */
 export function useRecorder() {
   const store = useCalendarStore()
@@ -1106,7 +1236,7 @@ export function useRecorder() {
 
   // 录音时长限制
   let maxDurationTimer = null
-  const MAX_DURATION = 15_000  // 15 秒
+  const MAX_DURATION = 15_000  // 15 秒，留 45 秒给 Day1 voice_validator 的上限
 
   async function startRecording() {
     // 状态守卫：防止重复触发
@@ -1160,10 +1290,15 @@ export function useRecorder() {
 
   function stopRecording() {
     /**
-     * 返回 Promise<{text, intent} | null>
+     * 返回 Promise<RecognizeResponse | null>
      *
-     * 流程：停止录音 → 合成 Blob → 上传后端 → 返回识别结果
-     * 如果识别失败或为空，返回 null
+     * 流程：停止录音 → 合成 Blob → 上传后端 → 返回完整识别结果
+     *
+     * 返回值是 Day1 后端的完整字段：
+     *   { text, confidence, model_used, fallback_used,
+     *     warning, action, intent }
+     *
+     * 如果上传失败或录音异常，返回 null（让上层决定 UI 提示）。
      */
     return new Promise((resolve) => {
       if (!mediaRecorder || store.voiceState !== 'recording') {
@@ -1178,7 +1313,7 @@ export function useRecorder() {
 
         const blob = new Blob(chunks, { type: mediaRecorder.mimeType })
 
-        // 过滤过短录音（< 0.3秒 大概率是误触）
+        // 过滤过短录音（< 0.3秒 大概率是误触，与 Day1 voice_validator 一致）
         if (blob.size < 1000) {
           store.setVoiceState('idle')
           resolve(null)
@@ -1189,17 +1324,9 @@ export function useRecorder() {
 
         try {
           const res = await recognizeVoice(blob)
-          const { text, intent } = res.data
-
-          if (!text) {
-            ElMessage.info('没有听到您说什么，请再试一次')
-            store.setVoiceState('idle')
-            resolve(null)
-            return
-          }
-
-          resolve({ text, intent })
-          // 注意：不在这里设 idle，由调用方决定后续流程
+          // 整个 data 透传给上层，不在这里挑字段
+          resolve(res.data)
+          // 注意：不在这里切 idle，由调用方根据 action 决定后续流程
         } catch {
           store.setVoiceState('idle')
           resolve(null)
@@ -1234,8 +1361,9 @@ export function useRecorder() {
   function getSupportedMimeType() {
     /**
      * 浏览器兼容性处理。
-     * Chrome 支持 webm/opus，Firefox 支持 webm/opus，
+     * Chrome/Firefox 支持 webm/opus，
      * Safari 17+ 支持 webm，旧 Safari 只能用 mp4/aac。
+     * 这四种格式都在 Day1 voice_validator 的 FORMAT_MAP 中。
      */
     const types = [
       'audio/webm;codecs=opus',
@@ -1254,18 +1382,141 @@ export function useRecorder() {
 
 **关键设计点：**
 
-`stopRecording` 返回 Promise 而非触发事件。调用方可以 `const result = await stopRecording()`，控制后续流程更直观。如果用事件，VoiceButton 要监听事件再分发，多一层间接。
+`stopRecording` 返回的是 Day1 后端原始响应（`RecognizeResponse`），而非简化的 `{text, intent}`。这是相对原 Day2 草稿的核心改动——只有拿到 `action`、`confidence`、`warning` 这些字段，上层 VoiceButton 才能正确分流到"直接处理 / 弹确认框 / 提示手动输入"三条路径。
 
 `cancelRecording` 独立于 `stopRecording`。用户按住后滑走（移动端常见交互）应该取消而不是提交。
 
 ---
 
-### 九、语音按钮组件
+### 九、识别文本确认组件（新增）
 
-#### 9.1 状态机设计
+#### 9.1 为什么需要这个组件
+
+Day1 后端返回的 `action` 有三种：
+
+| action | 触发条件 | 前端处理 |
+|--------|---------|---------|
+| `proceed` | confidence ≥ 0.65 | 直接进入解析+处理流水线 |
+| `confirm_required` | 0.40 ≤ confidence < 0.65 | **弹文本框让用户确认/修改** |
+| `manual_input` | confidence < 0.40 或识别失败 | 提示用户手动输入 |
+
+原 Day2 草稿完全没有处理 `confirm_required` 这条路径。但 Day1 的置信度评分综合了 Whisper 的 `avg_logprob` 和 `no_speech_prob`，在嘈杂环境或方言场景下 0.40-0.65 区间命中率不低，必须有兜底 UI。
+
+#### 9.2 实现
+
+```vue
+<!-- components/RecognitionConfirm.vue -->
+
+<template>
+  <el-dialog
+    :model-value="store.confirmVisible"
+    title="确认识别内容"
+    width="420px"
+    @close="onCancel"
+    :close-on-click-modal="false"
+  >
+    <!--
+      置信度偏低时显示警告条。
+      Day1 warning 字段在 confidence < 0.65 时会带文本提示。
+    -->
+    <el-alert
+      v-if="warning"
+      :title="warning"
+      type="warning"
+      :closable="false"
+      show-icon
+      style="margin-bottom: 12px"
+    />
+
+    <p class="confirm-hint">请确认或修改下方文本，再继续：</p>
+
+    <el-input
+      v-model="editedText"
+      type="textarea"
+      :rows="3"
+      maxlength="500"
+      show-word-limit
+      ref="textInput"
+    />
+
+    <div class="confirm-meta" v-if="confidence !== null">
+      识别置信度：{{ (confidence * 100).toFixed(0) }}%
+    </div>
+
+    <template #footer>
+      <el-button @click="onCancel">取消</el-button>
+      <el-button type="primary" @click="onConfirm" :disabled="!editedText.trim()">
+        确认并继续
+      </el-button>
+    </template>
+  </el-dialog>
+</template>
+
+<script setup>
+import { ref, computed, watch, nextTick } from 'vue'
+import { useCalendarStore } from '@/stores/calendar'
+import { useVoicePipeline } from '@/composables/useVoicePipeline'
+
+const store = useCalendarStore()
+const { handleVoiceText } = useVoicePipeline()
+
+const textInput = ref(null)
+const editedText = ref('')
+
+const warning = computed(() => store.pendingRecognition?.warning)
+const confidence = computed(() => store.pendingRecognition?.confidence ?? null)
+
+// 弹窗打开时填入待确认文本，并自动聚焦
+watch(() => store.confirmVisible, async (visible) => {
+  if (visible) {
+    editedText.value = store.pendingRecognition?.text || ''
+    await nextTick()
+    textInput.value?.focus()
+  }
+})
+
+function onCancel() {
+  store.closeRecognitionConfirm()
+  store.setVoiceState('idle')
+}
+
+async function onConfirm() {
+  const text = editedText.value.trim()
+  if (!text) return
+  store.closeRecognitionConfirm()
+  // 用户确认后的文本进入正常流水线
+  await handleVoiceText(text)
+  store.setVoiceState('idle')
+}
+</script>
+
+<style scoped>
+.confirm-hint {
+  margin: 0 0 8px;
+  font-size: 14px;
+  color: #606266;
+}
+.confirm-meta {
+  margin-top: 8px;
+  font-size: 12px;
+  color: #909399;
+  text-align: right;
+}
+</style>
+```
+
+**为什么不让用户在确认框里直接选择意图（add/query/delete）？**
+
+意图判断是 `/voice/parse` 的工作（LLM 主路径），前端只负责"把对的文本送过去"。让用户选意图反而违背了语音交互"少操作"的初衷——用户的负担应该是"文本对不对"这一个判断，不是"对了之后又要点一次按钮"。
+
+---
+
+### 十、语音按钮组件
+
+#### 10.1 状态机设计
 
 ```
-                ┌──── 异常/超时(10s) ────┐
+                ┌──── 异常/超时(15s) ────┐
                 ▼                         │
             ┌────────┐   按下   ┌───────────┐
             │  idle  │ ───────→ │ recording │
@@ -1274,13 +1525,13 @@ export function useRecorder() {
                 │                     ▼
             ┌────────┐  完成   ┌──────────────┐
             │speaking│ ◀───── │  processing  │
-            └────────┘         └──────────────┘
-                │                     │
-                │ 播完                │ 失败
-                ▼                     ▼
-            ┌────────┐          ┌────────┐
-            │  idle  │          │  idle  │
-            └────────┘          └────────┘
+            └────────┘         └──────┬───────┘
+                │                     │ 按 action 分发
+                │ 播完          ┌─────┼───────────┐
+                ▼               ▼     ▼           ▼
+            ┌────────┐    proceed  confirm   manual
+            │  idle  │     →pipe   →弹窗     →提示
+            └────────┘
 ```
 
 每个状态对应不同 UI：
@@ -1292,7 +1543,7 @@ export function useRecorder() {
 | processing | 旋转加载 | "识别中…" | 全部禁用 |
 | speaking | 声波动画 | "播报中…" | 全部禁用 |
 
-#### 9.2 实现
+#### 10.2 实现
 
 ```vue
 <!-- components/VoiceButton.vue -->
@@ -1348,13 +1599,14 @@ export function useRecorder() {
 <script setup>
 import { computed } from 'vue'
 import { Loading } from '@element-plus/icons-vue'
+import { ElMessage } from 'element-plus'
 import { useCalendarStore } from '@/stores/calendar'
 import { useRecorder } from '@/composables/useRecorder'
 import { useVoicePipeline } from '@/composables/useVoicePipeline'
 
 const store = useCalendarStore()
 const { startRecording, stopRecording, cancelRecording } = useRecorder()
-const { handleVoiceResult } = useVoicePipeline()
+const { handleVoiceText } = useVoicePipeline()
 
 const hintText = computed(() => {
   const map = {
@@ -1380,12 +1632,14 @@ async function onPointerUp() {
   if (!pointerActive) return
   pointerActive = false
 
-  const result = await stopRecording()
-  if (result) {
-    // 交给语音流水线处理（解析 → 确认 → 创建/查询/删除）
-    await handleVoiceResult(result)
+  const recognition = await stopRecording()
+  if (!recognition) {
+    // 录音失败或为空，stopRecording 内部已切回 idle
+    return
   }
-  store.setVoiceState('idle')
+
+  // 按 Day1 action 分发
+  await dispatchByAction(recognition)
 }
 
 function onPointerLeave() {
@@ -1397,6 +1651,35 @@ function onPointerLeave() {
     pointerActive = false
     cancelRecording()
   }
+}
+
+/**
+ * 根据 Day1 后端返回的 action 分流：
+ *   proceed          → 直接进入解析+处理流水线
+ *   confirm_required → 弹文本框让用户确认
+ *   manual_input     → 提示用户手动输入
+ */
+async function dispatchByAction(rec) {
+  const { text, action, warning } = rec
+
+  if (action === 'manual_input' || !text) {
+    ElMessage.warning(warning || '没有听清，请手动输入或重新录制')
+    store.setVoiceState('idle')
+    return
+  }
+
+  if (action === 'confirm_required') {
+    // 交给 RecognitionConfirm 组件处理
+    store.openRecognitionConfirm(rec)
+    // 注意：保持 voiceState=processing 直到用户确认或取消
+    // （RecognitionConfirm 的回调会切回 idle）
+    return
+  }
+
+  // action === 'proceed'
+  if (warning) ElMessage.info(warning)  // 偶尔置信度刚过线时也给提示
+  await handleVoiceText(text)
+  store.setVoiceState('idle')
 }
 </script>
 
@@ -1499,159 +1782,208 @@ function onPointerLeave() {
 </style>
 ```
 
+**为什么把 dispatchByAction 留在 VoiceButton 而非 useVoicePipeline？**
+
+`action` 是识别层的概念，`useVoicePipeline` 是处理"已识别+已确认的文本"的逻辑，二者职责清晰。按 action 选择"直接处理 / 弹确认框 / 提示用户" 这个决策依赖 UI 组件（要打开弹窗、显示 toast），放在按钮组件里更直观。
+
+
 ---
 
-### 十、语音处理流水线
+### 十一、语音处理流水线
 
-#### 10.1 为什么要独立成模块
+#### 11.1 为什么要独立成模块
 
-语音按钮只负责"录音 → 拿到 {text, intent}"，后续的"解析时间 → 操作事件 → 播报反馈"是业务逻辑，不应该塞在按钮组件里。
+语音按钮只负责"录音 → 拿到识别结果 → 按 action 分流"，后续的"解析意图 → 操作事件 → 反馈"是业务逻辑，不应该塞在按钮组件里。
+
+RecognitionConfirm 组件在用户确认低置信度文本后，也要走同一套处理逻辑——独立成 composable 才能复用。
 
 独立成 `useVoicePipeline` 后：
-- VoiceButton 保持简单（录音 + 状态展示）
-- 流水线逻辑可以被其他入口复用（比如以后加文字输入框）
+- VoiceButton 保持简单（录音 + action 分流）
+- 流水线逻辑可以被其他入口复用（VoiceButton 直通 / RecognitionConfirm 确认后 / 未来的文字输入框）
 - 每个意图的处理逻辑可以独立测试
+
+#### 11.2 实现
 
 ```javascript
 // composables/useVoicePipeline.js
 
 import { useCalendarStore } from '@/stores/calendar'
 import {
-  parseVoiceText, createEvent, searchEvents, deleteEvent
+  parseVoiceText, searchEvents, deleteEvent, updateEvent
 } from '@/api'
 import { ElMessage, ElMessageBox } from 'element-plus'
 
 /**
  * 语音结果处理流水线。
  *
- * 输入：{ text: "提醒我明天下午3点开会", intent: "add" }
+ * 入口：handleVoiceText(text)
+ *   text 为已经过用户确认（或置信度足够高）的识别文本。
+ *
  * 输出：完成事件操作 + 刷新 UI
  *
- * 每种意图的完整流程：
+ * 重要变化（相对原 Day2 草稿）：
+ *   1. 适配 Day1 嵌套 ParseResult：从 parsed.add / parsed.query /
+ *      parsed.delete / parsed.update 取子对象，而非扁平字段。
+ *   2. 增加 update 意图处理（Day1 后端已支持）。
+ *   3. method 字段值为 "llm" / "fallback"（而非原草稿写错的
+ *      "dateparser/festival/composite"）。
+ *
+ * 各意图完整流程：
  *
  *   add:
- *     text → parse → 得到 {date, time, title}
+ *     text → parse → 得到 parsed.add = {date, time, title, description}
  *     → 打开预填表单 → 用户确认 → 创建事件
  *
  *   query:
- *     text → parse → 得到 {date}
- *     → 跳转日历到该日 → 加载事件列表
+ *     text → parse → 得到 parsed.query = {start_date, end_date, keyword}
+ *     → 跳转日历到该日 → 加载事件列表 → toast 提示
  *
  *   delete:
- *     text → parse → 得到 {date, title}
+ *     text → parse → 得到 parsed.delete = {date, keyword}
  *     → 搜索匹配事件 → 用户确认 → 删除
  *
  *   update:
- *     暂不实现（Day3 上午），此处只做意图提示
+ *     text → parse → 得到 parsed.update = {search_date, keyword,
+ *                                          new_date, new_time, new_title}
+ *     → 搜索原事件 → 打开编辑表单预填新值 → 用户确认 → 更新
  */
 
 export function useVoicePipeline() {
   const store = useCalendarStore()
 
-  async function handleVoiceResult({ text, intent }) {
-    // 第一步：调后端解析
+  /**
+   * 主入口：接收已确认的文本，调后端解析后按意图分发。
+   */
+  async function handleVoiceText(text) {
+    if (!text) return
+
+    // 第一步：调后端 LLM 解析（fallback 由后端内部完成）
     let parsed
     try {
       const res = await parseVoiceText(text)
-      parsed = res.data  // { intent, date, time, title, method }
+      parsed = res.data
     } catch {
-      store.setVoiceState('idle')
+      // 拦截器已弹错误提示
       return
     }
 
-    // 用后端返回的 intent（比前端初判更准，因为后端看到完整文本）
-    const finalIntent = parsed.intent
+    // method=llm 是主路径，fallback 是降级路径
+    // 降级路径置信度通常较低，给用户一个隐式提示
+    if (parsed.method === 'fallback') {
+      ElMessage.info('已使用本地解析，建议核对预填信息')
+    }
 
-    // 第二步：分发到对应处理器
-    switch (finalIntent) {
-      case 'add':
-        await handleAdd(parsed)
-        break
-      case 'query':
-        await handleQuery(parsed)
-        break
-      case 'delete':
-        await handleDelete(parsed, text)
-        break
-      case 'update':
-        ElMessage.info('语音修改功能将在后续版本支持，请手动编辑')
-        break
+    // 后端识别到的歧义（如"3号"未指定月份）
+    if (parsed.ambiguity) {
+      ElMessage.warning(parsed.ambiguity)
+    }
+
+    // 第二步：按 intent 分发到对应处理器
+    switch (parsed.intent) {
+      case 'add':    return handleAdd(parsed.add)
+      case 'query':  return handleQuery(parsed.query)
+      case 'delete': return handleDelete(parsed.delete)
+      case 'update': return handleUpdate(parsed.update)
+      default:
+        ElMessage.warning('无法识别您的意图，请换种说法')
     }
   }
 
   // ---- 添加事件 ----
-  async function handleAdd(parsed) {
+  async function handleAdd(add) {
     /**
      * 不直接创建，而是打开预填表单让用户确认。
      *
      * 为什么要确认？
-     * 语音识别和时间解析都可能出错。直接写入的话，
-     * 用户说"明天"被识别成"每天"就会创建错误事件。
-     * 确认步骤成本很低（看一眼 + 点一下），但能避免绝大多数错误。
+     * 即便 Day1 用了 LLM 解析，时间和标题仍可能有偏差
+     * （如"开会"识别为"开门"）。确认步骤成本很低
+     * （看一眼 + 点一下），但能避免绝大多数错误。
      */
-    store.editingEvent = null
-    store.selectedDate = parsed.date
-    store.formVisible = true
-
-    // 在 store 中设置预填数据，EventForm 的 watch 会读取
-    store._voicePrefill = {
-      title: parsed.title || '',
-      event_date: parsed.date,
-      event_time: parsed.time || '09:00',
-      description: '',
-      category: 'default',
-      reminder: true,
-    }
-
-    // 给用户一个来源提示
-    const methodHint = {
-      dateparser: '',
-      festival: `（识别为${parsed.title || '节日'}）`,
-      composite: '（已自动补全时间）',
-    }
-    const hint = methodHint[parsed.method] || ''
-    if (hint) ElMessage.info(hint)
-  }
-
-  // ---- 查询事件 ----
-  async function handleQuery(parsed) {
-    if (!parsed.date) {
-      ElMessage.warning('没有识别到日期，请说清楚要查哪天')
+    if (!add || !add.date) {
+      ElMessage.warning('没有识别到具体日期，请说得更清楚')
       return
     }
 
-    // 切换到该日
-    store.selectedDate = parsed.date
-    await store.fetchDayEvents(parsed.date)
+    store.openVoiceForm({
+      title: add.title || '',
+      event_date: add.date,
+      event_time: add.time || '09:00',
+      description: add.description || '',
+      category: 'default',
+      reminder: true,
+    })
+  }
+
+  // ---- 查询事件 ----
+  async function handleQuery(query) {
+    if (!query) {
+      ElMessage.warning('查询参数解析失败')
+      return
+    }
+
+    // Day1 query 字段是 start_date / end_date / keyword
+    // 优先用 start_date 作为跳转日期
+    const targetDate = query.start_date
+    if (!targetDate) {
+      // 关键词查询（无日期）
+      if (query.keyword) {
+        try {
+          const res = await searchEvents(query.keyword)
+          const list = res.data || []
+          if (list.length === 0) {
+            ElMessage.info(`没有找到包含「${query.keyword}」的事件`)
+          } else {
+            ElMessage.success(`找到 ${list.length} 个相关事件`)
+            // 跳转到第一条所在日期
+            const first = list[0]
+            store.selectedDate = first.event_date
+            const [y, m] = first.event_date.split('-')
+            store.viewYear = parseInt(y)
+            store.viewMonth = parseInt(m)
+            await store.fetchMonthEvents()
+            await store.fetchDayEvents(first.event_date)
+          }
+        } catch {
+          // 拦截器已处理
+        }
+        return
+      }
+      ElMessage.warning('没有识别到查询条件')
+      return
+    }
+
+    // 切换到该日并加载
+    await store.fetchDayEvents(targetDate)
+
+    // 日历视图也跳过去
+    const [y, m] = targetDate.split('-')
+    store.viewYear = parseInt(y)
+    store.viewMonth = parseInt(m)
+    await store.fetchMonthEvents()
 
     // 反馈
     const count = store.dayEvents.length
     if (count === 0) {
       ElMessage.info('这天没有事件')
     } else {
-      const titles = store.dayEvents.map(e => e.event_time + ' ' + e.title).join('、')
+      const titles = store.dayEvents
+        .map(e => e.event_time + ' ' + e.title).join('、')
       ElMessage.success(`共 ${count} 个事件：${titles}`)
     }
-
-    // 日历视图也跳过去
-    const [y, m] = parsed.date.split('-')
-    store.viewYear = parseInt(y)
-    store.viewMonth = parseInt(m)
-    store.fetchMonthEvents()
   }
 
   // ---- 删除事件 ----
-  async function handleDelete(parsed, originalText) {
-    if (!parsed.date) {
+  async function handleDelete(del) {
+    if (!del || !del.date) {
       ElMessage.warning('没有识别到日期')
       return
     }
 
-    // 用标题关键词搜索
-    const keyword = parsed.title || ''
+    // 用 keyword 在该日期下搜索
+    const keyword = del.keyword || ''
     let candidates = []
     try {
-      const res = await searchEvents(keyword, parsed.date)
+      const res = await searchEvents(keyword, del.date)
       candidates = res.data || []
     } catch {
       return
@@ -1673,7 +2005,7 @@ export function useVoicePipeline() {
         )
         await deleteEvent(event.id)
         ElMessage.success('已删除')
-        store.fetchDayEvents(parsed.date)
+        store.fetchDayEvents(del.date)
         store.fetchMonthEvents()
       } catch {
         // 用户点了取消
@@ -1695,172 +2027,215 @@ export function useVoicePipeline() {
       duration: 5000,
     })
     // 同时跳转到该日期，用户可以在列表中手动删除
-    store.selectedDate = parsed.date
-    store.fetchDayEvents(parsed.date)
+    store.selectedDate = del.date
+    store.fetchDayEvents(del.date)
   }
 
-  return { handleVoiceResult }
+  // ---- 修改事件 ----
+  async function handleUpdate(upd) {
+    /**
+     * Day1 update 字段：
+     *   search_date  原事件所在日期（用于搜索）
+     *   keyword      原事件关键词
+     *   new_date     新日期（可为 null）
+     *   new_time     新时间（可为 null）
+     *   new_title    新标题（可为 null）
+     *
+     * 处理策略：搜出唯一匹配 → 打开编辑表单预填新值 → 用户确认
+     * 多匹配时让用户手动选择，与删除链路一致。
+     */
+    if (!upd || !upd.search_date) {
+      ElMessage.warning('没有识别到要修改的事件日期')
+      return
+    }
+
+    let candidates = []
+    try {
+      const res = await searchEvents(upd.keyword || '', upd.search_date)
+      candidates = res.data || []
+    } catch {
+      return
+    }
+
+    if (candidates.length === 0) {
+      ElMessage.warning('没有找到匹配的事件')
+      return
+    }
+
+    if (candidates.length > 1) {
+      const listText = candidates
+        .map((e, i) => `${i + 1}. ${e.event_time} ${e.title}`)
+        .join('\n')
+      ElMessage.warning({
+        message: `找到多个匹配事件，请在列表中手动编辑：\n${listText}`,
+        duration: 5000,
+      })
+      store.selectedDate = upd.search_date
+      store.fetchDayEvents(upd.search_date)
+      return
+    }
+
+    // 唯一匹配 → 预填到编辑表单
+    const event = candidates[0]
+    const newFields = {}
+    if (upd.new_date)  newFields.event_date = upd.new_date
+    if (upd.new_time)  newFields.event_time = upd.new_time
+    if (upd.new_title) newFields.title       = upd.new_title
+
+    if (Object.keys(newFields).length === 0) {
+      ElMessage.info('没有识别到要修改的内容，已为您打开编辑窗口')
+    }
+
+    // 打开编辑表单（预填新值，原事件 id 保留以便 PUT）
+    store.openVoiceUpdateForm(event, newFields)
+  }
+
+  return { handleVoiceText }
 }
 ```
 
-#### 10.2 语音预填与 EventForm 的衔接
+**为什么 update 不像 add 那样静默写入，而是必须打开编辑表单？**
 
-EventForm 需要一个小改动，支持语音预填数据：
+修改是覆盖型操作（旧值会丢），加上 LLM 解析"把开会改到后天下午两点"时可能漏掉用户没说出来的字段（比如只改了时间但保留了原日期）。让用户在表单里看到"原值 + 新值"的对比再确认，避免误操作。EventForm 的 watch 已经把 `editingEvent` 当作完整数据源，复用现成逻辑即可。
 
-```javascript
-// EventForm.vue 的 watch 中追加：
-watch(() => store.formVisible, async (visible) => {
-  if (visible) {
-    if (store.editingEvent) {
-      form.value = { ...store.editingEvent }
-    } else if (store._voicePrefill) {
-      // 语音识别的预填数据
-      form.value = { ...store._voicePrefill }
-      store._voicePrefill = null  // 用完即清
-    } else {
-      form.value = getDefaultForm()
-    }
-    await nextTick()
-    titleInput.value?.focus()
-  }
-})
-```
+**为什么 query 在关键词查询没找到结果时不报错而是 info 提示？**
+
+"明天有什么事"返回空列表是合理结果，不是错误。`ElMessage.info` 比 `ElMessage.warning` 语气更轻，符合"询问然后告知"的对话感。
 
 ---
 
-### 十一、后端 Whisper 适配
+### 十二、与 Day1 后端的对接说明
 
-Day1 已定义了 `/api/voice/recognize` 接口，这里补充实现细节。
+> 这一节替代了原 Day2 草稿中"后端 Whisper 适配"章节。Day1 已经完整实现了
+> 三层降级链 + 预校验 + 置信度评分，前端只需正确解析响应字段即可。
 
-#### 11.1 模型加载策略
+#### 12.1 接口契约清单
 
-```python
-# voice.py
+| 方法 | 路径 | 前端调用处 | Day1 响应字段（data） |
+|------|------|----------|---------------------|
+| POST | `/api/voice/recognize` | `useRecorder.stopRecording` | text, confidence, model_used, fallback_used, warning, action, intent |
+| POST | `/api/voice/parse` | `useVoicePipeline.handleVoiceText` | intent, add, query, delete, update, confidence, ambiguity, method |
+| GET  | `/api/events?date=` | `getEventsByDate` | 事件数组 |
+| GET  | `/api/events?year=&month=` | `getEventsByMonth` | 事件数组 |
+| GET  | `/api/events?keyword=&date=` | `searchEvents` | 事件数组 |
+| POST | `/api/events` | `createEvent` | 单条事件 |
+| PUT  | `/api/events/{id}` | `updateEvent` | 单条事件 |
+| DELETE | `/api/events/{id}` | `deleteEvent` | 仅状态 |
+| GET  | `/sse/reminders` | EventSource（Day3 接入） | event: reminder |
 
-import whisper
-import tempfile
-import os
-from fastapi import UploadFile
-from loguru import logger
+#### 12.2 前端处理 Day1 action 三分支的速查
 
-_model = None
+```
+recognize 返回 → 看 action 字段：
+  proceed           → handleVoiceText(text)
+                       │
+                       └→ parse 返回 → 看 intent：
+                          add    → handleAdd(parsed.add)
+                          query  → handleQuery(parsed.query)
+                          delete → handleDelete(parsed.delete)
+                          update → handleUpdate(parsed.update)
 
-def _get_model():
-    """
-    懒加载 Whisper 模型。
+  confirm_required  → openRecognitionConfirm({text, confidence, warning})
+                       └→ 用户编辑后 → handleVoiceText(editedText)
 
-    为什么懒加载而非启动时加载？
-    Whisper base 模型约 140MB，加载需要 3-5 秒。
-    如果启动时加载，每次改代码 uvicorn 热重载都要等。
-    懒加载只在第一次语音请求时触发，开发体验更好。
-
-    生产环境可以改为 lifespan 中预加载。
-    """
-    global _model
-    if _model is None:
-        logger.info("正在加载 Whisper 模型（首次请求，约需数秒）…")
-        _model = whisper.load_model("base")
-        logger.info("Whisper 模型加载完成")
-    return _model
-
-
-async def recognize(file: UploadFile) -> str:
-    """
-    接收上传的音频文件，返回识别文本。
-
-    处理流程：
-    1. 保存到临时文件（Whisper 需要文件路径输入）
-    2. 调用 transcribe
-    3. 删除临时文件
-    4. 返回文本
-
-    关于临时文件：
-    不用内存 BytesIO 是因为 Whisper 内部调 ffmpeg 读取文件，
-    ffmpeg 需要真实的文件路径或可 seek 的文件描述符。
-    """
-    audio_bytes = await file.read()
-
-    # 保留原始扩展名，让 ffmpeg 正确识别格式
-    suffix = _guess_suffix(file.filename)
-    tmp = tempfile.NamedTemporaryFile(delete=False, suffix=suffix)
-    try:
-        tmp.write(audio_bytes)
-        tmp.close()
-
-        model = _get_model()
-        result = model.transcribe(
-            tmp.name,
-            language="zh",           # 锁定中文，加速解码
-            fp16=False,              # CPU 模式必须关闭 fp16
-            initial_prompt="这是一段中文语音日历指令。",
-            # ↑ 引导词提高中文识别准确率
-        )
-
-        text = result["text"].strip()
-        logger.info(f"识别结果: '{text}'")
-        return text
-
-    except Exception as e:
-        logger.error(f"Whisper 识别失败: {e}")
-        return ""
-
-    finally:
-        os.unlink(tmp.name)  # 清理临时文件
-
-
-def _guess_suffix(filename: str) -> str:
-    if filename and '.' in filename:
-        return '.' + filename.rsplit('.', 1)[-1]
-    return '.webm'  # 默认
+  manual_input      → ElMessage.warning(warning)，回到 idle
 ```
 
-**`initial_prompt` 的作用：**
+#### 12.3 性能预期（基于 Day1 三层降级链）
 
-Whisper 的 initial_prompt 相当于给模型一个上下文提示。设置为"中文语音日历指令"后，模型会倾向于输出中文日历相关的词汇，减少把"三点"识别成"three o'clock"的概率。这是 Whisper 官方推荐的提升特定领域准确率的技巧。
+| 场景 | 期望耗时 | 命中模型 |
+|------|---------|---------|
+| 5 秒清晰中文 | 3-6 秒 | small（一次命中） |
+| 5 秒含噪音 | 6-12 秒 | small 不达标 → base 命中 |
+| 5 秒严重失真 | 10-18 秒 | small/base 都不达标 → tiny 兜底 |
+| 首次请求 | 额外 +5-10 秒 | 三个模型首次加载 |
 
-#### 11.2 性能预估
-
-| 音频长度 | CPU 耗时（base 模型） | 内存 |
-|----------|----------------------|------|
-| 3 秒 | 1-3 秒 | ~500MB |
-| 10 秒 | 4-10 秒 | ~500MB |
-| 15 秒 | 6-15 秒 | ~500MB |
-
-如果目标机器性能不足，可以换 `tiny` 模型（体积 39MB，速度快一倍，准确率略低）。只需改一处：`whisper.load_model("tiny")`。
+`processing` 状态下前端给"识别中…"提示已足够。如果未来想做更细粒度的进度反馈，可以让 Day1 后端通过 SSE 推送"正在尝试 base 模型"——但当前 MVP 不需要。
 
 ---
 
-### 十二、端到端验证
+### 十三、端到端验证
 
-#### 12.1 语音添加事件全流程
+#### 13.1 语音添加事件全流程
 
 ```
 1. 页面加载，语音按钮显示麦克风图标，状态 idle
 2. 按住按钮 → 按钮变红脉动，提示"松开结束录音"
 3. 说"提醒我后天下午三点开会"
 4. 松开 → 按钮变灰旋转，提示"识别中…"
-5. 2-5秒后，弹出事件表单：
+5. 后端返回 action=proceed（置信度 ≥0.65）
+6. 前端调 /voice/parse → 收到 {intent:"add", add:{date:"2026-XX-XX", time:"15:00", title:"开会"}}
+7. 弹出事件表单（带"已根据语音内容预填"提示）：
      标题 = "开会"
      日期 = 后天的日期
      时间 = 15:00
      提醒 = 开启
-6. 确认 → 事件列表多一条，日历圆点更新
+8. 确认 → 事件列表多一条，日历圆点更新
 ```
 
-#### 12.2 异常场景验证
+#### 13.2 语音查询全流程
+
+```
+1. 按住语音按钮，说"明天有什么事"
+2. 松开 → 识别 → action=proceed
+3. parse 返回 {intent:"query", query:{start_date:"2026-XX-XX"}}
+4. 日历自动跳到明天，事件列表加载明天的事件
+5. toast 显示 "共 2 个事件：10:00 周会、14:30 看医生"
+```
+
+#### 13.3 语音删除全流程
+
+```
+1. 按住语音按钮，说"取消明天的开会"
+2. 识别 → parse 返回 {intent:"delete", delete:{date:"...", keyword:"开会"}}
+3. 后端搜索 → 找到 1 条匹配
+4. 弹确认框 "要删除「10:00 开会」吗？"
+5. 确认 → DELETE /api/events/{id} → 列表刷新
+```
+
+#### 13.4 语音修改全流程
+
+```
+1. 按住语音按钮，说"把明天的开会改到后天下午两点"
+2. 识别 → parse 返回 {intent:"update", update:{
+     search_date:"明天", keyword:"开会",
+     new_date:"后天", new_time:"14:00", new_title:null}}
+3. 后端搜索 → 找到 1 条匹配
+4. 弹编辑表单，预填新日期+新时间，标题保持原值
+5. 用户确认 → PUT /api/events/{id} → 列表刷新
+```
+
+#### 13.5 低置信度场景
+
+```
+1. 在嘈杂环境录音，说"提醒我明天下午三点开会"
+2. 后端返回 action=confirm_required, text="提醒我明天下午三点开汇",
+            confidence=0.52, warning="识别置信度偏低（52%），请确认结果"
+3. 弹出 RecognitionConfirm 文本框，警告条显示"识别置信度偏低"
+4. 用户把"开汇"改成"开会"
+5. 点"确认并继续" → 走正常流水线
+```
+
+#### 13.6 异常场景验证
 
 | 场景 | 预期行为 |
 |------|----------|
-| 按住 < 0.3秒松开 | 不提交，回到 idle |
+| 按住 < 0.3秒松开（< 1KB） | 不提交，回到 idle |
 | 按住滑出按钮 | 取消录音，回到 idle |
-| 说了但 Whisper 没识别出内容 | 提示"没有听到"，回到 idle |
-| 识别出文字但时间解析失败 | 提示"无法识别时间"，回到 idle |
-| 录音超过 15 秒 | 自动停止并提交 |
+| 静音录音 | Day1 voice_validator 拦截 → action=manual_input → toast 提示 |
+| 录音超过 15 秒 | 前端自动停止并提交 |
+| 录音超过 60 秒 | Day1 voice_validator 拦截 → toast "录音超过 60 秒" |
+| 识别置信度 0.40-0.65 | 弹 RecognitionConfirm，用户可编辑 |
+| 识别置信度 < 0.40 | toast 提示重录 |
+| LLM 解析超时/失败 | Day1 自动 fallback 到规则解析，前端 toast 提示 |
+| 时间字段未识别（add/delete/update） | Day1 返回 400，前端弹错误提示 |
 | 处理中点击日历 | 日历不响应（isBusy 禁用） |
 | 后端未启动 | 网络错误提示，回到 idle |
-| 第一次语音请求 | 稍慢（模型加载），后续正常 |
+| 第一次语音请求 | 稍慢（模型加载 5-10s），后续正常 |
+| update 多匹配 | toast 列出候选，跳转到日期让用户手动编辑 |
+| delete 多匹配 | toast 列出候选，跳转到日期让用户手动删除 |
 
-#### 12.3 Day2 完成标志
+#### 13.7 Day2 完成标志
 
 上午结束：
 - 页面可访问，日历和事件列表正常显示
@@ -1870,7 +2245,40 @@ Whisper 的 initial_prompt 相当于给模型一个上下文提示。设置为"�
 
 下午结束：
 - 语音按钮四状态切换正常
-- 按住录音 → 松开 → 识别 → 弹出预填表单 → 确认创建，全流程跑通
-- 语音查询能跳转到对应日期并显示事件
-- 语音删除能找到匹配事件并二次确认
+- **action=proceed 路径**：录音→识别→解析→预填表单→确认，跑通 add/query/delete/update 四种意图
+- **action=confirm_required 路径**：弹 RecognitionConfirm，用户编辑后继续流水线
+- **action=manual_input 路径**：toast 提示后回到 idle，不卡死
+- LLM 解析（method=llm）和规则降级（method=fallback）两条路径都可通过 toast 区分
 - 异常场景全部有兜底处理，不会卡死在某个状态
+- 提醒推送（SSE）保持 Day1 的实现不动，Day3 再接入前端通知
+
+---
+
+## 附录 A：与原 Day2 草稿的差异汇总
+
+| # | 类别 | 原草稿 | 修订版 | 原因 |
+|---|------|--------|--------|------|
+| 1 | API 层 | `parseVoiceText` 用扁平字段 | 嵌套 `{intent, add, query, delete, update}` | Day1 schemas.ParseResult |
+| 2 | API 层 | `recognizeVoice` 只用 `{text, intent}` | 含 `action/confidence/warning/...` 全字段 | Day1 RecognizeResponse |
+| 3 | Pinia | 用 `store._voicePrefill` 临时下划线属性 | 正式 `voicePrefill` state 字段 | 响应式 & DevTools 可见 |
+| 4 | Pinia | 无识别确认相关状态 | 新增 `confirmVisible` + `pendingRecognition` | confirm_required 场景 |
+| 5 | useRecorder | 返回 `{text, intent}` | 返回完整 RecognizeResponse | 上层需要 action 分流 |
+| 6 | VoiceButton | 录完直接进流水线 | 按 action 三分支分发 | Day1 置信度分级 |
+| 7 | 组件 | 缺失 | 新增 RecognitionConfirm | confirm_required UI |
+| 8 | useVoicePipeline | 扁平字段 + 三意图 | 嵌套字段 + 四意图（含 update） | Day1 已实现 update |
+| 9 | useVoicePipeline | method 值写为 dateparser/festival/composite | 顶层 method 只有 llm/fallback | Day1 nlp_parser 顶层字段 |
+| 10 | 后端章节 | 含完整 voice.py 实现 | 删除，改为对接说明 | Day1 已用三层降级链替代 |
+
+## 附录 B：Day3 衔接清单
+
+Day3 上午（提醒功能）需要接入：
+- SSE `/sse/reminders` 长连接：用 `EventSource` 监听
+- 前端通知：浏览器 Notification API + 应用内 toast
+- 提醒状态管理：Pinia 中新增 `reminders` 数组（最近触发的 N 条）
+
+Day3 下午（打磨）：
+- TTS 播报（前端 SpeechSynthesis 或继续后端 pyttsx3）
+- 离线缓存（IndexedDB 缓存最近 30 天事件）
+- 移动端适配优化（触屏交互、安全区）
+
+本文档涉及的所有 Day2 模块已为这些扩展预留接口（`voiceState` 已含 `speaking` 状态，Pinia 已含 `reminder` 字段读取链路）。
