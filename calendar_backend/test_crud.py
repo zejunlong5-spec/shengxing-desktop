@@ -2,9 +2,12 @@
 Day1 数据层验证脚本。
 运行方式：python test_crud.py
 """
-from db import init_db
+from db import init_db, get_db
 from crud import *
 
+# 清空旧数据，确保每次运行独立
+with get_db() as conn:
+    conn.execute("DELETE FROM events")
 init_db()
 
 # ── 添加事件 ──────────────────────────────────────────────────
