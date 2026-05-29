@@ -657,15 +657,23 @@ LLM 结构化解析器（主路径）。
 
 将用户自然语言转为 ParseResult schema 对应的结构化数据。
 失败时由调用方 fallback 到 intent.py + time_parser.py。
+
+LLM 可替换：只需换 client / model / base_url，其余文件不受影响。
+当前对接：阿里千问（DashScope，OpenAI 兼容模式）。
+如需切换到其他 LLM（如 Claude / DeepSeek / GLM），改本文件即可。
 """
 
 import json
+import os
 from datetime import datetime
 from typing import Optional
-from anthropic import Anthropic
+from openai import OpenAI
 from loguru import logger
 
-client = Anthropic()   # 自动读取 ANTHROPIC_API_KEY 环境变量
+client = OpenAI(
+    api_key=os.environ["DASHSCOPE_API_KEY"],
+    base_url="https://dashscope.aliyuncs.com/compatible-mode/v1",
+)
 
 _SYSTEM = """
 你是日历助手的 NLP 解析器，将用户指令解析为结构化 JSON。
@@ -694,7 +702,7 @@ _WEEKDAY_MAP = ["星期一","星期二","星期三","星期四","星期五","星
 
 def parse_with_llm(text: str) -> dict:
     """
-    调用 Claude API 将文本解析为结构化 dict。
+    调用千问 API 将文本解析为结构化 dict。
     返回的 dict 与 schemas.ParseResult 字段对应。
     抛出异常由调用方处理（触发 fallback）。
     """
@@ -702,14 +710,16 @@ def parse_with_llm(text: str) -> dict:
     today   = now.strftime("%Y-%m-%d")
     weekday = _WEEKDAY_MAP[now.weekday()]
 
-    resp = client.messages.create(
-        model="claude-sonnet-4-20250514",
+    resp = client.chat.completions.create(
+        model="qwen-plus",      # 可换 qwen-max / qwen-turbo
         max_tokens=512,
-        system=_SYSTEM.format(today=today, weekday=weekday),
-        messages=[{"role": "user", "content": text}]
+        messages=[
+            {"role": "system", "content": _SYSTEM.format(today=today, weekday=weekday)},
+            {"role": "user", "content": text},
+        ],
     )
 
-    raw = resp.content[0].text.strip()
+    raw = resp.choices[0].message.content.strip()
     # 去除可能的 markdown fence
     if raw.startswith("```"):
         raw = raw.split("```")[1]
@@ -1209,7 +1219,7 @@ numpy                  # 置信度计算
 # 系统依赖（需单独安装）：ffmpeg
 
 # NLP 解析
-anthropic              # LLM 主路径（需 ANTHROPIC_API_KEY 环境变量）
+openai                 # LLM 主路径（千问 DashScope，需 DASHSCOPE_API_KEY 环境变量）
 dateparser             # 时间解析 fallback
 borax                  # 节日解析 fallback
 
@@ -1235,7 +1245,7 @@ brew install ffmpeg          # macOS
 pip install -r requirements.txt
 
 # 3. 配置 API Key
-export ANTHROPIC_API_KEY=sk-ant-...
+export DASHSCOPE_API_KEY=sk-...
 
 # 4. 启动服务
 uvicorn main:app --reload --port 8000
