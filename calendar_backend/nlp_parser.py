@@ -55,7 +55,12 @@ def parse_with_llm(text: str) -> dict:
         messages=[{"role": "user", "content": text}]
     )
 
-    raw = resp.content[0].text.strip()
+    # 筛选文本块（排除 thinking block）
+    text_blocks = [b for b in resp.content if getattr(b, 'type', 'text') == 'text']
+    if not text_blocks:
+        raise RuntimeError("LLM 未返回文本内容")
+
+    raw = text_blocks[0].text.strip()
     # 去除可能的 markdown fence
     if raw.startswith("```"):
         raw = raw.split("```")[1]
