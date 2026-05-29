@@ -1,0 +1,37 @@
+# IDE directories
+.idea/
+.vscode/
+
+# Python related
+__pycache__/
+*.pyc
+*.pyo
+*.pyd
+.Python
+venv/
+env/
+
+# Environment variables
+.env
+.env.local
+
+# Database files
+*.db
+*.sqlite
+identifier.sqlite
+
+# Node.js
+node_modules/
+dist/
+build/
+
+# Logs
+*.log
+logs/
+
+# OS files
+.DS_Store
+Thumbs.db
+
+# Snapshot files
+db_snapshot.json

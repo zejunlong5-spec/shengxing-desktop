@@ -1,0 +1,23 @@
+# Web 框架
+fastapi==0.115.*
+uvicorn[standard]==0.32.*
+pydantic==2.*
+python-multipart
+sse-starlette
+
+# 语音识别
+openai-whisper
+pydub                  # 音频预校验
+numpy                  # 置信度计算
+# 系统依赖（需单独安装）：ffmpeg
+
+# NLP 解析
+anthropic              # LLM 主路径（需 ANTHROPIC_API_KEY 环境变量）
+dateparser             # 时间解析 fallback
+borax                  # 节日解析 fallback
+
+# 提醒播报
+pyttsx3
+
+# 日志
+loguru
