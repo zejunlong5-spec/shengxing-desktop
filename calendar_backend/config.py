@@ -38,6 +38,10 @@ LLM_MAX_TOKENS = int(os.getenv("LLM_MAX_TOKENS", "512"))
 
 # ── TTS ───────────────────────────────────────────────────────────
 TTS_RATE = int(os.getenv("TTS_RATE", "150"))
+DASHSCOPE_API_KEY = os.getenv("DASHSCOPE_API_KEY", "sk-14d7d08875664813ac9316db03740724")
+TTS_MODEL = os.getenv("TTS_MODEL", "qwen3-tts-flash")
+TTS_VOICE = os.getenv("TTS_VOICE", "longxiaochun")      # 默认女声
+TTS_FORMAT = os.getenv("TTS_FORMAT", "mp3")
 
 # ── DB ────────────────────────────────────────────────────────────
 DB_TIMEOUT = float(os.getenv("DB_TIMEOUT", "5.0"))

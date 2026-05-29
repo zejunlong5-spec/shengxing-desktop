@@ -1,13 +1,25 @@
 from fastapi import APIRouter, UploadFile
+from fastapi.responses import Response
+from pydantic import BaseModel, Field
+from typing import Optional
 from response import ok, fail
 from voice import recognize
 from nlp_parser import parse_with_llm
 from intent import detect_intent, extract_title
 from time_parser import parse_time
 from schemas import VoiceParseRequest
+from tts import synthesize, VOICES
+from config import TTS_FORMAT
 from loguru import logger
 
 router = APIRouter(prefix="/api/voice", tags=["语音交互"])
+
+
+# ── TTS 请求模型 ──────────────────────────────────────────────────
+class SynthesizeRequest(BaseModel):
+    text:  str = Field(..., min_length=1, max_length=1000, description="要合成的文本")
+    voice: str = Field("longxiaochun", description="音色名称")
+    rate:  float = Field(1.0, ge=0.5, le=2.0, description="语速")
 
 
 def _action(confidence: float, text: str) -> str:
@@ -97,3 +109,61 @@ def voice_parse(body: VoiceParseRequest):
             fail("无法识别时间，请说得更具体一些")
 
     return ok(result)
+
+
+# ════════════════════════════════════════════════════════════════════
+#  TTS（文本→语音）
+# ════════════════════════════════════════════════════════════════════
+
+@router.post("/synthesize")
+def voice_synthesize(body: SynthesizeRequest):
+    """
+    文本 → 语音合成。
+
+    请求体：
+      text   要合成的文本（1-1000 字符）
+      voice  音色名称，默认 longxiaochun
+      rate   语速 0.5–2.0，默认 1.0
+
+    响应：audio/mpeg（或 audio/wav）二进制音频流。
+    失败时返回 JSON 错误。
+    """
+    try:
+        audio_bytes = synthesize(
+            text=body.text,
+            voice=body.voice,
+            rate=body.rate,
+        )
+    except (ValueError, RuntimeError) as e:
+        fail(str(e))
+
+    # 根据全局配置决定 Content-Type
+    media_type = {
+        "mp3": "audio/mpeg",
+        "wav": "audio/wav",
+        "pcm": "audio/l16;rate=22050",
+    }.get(TTS_FORMAT, "audio/mpeg")
+
+    return Response(
+        content=audio_bytes,
+        media_type=media_type,
+        headers={
+            "Content-Disposition": "inline",
+            "X-TTS-Voice": body.voice,
+        },
+    )
+
+
+@router.get("/voices")
+def voice_list():
+    """
+    获取可用音色列表。
+
+    响应：
+      voices  [{id, name, description}, ...]
+    """
+    voice_list = [
+        {"id": k, "name": v.split("（")[0], "description": v}
+        for k, v in VOICES.items()
+    ]
+    return ok(voice_list)

@@ -54,7 +54,12 @@ def assert_eq(desc, actual, expected):
 # ── 初始化：确保空库 ─────────────────────────────────────────────
 print(_safe("清理并初始化数据库..."))
 if DB_PATH.exists():
-    DB_PATH.unlink()
+    try:
+        DB_PATH.unlink()
+    except PermissionError:
+        # Windows 下 WAL 文件可能被锁定，回退到 SQL 清空
+        with get_db() as conn:
+            conn.execute("DELETE FROM events")
 init_db()
 
 # ════════════════════════════════════════════════════════════════
