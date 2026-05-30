@@ -8,11 +8,14 @@ from fastapi.middleware.cors import CORSMiddleware
 from loguru import logger
 
 from db import init_db
+from crud import seed_stations
 from reminder import start_reminder_loop, set_broadcast, stop_reminder_loop
-from routes.events import router as events_router
-from routes.voice  import router as voice_router
-from routes.sse    import router as sse_router
-from routes.sse    import broadcast, bind_loop
+from routes.events   import router as events_router
+from routes.voice    import router as voice_router
+from routes.sse      import router as sse_router
+from routes.agenda   import router as agenda_router     # Day4 新增
+from routes.stations import router as stations_router   # Day4 车站数据
+from routes.sse      import broadcast, bind_loop
 from config import CORS_ORIGINS, REMINDER_SCAN_INTERVAL
 
 
@@ -20,6 +23,7 @@ from config import CORS_ORIGINS, REMINDER_SCAN_INTERVAL
 async def lifespan(app: FastAPI):
     # ── 启动 ────────────────────────────────────────────────────
     init_db()
+    seed_stations()                         # Day4：初始化车站表（幂等）
     bind_loop(asyncio.get_running_loop())   # Day3：让后台线程能跨线程推 SSE
     set_broadcast(broadcast)                # Day1：注入广播，解除循环依赖
     start_reminder_loop(interval=REMINDER_SCAN_INTERVAL)   # Day3：select_due 版提醒轮询
@@ -42,3 +46,5 @@ app.add_middleware(
 app.include_router(events_router)
 app.include_router(voice_router)
 app.include_router(sse_router)
+app.include_router(agenda_router)                     # Day4 新增
+app.include_router(stations_router)                   # Day4 车站数据

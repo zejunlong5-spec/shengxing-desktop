@@ -22,6 +22,23 @@ CREATE INDEX IF NOT EXISTS idx_event_date
     ON events(event_date);
 CREATE INDEX IF NOT EXISTS idx_reminder_scan
     ON events(reminder, reminded, event_date, event_time);
+
+-- Day4: 车站/城市表（供前端下拉选择 + 后端查电报码/地铁线路）
+CREATE TABLE IF NOT EXISTS stations (
+    id           INTEGER PRIMARY KEY AUTOINCREMENT,
+    city         TEXT    NOT NULL,              -- 所属城市（如"北京"）
+    station_name TEXT    NOT NULL,              -- 站名（如"北京南"）
+    station_code TEXT    DEFAULT '',            -- 12306 电报码（如"VNP"），地铁站为空
+    station_type TEXT    DEFAULT 'train',       -- 'train' | 'metro'
+    metro_lines  TEXT    DEFAULT '[]',          -- JSON: 地铁线路列表 [{"line":"1号线","color":"#c23a30"}]
+    is_transfer  INTEGER DEFAULT 0,             -- 是否换乘站
+    transfer_to  TEXT    DEFAULT '[]',          -- JSON: 可换乘线路名列表
+    priority     INTEGER DEFAULT 0              -- 排序优先级（主要城市 > 普通）
+);
+CREATE INDEX IF NOT EXISTS idx_station_city
+    ON stations(city, station_type);
+CREATE INDEX IF NOT EXISTS idx_station_code
+    ON stations(station_code);
 """
 
 def init_db():

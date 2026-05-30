@@ -7,6 +7,10 @@ import {
   updateEvent as apiUpdateEvent,
   deleteEvent as apiDeleteEvent,
   getCalendarEnrichment,
+  analyzeAgenda,
+  queryTrains,
+  getTrainCities,
+  getStationsByCity,
 } from '@/api'
 
 export const useCalendarStore = defineStore('calendar', {
@@ -54,6 +58,23 @@ export const useCalendarStore = defineStore('calendar', {
     batchCandidates: [],    // 候选事件列表
     batchIndex: 0,          // 当前处理索引
     batchResults: [],       // { id, title, action: 'deleted'|'skipped' }[]
+
+    // ---- [Day4] 行程分析 ----
+    homeCity: (typeof localStorage !== 'undefined' && localStorage.getItem('homeCity')) || '北京',
+    agendaVisible: false,
+    agendaLoading: false,
+    agendaReport: null,
+
+    // ---- [Day4 增强] 火车票查询 ----
+    trainFromStation: (typeof localStorage !== 'undefined' && localStorage.getItem('trainFromStation')) || '',
+    trainToStation: (typeof localStorage !== 'undefined' && localStorage.getItem('trainToStation')) || '',
+    trainFromCity: (typeof localStorage !== 'undefined' && localStorage.getItem('trainFromCity')) || '',
+    trainToCity: (typeof localStorage !== 'undefined' && localStorage.getItem('trainToCity')) || '',
+    trainQueryResults: null,
+    trainQueryLoading: false,
+    // 下拉框数据
+    trainCities: [],                 // 全部有火车站的城市列表
+    trainStationsCache: {},          // { "北京": [{station_name, station_code}, ...] }
   }),
 
   getters: {
@@ -390,6 +411,82 @@ export const useCalendarStore = defineStore('calendar', {
       this.batchCandidates = []
       this.batchIndex = 0
       this.batchResults = []
+    },
+
+    // ─── [Day4] 行程分析 ───────────────────────────────────────
+
+    setHomeCity(city) {
+      this.homeCity = (city || '').trim() || '北京'
+      try { localStorage.setItem('homeCity', this.homeCity) } catch { /* 隐私模式忽略 */ }
+    },
+
+    openAgenda() { this.agendaVisible = true },
+    closeAgenda() { this.agendaVisible = false },
+
+    /** 拉取一份报告；范围由调用方（面板）算好传入，缺省时后端按未来7天兜底 */
+    async runAgenda({ start_date, end_date } = {}) {
+      this.agendaLoading = true
+      try {
+        const res = await analyzeAgenda({ start_date, end_date, home_city: this.homeCity })
+        this.agendaReport = res.data
+      } catch {
+        // 拦截器已 toast；保留上一次报告，避免面板闪空
+      } finally {
+        this.agendaLoading = false
+      }
+    },
+
+    // ─── [Day4 增强] 火车票查询 ───────────────────────────────
+
+    /** 加载有火车站的城市列表（打开面板时调用一次） */
+    async fetchTrainCities() {
+      if (this.trainCities.length) return  // 已加载
+      try {
+        const res = await getTrainCities()
+        this.trainCities = res.data || []
+      } catch { /* 拦截器已 toast */ }
+    },
+
+    /** 加载某城市的火车站列表（选城市时调用，带缓存） */
+    async fetchStationsForCity(city) {
+      if (!city) return []
+      if (this.trainStationsCache[city]) return this.trainStationsCache[city]
+      try {
+        const res = await getStationsByCity(city)
+        const stations = res.data || []
+        this.trainStationsCache[city] = stations
+        return stations
+      } catch {
+        return []
+      }
+    },
+
+    setTrainStations(from, to) {
+      this.trainFromStation = from
+      this.trainToStation = to
+      try { localStorage.setItem('trainFromStation', from) } catch {}
+      try { localStorage.setItem('trainToStation', to) } catch {}
+    },
+
+    setTrainCities(fromCity, toCity) {
+      this.trainFromCity = fromCity
+      this.trainToCity = toCity
+      try { localStorage.setItem('trainFromCity', fromCity) } catch {}
+      try { localStorage.setItem('trainToCity', toCity) } catch {}
+    },
+
+    async runTrainQuery({ from_station, to_station, start_date, end_date } = {}) {
+      if (!from_station || !to_station) return
+      this.trainQueryLoading = true
+      this.setTrainStations(from_station, to_station)
+      try {
+        const res = await queryTrains({ from_station, to_station, start_date, end_date })
+        this.trainQueryResults = res.data
+      } catch {
+        // 拦截器已 toast
+      } finally {
+        this.trainQueryLoading = false
+      }
     },
   },
 })

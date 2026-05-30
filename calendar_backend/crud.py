@@ -1,6 +1,12 @@
 from datetime import datetime, timedelta
-from typing import Optional, List, Dict
+from typing import Optional, List, Dict, Any
 from db import get_db
+
+try:
+    from loguru import logger
+except ImportError:
+    import logging
+    logger = logging.getLogger("crud")
 
 
 def add_event(title: str, date: str, time: str,
@@ -163,3 +169,236 @@ def get_remindable_events() -> List[Dict]:
 def mark_reminded(event_id: int):
     with get_db() as conn:
         conn.execute("UPDATE events SET reminded=1 WHERE id=?", (event_id,))
+
+
+# ── Day4 新增：区间取数 ────────────────────────────────────────────
+
+def get_events_by_range(start_date: str, end_date: str) -> List[Dict]:
+    """
+    取 [start_date, end_date] 闭区间内的全部事件（含跨月）。
+
+    为什么需要它？
+    - Day1 有 get_events_by_date / get_events_by_month / get_all_events，
+      但"未来7天"可能横跨月底，按月取会漏；按天取要循环多次。
+    - event_date 是 'YYYY-MM-DD' 文本，字典序与时间序一致，BETWEEN 可直接用。
+    """
+    with get_db() as conn:
+        rows = conn.execute(
+            "SELECT * FROM events WHERE event_date BETWEEN ? AND ? "
+            "ORDER BY event_date, event_time",
+            (start_date, end_date),
+        ).fetchall()
+        return [dict(r) for r in rows]
+
+
+# ═══════════════════════════════════════════════════════════════════
+# ── Day4: 车站/城市表 CRUD ──────────────────────────────────────
+# ═══════════════════════════════════════════════════════════════════
+
+def get_stations(
+    station_type: Optional[str] = None,
+    city: Optional[str] = None,
+    keyword: Optional[str] = None,
+) -> List[Dict]:
+    """
+    查询车站列表，支持按类型/城市/关键词过滤。
+    供前端下拉选择 + 后端查电报码。
+    """
+    with get_db() as conn:
+        sql = "SELECT * FROM stations WHERE 1=1"
+        params: List[Any] = []
+        if station_type:
+            sql += " AND station_type = ?"
+            params.append(station_type)
+        if city:
+            sql += " AND city = ?"
+            params.append(city)
+        if keyword:
+            sql += " AND (station_name LIKE ? OR city LIKE ?)"
+            params.extend([f"%{keyword}%", f"%{keyword}%"])
+        sql += " ORDER BY priority DESC, city, station_type, station_name"
+        rows = conn.execute(sql, params).fetchall()
+        return [dict(r) for r in rows]
+
+
+def get_stations_by_city(city: str, station_type: Optional[str] = None) -> List[Dict]:
+    """查某城市的所有车站（可按类型过滤）。"""
+    return get_stations(station_type=station_type, city=city)
+
+
+def get_station_by_code(code: str) -> Optional[Dict]:
+    """根据电报码查车站。"""
+    with get_db() as conn:
+        row = conn.execute(
+            "SELECT * FROM stations WHERE station_code = ?", (code,)
+        ).fetchone()
+        return dict(row) if row else None
+
+
+def get_station_by_name(name: str, city: Optional[str] = None) -> Optional[Dict]:
+    """根据站名查车站（可选限定城市）。"""
+    with get_db() as conn:
+        if city:
+            row = conn.execute(
+                "SELECT * FROM stations WHERE station_name = ? AND city = ?",
+                (name, city),
+            ).fetchone()
+        else:
+            row = conn.execute(
+                "SELECT * FROM stations WHERE station_name = ?", (name,)
+            ).fetchone()
+        return dict(row) if row else None
+
+
+def get_cities(station_type: Optional[str] = None) -> List[str]:
+    """返回所有有车站的城市列表（去重排序）。"""
+    with get_db() as conn:
+        sql = "SELECT DISTINCT city FROM stations"
+        params: List[Any] = []
+        if station_type:
+            sql += " WHERE station_type = ?"
+            params.append(station_type)
+        sql += " ORDER BY priority DESC, city"
+        rows = conn.execute(sql, params).fetchall()
+        return [r["city"] for r in rows]
+
+
+def _fetch_12306_stations() -> List[tuple]:
+    """
+    从 12306 官方 station_name.js 拉取全量火车站数据。
+
+    官方源: https://kyfw.12306.cn/otn/resources/js/framework/station_name.js
+    格式: @bjb|北京北|VAP|beijingbei|bjb|0
+
+    返回: [(city, station_name, station_code, priority), ...]
+    """
+    import re
+    import urllib.request
+    import ssl
+
+    url = "https://kyfw.12306.cn/otn/resources/js/framework/station_name.js?station_version=1.9042"
+    try:
+        ctx = ssl.create_default_context()
+        req = urllib.request.Request(url, headers={
+            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/120.0.0.0"
+        })
+        with urllib.request.urlopen(req, timeout=15, context=ctx) as resp:
+            text = resp.read().decode("utf-8")
+
+        match = re.search(r"station_names\s*=\s*'([^']+)'", text)
+        if not match:
+            logger.warning("12306 station_name.js format changed, cannot parse")
+            return []
+
+        raw = match.group(1)
+        entries = raw.split("@")
+        logger.info(f"12306 raw entries: {len(entries)}")
+
+        _CITY_PREFIX = [
+            "北京", "上海", "广州", "深圳", "杭州", "南京", "成都", "重庆",
+            "武汉", "长沙", "西安", "天津", "郑州", "济南", "青岛", "合肥",
+            "厦门", "福州", "南昌", "苏州", "昆明", "贵阳", "南宁", "太原",
+            "沈阳", "大连", "哈尔滨", "长春", "兰州", "银川", "西宁", "拉萨",
+            "乌鲁木齐", "石家庄", "呼和浩特", "海口",
+        ]
+        _MAJOR = {c: 95 - i for i, c in enumerate(_CITY_PREFIX[:15])}
+
+        results = []
+        seen = set()
+        for entry in entries:
+            parts = entry.split("|")
+            if len(parts) < 3:
+                continue
+            name = parts[1].strip()
+            code = parts[2].strip()
+            if not name or not code or code in seen:
+                continue
+            seen.add(code)
+
+            city = name.rstrip("站南北西东")
+            for cn in _CITY_PREFIX:
+                if name.startswith(cn):
+                    city = cn
+                    break
+            if len(city) > 10:
+                city = city[:8]
+
+            priority = _MAJOR.get(city, 0)
+            results.append((city, name, code, priority))
+
+        logger.info(f"Parsed {len(results)} railway stations from 12306")
+        return results
+    except Exception as e:
+        logger.warning(f"Failed to fetch 12306 station list: {e}, using built-in data")
+        return []
+
+
+def seed_stations():
+    """
+    初始化车站表（幂等）。
+
+    数据来源（按优先级）：
+      1. 12306 官方 station_name.js（全量 3000+ 火车站）
+      2. metro.py _METRO_DATA（4城地铁站）
+      3. travel.py STATION_MAP 补充
+
+    已有数据（count > 100）则跳过。删库后可强制重刷。
+    """
+    try:
+        with get_db() as conn:
+            count = conn.execute("SELECT COUNT(*) FROM stations").fetchone()[0]
+            if count > 100:
+                logger.info(f"stations table already seeded ({count} rows), skip")
+                return
+    except Exception:
+        from db import init_db
+        init_db()
+
+    import json
+    from agenda.travel import STATION_MAP
+    from agenda.metro import _METRO_DATA
+
+    stations_to_insert: List[tuple] = []
+
+    # ── 1. 12306 全量火车站 ──
+    rail = _fetch_12306_stations()
+    for city, name, code, priority in rail:
+        stations_to_insert.append((
+            city, name, code, "train",
+            json.dumps([]), 0, json.dumps([]), priority,
+        ))
+
+    # ── 2. STATION_MAP 补充（12306 可能未覆盖的）──
+    existing_codes = {s[2] for s in stations_to_insert if s[2]}
+    major = {"北京": 100, "上海": 99, "广州": 98, "深圳": 97}
+    for name, (sname, scode) in STATION_MAP.items():
+        if not scode or scode in existing_codes:
+            continue
+        city = name if len(name) <= 3 else sname[:2]
+        stations_to_insert.append((
+            city, sname, scode, "train",
+            json.dumps([]), 1, json.dumps([]), major.get(city, 5),
+        ))
+
+    # ── 3. 地铁站 ──
+    for city, data in _METRO_DATA.items():
+        priority = major.get(city, 50)
+        for line in data["lines"]:
+            line_info = {"line": line["name"], "color": line["color"]}
+            for st in line["stations"]:
+                transfers = line["transfers"].get(st, [])
+                stations_to_insert.append((
+                    city, st, "", "metro",
+                    json.dumps([line_info]), 1 if transfers else 0,
+                    json.dumps(transfers), priority,
+                ))
+
+    with get_db() as conn:
+        conn.executemany(
+            "INSERT INTO stations (city, station_name, station_code, station_type, "
+            "metro_lines, is_transfer, transfer_to, priority) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            stations_to_insert,
+        )
+    logger.info(f"stations seeded: {len(stations_to_insert)} total ({len(rail)} from 12306)")
+    return len(stations_to_insert)
