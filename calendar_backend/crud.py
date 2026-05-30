@@ -92,9 +92,10 @@ def fuzzy_search_events(
     date_str: str,
     keyword: str,
     threshold: float = 0.4,
+    query_time: Optional[str] = None,
 ) -> List[Dict]:
     """
-    先按日期取当天所有事件，再用模糊匹配按标题相似度筛选排序。
+    先按日期取当天所有事件，再用模糊匹配按标题+时间相似度筛选排序。
 
     相比 search_events 的 LIKE 精确子串匹配，这里使用编辑距离比较，
     能处理语音识别导致的轻微偏差：
@@ -103,9 +104,10 @@ def fuzzy_search_events(
       存储: "体检"      识别: "体健"   → score≈0.67（同音字）
 
     参数：
-        date_str  : "YYYY-MM-DD" 要搜索的日期
-        keyword   : 从语音中抽取的事件标题关键词
-        threshold : 相似度阈值，低于此值的结果被过滤（默认 0.4）
+        date_str   : "YYYY-MM-DD" 要搜索的日期
+        keyword    : 从语音中抽取的事件标题关键词
+        threshold  : 相似度阈值，低于此值的结果被过滤（默认 0.4）
+        query_time : 语音中提到的时间 "HH:MM"（可选，用于时间邻近加分）
 
     返回：
         按相似度从高到低排列的事件列表
@@ -114,7 +116,7 @@ def fuzzy_search_events(
     events = get_events_by_date(date_str)
     if not keyword:
         return events                  # 无关键词则返回当天全部，交前端消歧
-    matched = match_events(events, keyword, threshold=threshold)
+    matched = match_events(events, keyword, query_time=query_time, threshold=threshold)
     return [ev for ev, _score in matched]
 
 
