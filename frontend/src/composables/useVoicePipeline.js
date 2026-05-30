@@ -1,5 +1,6 @@
 import { useCalendarStore } from '@/stores/calendar'
 import { ElMessage } from 'element-plus'
+import { useSpeech } from '@/composables/useSpeech'
 
 /**
  * 语音结果处理流水线（Day3 统一管道版）。
@@ -13,6 +14,7 @@ import { ElMessage } from 'element-plus'
  */
 export function useVoicePipeline() {
   const store = useCalendarStore()
+  const { speak } = useSpeech()
 
   /**
    * 主入口：接收统一格式的结构化结果，按 action 分发。
@@ -43,6 +45,11 @@ export function useVoicePipeline() {
         handleDisambiguateDelete(params, candidates, speech)
         break
 
+      // ── 批量删除确认：逐个弹窗 ──────────────────────────
+      case 'batch_confirm_delete':
+        handleBatchConfirmDelete(candidates, speech)
+        break
+
       // ── 单条修改确认：打开编辑弹窗预填新值 ────────────
       case 'confirm_update':
         handleConfirmUpdate(params, candidates, speech)
@@ -51,6 +58,11 @@ export function useVoicePipeline() {
       // ── 多条修改消歧：toast 列表 + 跳转日期 ──────────
       case 'disambiguate_update':
         handleDisambiguateUpdate(params, candidates, speech)
+        break
+
+      // ── 批量修改确认：逐个弹窗 ──────────────────────────
+      case 'batch_confirm_update':
+        handleBatchConfirmUpdate(candidates, speech)
         break
 
       // ── 缺时间 / 未找到 ───────────────────────────────
@@ -105,6 +117,11 @@ export function useVoicePipeline() {
     await store.fetchDayEvents(targetDate)
 
     if (speech) ElMessage.info(speech)
+
+    // [Day3] 浏览器播报反馈，期间切到 speaking 态
+    store.setVoiceState('speaking')
+    speak(speech || `已跳转到${targetDate}`)
+    setTimeout(() => store.setVoiceState('idle'), 300)
   }
 
   // ── confirm_delete：打开编辑弹窗（含删除按钮）────────
@@ -163,6 +180,26 @@ export function useVoicePipeline() {
     store.selectedDate = event.event_date
     store.openVoiceUpdateForm(event, newFields)
     ElMessage.info(speech || '请确认修改内容后保存')
+  }
+
+  // ── batch_confirm_delete：逐个弹窗确认删除 ──────────
+  function handleBatchConfirmDelete(candidates, speech) {
+    if (!candidates || candidates.length === 0) {
+      ElMessage.warning('没有找到匹配的事件')
+      return
+    }
+    store.startBatchConfirm(candidates, 'delete')
+    if (speech) ElMessage.info(speech)
+  }
+
+  // ── batch_confirm_update：逐个弹窗确认修改 ────────────
+  function handleBatchConfirmUpdate(candidates, speech) {
+    if (!candidates || candidates.length === 0) {
+      ElMessage.warning('没有找到匹配的事件')
+      return
+    }
+    store.startBatchConfirm(candidates, 'update')
+    if (speech) ElMessage.info(speech)
   }
 
   // ── disambiguate_update：多条候选 ──────────────────────

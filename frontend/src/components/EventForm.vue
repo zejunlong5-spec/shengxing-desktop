@@ -108,8 +108,10 @@
 
 <script setup>
 import { ref, computed, watch, nextTick } from 'vue'
-import { ElMessage } from 'element-plus'
+import { ElMessage, ElMessageBox } from 'element-plus'
 import { useCalendarStore } from '@/stores/calendar'
+import { createEvent, updateEvent } from '@/api'
+import { calendarDB } from '@/db'
 
 const store = useCalendarStore()
 const formRef = ref(null)
@@ -172,6 +174,33 @@ const rules = {
   ],
 }
 
+/**
+ * 包一层冲突处理：先正常提交，命中 409 则弹确认，确认后带 force 重试。
+ * fn 形如 (force) => createEvent(payload, force)
+ * 返回 { data } 或 null（用户取消/失败）
+ */
+async function submitWithConflict(fn) {
+  try {
+    const res = await fn(false)
+    return res   // { status, message, data }
+  } catch (e) {
+    if (e?.response?.status === 409) {
+      try {
+        await ElMessageBox.confirm(
+          `${e.response.data.detail.message}。仍要保存吗？`,
+          '时段冲突',
+          { confirmButtonText: '仍然保存', cancelButtonText: '取消', type: 'warning' }
+        )
+        const res = await fn(true)          // 用户确认 → 强制写入
+        return res
+      } catch {
+        return null            // 用户取消
+      }
+    }
+    return null                // 非冲突错误（拦截器已 toast）
+  }
+}
+
 async function handleSubmit() {
   // 先做前端校验
   const valid = await formRef.value?.validate().catch(() => false)
@@ -179,16 +208,21 @@ async function handleSubmit() {
 
   submitting.value = true
   try {
-    if (isEdit.value) {
-      await store.updateEvent(store.editingEvent.id, form.value)
-      ElMessage.success('已更新')
-    } else {
-      await store.createEvent(form.value)
-      ElMessage.success('已添加')
+    const res = isEdit.value
+      ? await submitWithConflict((force) => updateEvent(store.editingEvent.id, form.value, force))
+      : await submitWithConflict((force) => createEvent(form.value, force))
+    if (!res) return
+
+    // 写入本地 IndexedDB，确保 fetchDayEvents 能立即读到
+    const ev = res.data
+    if (ev) {
+      await calendarDB.putEvent(ev)
     }
+
+    ElMessage.success(isEdit.value ? '已更新' : '已添加')
     store.closeForm()
-  } catch {
-    // 错误在拦截器中已处理
+    store.fetchDayEvents(form.value.event_date)
+    store.fetchMonthEvents()
   } finally {
     submitting.value = false
   }

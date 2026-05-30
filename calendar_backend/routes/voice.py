@@ -19,8 +19,9 @@ from pydantic import BaseModel, Field
 from loguru import logger
 
 from cloud_asr import recognize_audio
-from crud import fuzzy_search_events
+from crud import fuzzy_search_events, get_events_by_date
 from voice_command import handle_command, humanize_date, humanize_time
+from match_resolver import resolve_matches, build_speech
 from tts import synthesize, VOICES
 from config import TTS_FORMAT
 
@@ -42,11 +43,34 @@ def _fail(message: str, code: int = 400) -> dict:
     return {"status": "error", "message": message, "data": None}
 
 
+# ── 时间解析辅助（供 LLM 路径使用） ──────────────────────────────
+def _parse_time_from_text(text: str) -> Optional[str]:
+    """从原始语音文本解析时间字符串，主路径失败则回退内置规则。"""
+    if not text:
+        return None
+    try:
+        from time_parser import parse_time
+        _, time_str, _ = parse_time(text)
+        if time_str:
+            return time_str
+    except Exception:
+        pass
+    # 回退：内置简单规则（处理 dateparser 无法解析的含噪声文本）
+    try:
+        from voice_command import _default_parse_time
+        _, time_str, _ = _default_parse_time(text)
+        return time_str
+    except Exception:
+        return None
+
+
 # ── 从 LLM ParseResult 提取统一格式 ──────────────────────────────
-def _from_parse_result(pr: dict) -> dict:
+def _from_parse_result(pr: dict, raw_text: str = "") -> dict:
     """
     把 nlp_parser.parse_with_llm() 返回的 ParseResult 转成统一格式。
     delete / update 时额外做模糊事件匹配，填充 candidates 和 action。
+
+    raw_text: 原始语音识别文本，用于补充解析 LLM delete schema 不含的 time 字段
     """
     intent    = pr.get("intent", "add")
     ambiguity = pr.get("ambiguity")
@@ -95,23 +119,25 @@ def _from_parse_result(pr: dict) -> dict:
         keyword  = d.get("keyword") or ""
         params   = {"date": date_str, "keyword": keyword}
 
+        # 从原始语音文本补充解析时间（LLM delete schema 不含 time）
+        time_str = _parse_time_from_text(raw_text)
+
+        # 仅标题无时间 → 默认今天
+        if not date_str and keyword:
+            date_str = today.strftime("%Y-%m-%d")
+
         if not date_str:
             action = "need_time"
             speech = "请说明要取消哪一天的安排"
         else:
-            candidates = fuzzy_search_events(date_str, keyword)
-            day_label  = humanize_date(date_str, today)
-            if not candidates:
-                action = "not_found"
-                speech = f"{day_label}没有找到「{keyword}」的安排"
-            elif len(candidates) == 1:
-                ev     = candidates[0]
-                action = "confirm_delete"
-                speech = (f"要删除{day_label}"
-                          f"{humanize_time(ev['event_time'])}的{ev['title']}吗？")
-            else:
-                action = "disambiguate_delete"
-                speech = f"找到 {len(candidates)} 个匹配，请选择要删除哪一个"
+            events = get_events_by_date(date_str)
+            result = resolve_matches(events, keyword, "delete", today,
+                                     date_str=date_str, time_str=time_str)
+            action = result["action"]
+            candidates = result.get("candidates", [])
+            if result.get("event"):
+                candidates = [result["event"]]
+            speech = build_speech(result, "delete")
 
     # ── update ────────────────────────────────────────────────────
     elif intent == "update":
@@ -129,27 +155,28 @@ def _from_parse_result(pr: dict) -> dict:
             "new_title":   new_title,
         }
 
+        # 从原始语音文本补充解析原始事件时间
+        time_str = _parse_time_from_text(raw_text)
+
+        # 仅标题无时间 → 默认今天
+        if not search_date and keyword:
+            search_date = today.strftime("%Y-%m-%d")
+
         if not search_date:
             action = "need_time"
             speech = "请说明要修改哪一天的哪件事"
         else:
-            candidates = fuzzy_search_events(search_date, keyword)
-            day_label  = humanize_date(search_date, today)
-            if not candidates:
-                action = "not_found"
-                speech = f"{day_label}没有找到「{keyword}」的安排"
-            elif len(candidates) == 1:
-                ev     = candidates[0]
-                action = "confirm_update"
-                nd_label = humanize_date(new_date, today) if new_date else ""
-                nt_label = humanize_time(new_time)        if new_time else ""
-                speech = (f"要把{ev['title']}从"
-                          f"{humanize_date(ev['event_date'], today)}"
-                          f"{humanize_time(ev['event_time'])}改到"
-                          f"{nd_label}{nt_label}吗？")
-            else:
-                action = "disambiguate_update"
-                speech = f"找到 {len(candidates)} 个匹配，请选择要修改哪一个"
+            events = get_events_by_date(search_date)
+            result = resolve_matches(
+                events, keyword, "update", today, date_str=search_date,
+                time_str=time_str,
+                new_date=new_date, new_time=new_time, new_title=new_title,
+            )
+            action = result["action"]
+            candidates = result.get("candidates", [])
+            if result.get("event"):
+                candidates = [result["event"]]
+            speech = build_speech(result, "update")
 
     return {
         "intent":     intent,
@@ -256,7 +283,7 @@ async def voice_recognize(file: UploadFile = File(...)):
     try:
         from nlp_parser import parse_with_llm
         pr = parse_with_llm(text)
-        structured = _from_parse_result(pr)
+        structured = _from_parse_result(pr, raw_text=text)
         logger.info(f"LLM 解析: intent={structured['intent']}  "
                     f"action={structured['action']}")
     except Exception as e:

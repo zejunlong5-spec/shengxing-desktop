@@ -59,7 +59,7 @@ _TIME_WORDS = re.compile(
     r"过\s*\d+\s*天|\d+\s*天后|\d+\s*周后|\d+\s*个月后"
     r")"
 )
-_FILLER     = re.compile(r"(把|帮我|帮忙|给我|请|麻烦|一下|那个|这个|那场|这场|那次|这次|的事|的安排)")
+_FILLER     = re.compile(r"(把|帮我|帮忙|给我|请|麻烦|一下|那个|这个|那场|这场|那次|这次|的事|的安排|^的|的$)")
 _PUNCT      = re.compile(r"[，。、,.!！?？;；:：\s]+")
 _TRIM       = re.compile(r"^(的|了|把|在|去|要|来|吧|呢)+|(的|了|吧|呢)+$")
 
@@ -111,8 +111,7 @@ def extract_title(text: str,
     while prev != s:
         prev = s
         s = _TRIM.sub("", s)
-    result = s.strip()
-    return result if result else text[:20]
+    return s.strip()
 
 
 # ────────────────────────────────────────────────────────────────────────────

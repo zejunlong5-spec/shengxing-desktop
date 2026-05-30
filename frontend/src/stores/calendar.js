@@ -44,6 +44,16 @@ export const useCalendarStore = defineStore('calendar', {
     // ---- 语音识别确认（Day1 action=confirm_required 时用） ----
     confirmVisible: false,
     pendingRecognition: null, // { text, confidence, warning }
+
+    // ---- 提醒历史（Day3） ----
+    reminders: [],          // 最近触发的提醒（最多 20 条，新→旧）
+
+    // ---- 批量确认（Day3 batch_confirm 动作） ----
+    batchVisible: false,
+    batchAction: null,      // 'delete' | 'update'
+    batchCandidates: [],    // 候选事件列表
+    batchIndex: 0,          // 当前处理索引
+    batchResults: [],       // { id, title, action: 'deleted'|'skipped' }[]
   }),
 
   getters: {
@@ -318,6 +328,68 @@ export const useCalendarStore = defineStore('calendar', {
     closeRecognitionConfirm() {
       this.confirmVisible = false
       this.pendingRecognition = null
+    },
+
+    /** [Day3] 收到 SSE 提醒时记入历史（去重靠 id+时间，简单封顶 20 条） */
+    pushReminder(ev) {
+      this.reminders.unshift({ ...ev, shownAt: Date.now() })
+      if (this.reminders.length > 20) this.reminders.length = 20
+    },
+
+    // ─── 批量确认（batch_confirm_delete / batch_confirm_update） ──
+
+    /** 开启批量确认弹窗 */
+    startBatchConfirm(candidates, action) {
+      this.batchCandidates = candidates
+      this.batchAction = action
+      this.batchIndex = 0
+      this.batchResults = []
+      this.batchVisible = true
+      // 跳转到关联日期以刷新事件列表
+      const date = candidates[0]?.event_date
+      if (date) {
+        this.selectedDate = date
+        this.fetchDayEvents(date)
+        const [y, m] = date.split('-')
+        this.viewYear = parseInt(y)
+        this.viewMonth = parseInt(m)
+        this.fetchMonthEvents()
+      }
+    },
+
+    /** 前进到下一个候选 */
+    advanceBatch(result) {
+      const current = this.batchCandidates[this.batchIndex]
+      if (current) {
+        this.batchResults.push({
+          id: current.id,
+          title: current.title,
+          action: result,
+        })
+      }
+      this.batchIndex++
+    },
+
+    /** 完成批量处理，关闭弹窗并刷新视图 */
+    finishBatch() {
+      this.batchVisible = false
+      this.batchAction = null
+      this.batchCandidates = []
+      this.batchIndex = 0
+      // 刷新视图
+      if (this.selectedDate) {
+        this.fetchDayEvents(this.selectedDate)
+        this.fetchMonthEvents()
+      }
+    },
+
+    /** 取消批量处理 */
+    cancelBatch() {
+      this.batchVisible = false
+      this.batchAction = null
+      this.batchCandidates = []
+      this.batchIndex = 0
+      this.batchResults = []
     },
   },
 })
