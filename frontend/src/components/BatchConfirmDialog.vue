@@ -60,28 +60,32 @@
 
     <template #footer>
       <div class="batch-footer" v-if="!isComplete">
-        <el-button @click="handleCancel" :disabled="processing">
-          取消全部
-        </el-button>
-        <el-button
-          v-if="totalCount - currentIndex > 1"
-          @click="handleDeleteAllRemaining"
-          :loading="processing"
-          type="danger"
-          plain
-        >
-          全部删除（剩余 {{ totalCount - currentIndex }} 个）
-        </el-button>
-        <el-button @click="handleSkip" :disabled="processing">
-          跳过
-        </el-button>
-        <el-button
-          type="primary"
-          :loading="processing"
-          @click="handleConfirm"
-        >
-          {{ isUpdate ? '确认修改' : '确认删除' }}
-        </el-button>
+        <div class="footer-row">
+          <el-button @click="handleCancel" :disabled="processing">
+            取消全部
+          </el-button>
+          <el-button
+            v-if="totalCount - currentIndex > 1"
+            @click="handleDeleteAllRemaining"
+            :loading="processing"
+            type="danger"
+            plain
+          >
+            全部删除（剩余 {{ totalCount - currentIndex }} 个）
+          </el-button>
+        </div>
+        <div class="footer-row">
+          <el-button @click="handleSkip" :disabled="processing">
+            跳过
+          </el-button>
+          <el-button
+            type="primary"
+            :loading="processing"
+            @click="handleConfirm"
+          >
+            {{ isUpdate ? '确认修改' : '确认删除' }}
+          </el-button>
+        </div>
       </div>
       <div class="batch-footer" v-else>
         <el-button type="primary" @click="handleFinish">
@@ -287,11 +291,15 @@ function handleFinish() {
 
 .batch-footer {
   display: flex;
-  align-items: center;
-  gap: 8px;
+  flex-direction: column;
+  align-items: flex-end;
+  gap: 12px;
 }
 
-.batch-footer .el-button:first-child {
-  margin-right: auto;
+.footer-row {
+  display: flex;
+  justify-content: flex-end;
+  gap: 10px;
+  width: 100%;
 }
 </style>

@@ -46,6 +46,8 @@ from intent import (
     parse_relative_delta,
 )
 from match_resolver import resolve_matches, build_speech
+from utils.text_utils import ChineseNumberParser, DateTimeHumanizer
+from utils.speech_utils import query_speech
 
 try:
     from loguru import logger
@@ -53,53 +55,9 @@ except ImportError:
     import logging
     logger = logging.getLogger(__name__)
 
-# ────────────────────────────────────────────────────────────────────────────
-# 文案美化（播报 / toast 用）
-# ────────────────────────────────────────────────────────────────────────────
-def humanize_time(time_str: Optional[str]) -> str:
-    """'15:30' -> '下午3点30分'"""
-    if not time_str:
-        return ""
-    try:
-        h, m = map(int, time_str.split(":"))
-    except ValueError:
-        return time_str
-    if h < 6:
-        period, disp = "凌晨", h or 12
-    elif h < 12:
-        period, disp = "上午", h
-    elif h == 12:
-        period, disp = "中午", 12
-    elif h < 18:
-        period, disp = "下午", h - 12
-    else:
-        period, disp = "晚上", h - 12
-    suffix = f"{m}分" if m else ""
-    return f"{period}{disp}点{suffix}"
-
-
-def humanize_date(date_str: str, today: Optional[datetime] = None) -> str:
-    """'2026-05-31' -> '明天'，超出相对范围则返回 '5月31日'"""
-    today = (today or datetime.now()).date()
-    try:
-        d = datetime.strptime(date_str, "%Y-%m-%d").date()
-    except ValueError:
-        return date_str
-    diff = (d - today).days
-    label = {0: "今天", 1: "明天", 2: "后天", -1: "昨天"}.get(diff)
-    return label or f"{d.month}月{d.day}日"
-
-
-def _query_speech(date_str: str, events: List[Dict[str, Any]],
-                  today: Optional[datetime] = None) -> str:
-    day = humanize_date(date_str, today)
-    if not events:
-        return f"{day}没有安排"
-    head  = f"{day}有 {len(events)} 个事件："
-    items = "，".join(
-        f"{humanize_time(e['event_time'])} {e['title']}" for e in events
-    )
-    return head + items
+# ── 向后兼容别名 ─────────────────────────────────────────────────────────
+humanize_time = DateTimeHumanizer.time
+humanize_date = DateTimeHumanizer.date
 
 
 # ────────────────────────────────────────────────────────────────────────────
@@ -145,8 +103,7 @@ def _default_parse_time(text: str, today: Optional[datetime] = None):
         period  = m_t.group(1)
         h_raw   = m_t.group(2)
         min_raw = m_t.group(3)
-        cn_map  = {"一":1,"两":2,"二":2,"三":3,"四":4,"五":5,"六":6,"七":7,"八":8,"九":9,"十":10}
-        h = int(h_raw) if h_raw.isdigit() else cn_map.get(h_raw, 0)
+        h = int(h_raw) if h_raw.isdigit() else (ChineseNumberParser.parse(h_raw) or 0)
         if "下午" in period or "晚" in period:
             if h < 12:
                 h += 12
@@ -237,7 +194,7 @@ def handle_command(
                 "speech": "请说明要查询哪一天的安排",
             }
         events = fetch(date_str)
-        speech = _query_speech(date_str, events, today)
+        speech = query_speech(date_str, events, today)
         speak(speech)
         return {
             "intent": intent,
@@ -262,8 +219,8 @@ def handle_command(
                 "title":  title,
                 "speech": "没识别到时间，请手动选择日期",
             }
-        day_label  = humanize_date(date_str, today)
-        time_label = humanize_time(time_str) if time_str else ""
+        day_label  = DateTimeHumanizer.date(date_str, today)
+        time_label = DateTimeHumanizer.time(time_str) if time_str else ""
         return {
             "intent": intent,
             "action": "prefill_create",

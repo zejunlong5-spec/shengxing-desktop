@@ -20,7 +20,8 @@ from loguru import logger
 
 from cloud_asr import recognize_audio
 from crud import fuzzy_search_events, get_events_by_date
-from voice_command import handle_command, humanize_date, humanize_time
+from voice_command import handle_command
+from utils.text_utils import DateTimeHumanizer
 from match_resolver import resolve_matches, build_speech
 from tts import synthesize, VOICES
 from config import TTS_FORMAT
@@ -92,8 +93,8 @@ def _from_parse_result(pr: dict, raw_text: str = "") -> dict:
             "description": add.get("description", ""),
         }
         action = "prefill_create"
-        d_label = humanize_date(params["date"], today) if params["date"] else ""
-        t_label = humanize_time(params["time"])         if params["time"] else ""
+        d_label = DateTimeHumanizer.date(params["date"], today) if params["date"] else ""
+        t_label = DateTimeHumanizer.time(params["time"])         if params["time"] else ""
         speech  = f"识别为{d_label}{t_label}{params['title']}，请确认"
 
     # ── query ─────────────────────────────────────────────────────
@@ -106,7 +107,7 @@ def _from_parse_result(pr: dict, raw_text: str = "") -> dict:
         }
         action = "show_date"
         if params["start_date"] == params["end_date"] and params["start_date"]:
-            speech = f"正在查询{humanize_date(params['start_date'], today)}的安排"
+            speech = f"正在查询{DateTimeHumanizer.date(params['start_date'], today)}的安排"
         elif params["keyword"]:
             speech = f"正在搜索「{params['keyword']}」相关日程"
         else:

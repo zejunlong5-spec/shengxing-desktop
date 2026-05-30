@@ -5,40 +5,93 @@
 > 汇总成一份**结构化报告**返回，包含三段——**数据分析**（确定性统计）、**每日简报**（LLM 生成、规则兜底）、
 > **12306 订票计划**（从日程探测出行需求 → 算出"几点前到 / 几点后走"约束 → 给出官方跳转 + 手检兜底）。
 >
-> **前置条件**
-> - Day1 后端可用：`response.ok/fail`、`schemas`、`crud`（含 `get_events_by_date/by_month/all`）、`nlp_parser` 的千问（DashScope OpenAI 兼容）客户端范式、`main.py` 的 `lifespan` + 路由注册。
-> - Day2 前端可用：`api/index.js`（`{status,message,data}` 拦截器）、Pinia `useCalendarStore`（`fetchDayEvents/fetchMonthEvents`、`isBusy`、`voiceState`）、Element Plus + dayjs。
-> - Day3 可用：`useSpeech`（浏览器 TTS）、`isBusy` 禁用约定、409 冲突收口在 `EventForm`。
+> **重要：本文所有路径 / import 均对齐真实仓库结构**——后端在 `calendar_backend/`，新增逻辑收进 `calendar_backend/agenda/` 子包，
+> 复用既有 `utils/`（`time_utils`/`text_utils`/`match_utils`/`speech_utils`）、`intent.py`/`nlp_parser.py`、`crud.py`、`schemas.py`、`response`/`config`，
+> 前端在 `frontend/src/`（既有组件 `VoiceButton`/`RecognitionConfirm`/`BatchConfirmDialog`/`EventForm`/`CalendarGrid`/`EventList`/`SearchBox`，状态在 `stores/`，组合式在 `composables/`，本地库在 `db/`）。
+
+---
+
+## 真实项目结构（规范化基线）
+
+```
+richenganpai/
+├── calendar_backend/                 # Python FastAPI 后端
+│   ├── routes/
+│   │   ├── events.py                 # 日历事件接口
+│   │   ├── sse.py                    # 服务端推送（Day3 提醒走 SSE，非 WebSocket）
+│   │   ├── voice.py                  # 语音接口（识别/合成编排）
+│   │   └── agenda.py                 # ← Day4 新增：POST /api/agenda/analyze
+│   ├── agenda/                       # ← Day4 新增子包（行程分析全部逻辑收这里）
+│   │   ├── __init__.py
+│   │   ├── analytics.py              #   纯函数统计
+│   │   ├── travel.py                 #   出行探测 + 12306 订票计划
+│   │   ├── briefing.py               #   LLM 简报 + 模板兜底
+│   │   └── orchestrator.py           #   编排器 build_agenda_report
+│   ├── tests/
+│   │   └── test_day4.py              # ← Day4 新增：纯函数测试
+│   ├── utils/
+│   │   ├── match_utils.py
+│   │   ├── speech_utils.py
+│   │   ├── text_utils.py
+│   │   └── time_utils.py
+│   ├── cloud_asr.py                  # 阿里云语音识别
+│   ├── config.py
+│   ├── crud.py                       # ← Day4 增量：get_events_by_range
+│   ├── db.py
+│   ├── enrichment.py
+│   ├── intent.py                     # 意图识别（四意图）
+│   ├── match_resolver.py
+│   ├── nlp_parser.py                 # 千问 NLP 解析（DashScope OpenAI 兼容）
+│   ├── reminder.py
+│   ├── schemas.py                    # ← Day4 增量：AgendaRequest + 文档型响应模型
+│   ├── tts.py
+│   ├── voice.py
+│   └── main.py                       # ← Day4 增量：include_router(agenda_router)
+│
+└── frontend/
+    └── src/
+        ├── api/                      # ← Day4 增量：analyzeAgenda
+        ├── components/
+        │   ├── AgendaPanel.vue       # ← Day4 新增：抽屉式报告面板
+        │   ├── BatchConfirmDialog.vue
+        │   ├── CalendarGrid.vue
+        │   ├── EventForm.vue
+        │   ├── EventList.vue
+        │   ├── RecognitionConfirm.vue
+        │   ├── SearchBox.vue
+        │   └── VoiceButton.vue
+        ├── composables/              # useSpeech / useReminder（Day3）
+        ├── db/                       # IndexedDB + 同步（Day4 不触碰）
+        ├── stores/                   # ← Day4 增量：calendar store 加 agenda 字段/动作
+        ├── App.vue                   # ← Day4 增量：工具栏按钮 + 挂载 AgendaPanel
+        └── main.js
+```
+
+> **前置条件（对齐真实文件）**
+> - Day1 后端可用：`response.ok/fail`、`schemas`、`crud`（含 `get_events_by_date/by_month/all`）、`nlp_parser` 的千问（DashScope OpenAI 兼容）客户端范式、`intent.py` 四意图、`main.py` 的 `lifespan` + 路由注册。
+> - Day2 前端可用：`src/api/`（`{status,message,data}` 拦截器）、Pinia `useCalendarStore`、Element Plus + dayjs。
+> - Day3 可用：`composables/useSpeech`（TTS）、`composables/useReminder`（**SSE** 长连接，对接 `routes/sse.py`）、`isBusy` 禁用约定、409 冲突收口在 `EventForm`。
 >
 > **产出**
-> - 后端：`POST /api/agenda/analyze` 返回 `AgendaReport`；新增 `analytics.py`（纯函数统计）、`travel.py`（出行探测 + 12306 计划）、`briefing.py`（LLM 简报 + 模板兜底）、`agenda.py`（编排器）。
-> - 前端：工具栏新增「行程安排」按钮；新增 `AgendaPanel.vue`（抽屉，三段展示 + 简报播报 + 订票跳转/复制）。
-> - 逻辑测试 `tests/test_day4.py`：纯函数覆盖（不依赖 Whisper/LLM/dateparser），可直接 `python3` 运行。
->
-> ---
->
-> **与 Day1–3 路线图的关系**
->
-> Day3「附录 B」展望的是语音/提醒/冲突方向的细化（进度反馈、消歧弹窗、智能冲突、多端推送、重复事件）。
-> Day4 不抢这些工，而是**叠一层「分析 / 规划」能力**：把已经存在库里的事件，从"能增删改查 + 到点提醒"
-> 升级到"能被**理解和规划**"。这一层**复用** Day1 的 LLM 客户端范式与 `response` 信封、Day2 的 store/拦截器、
-> Day3 的 `useSpeech`，**不改动**已跑通的四意图语音链路与提醒链路。
+> - 后端：`POST /api/agenda/analyze`（`routes/agenda.py`）返回 `AgendaReport`；新增子包 `agenda/`（`analytics.py` 纯函数统计、`travel.py` 出行+12306 计划、`briefing.py` LLM 简报+兜底、`orchestrator.py` 编排）。
+> - 前端：工具栏新增「行程安排」按钮；新增 `components/AgendaPanel.vue`（抽屉，三段展示 + 简报播报 + 订票跳转/复制）。
+> - 逻辑测试 `tests/test_day4.py`：纯函数覆盖（不依赖 ASR/LLM/dateparser），可直接 `python3` 运行。
 
 ---
 
 ## 〇、Day4 做什么（一个按钮 → 一份三段报告）
 
 ```
-前端「行程安排」按钮  ──点击──▶  POST /api/agenda/analyze { start_date, end_date, home_city }
+前端「行程安排」按钮 ──点击──▶ POST /api/agenda/analyze { start_date, end_date, home_city }
                                           │
                           ┌───────────────┴────────────────┐
                           ▼                                 ▼
-                  agenda.build_agenda_report          （范围内事件 = crud.get_events_by_range）
+          agenda.orchestrator.build_agenda_report   （范围内事件 = crud.get_events_by_range）
                           │
         ┌─────────────────┼──────────────────────────┐
         ▼                 ▼                           ▼
    数据分析            每日简报                   12306 订票计划
- analytics.py        briefing.py                 travel.py
+ agenda/analytics.py agenda/briefing.py          agenda/travel.py
  （确定性统计）   （LLM 主 + 模板兜底）     （探测出行 → 约束 → 跳转+手检兜底）
         └─────────────────┼──────────────────────────┘
                           ▼
@@ -52,9 +105,9 @@
 
 | 段 | 由谁产出 | 性质 | 失败/缺数据时 |
 |----|----------|------|----------------|
-| **数据分析** | `analytics.analyze_range` | 纯确定性（计数/分类/最忙日/紧凑对） | 无事件 → 全 0，不报错 |
-| **每日简报** | `briefing.generate_briefing` | LLM 主路径，规则模板兜底 | 无 `DASHSCOPE_API_KEY` 或调用失败 → 自动模板 |
-| **12306 订票计划** | `travel.build_booking_plan` | 确定性探测 + 约束计算，**只规划不代订** | 无出行事件 → 空计划 + "本时段无需出行" |
+| **数据分析** | `agenda.analytics.analyze_range` | 纯确定性（计数/分类/最忙日/紧凑对） | 无事件 → 全 0，不报错 |
+| **每日简报** | `agenda.briefing.generate_briefing` | LLM 主路径，规则模板兜底 | 无 `DASHSCOPE_API_KEY` 或调用失败 → 自动模板 |
+| **12306 订票计划** | `agenda.travel.build_booking_plan` | 确定性探测 + 约束计算，**只规划不代订** | 无出行事件 → 空计划 + "本时段无需出行" |
 
 > **一句话定位**：Day4 是"把日程喂给一个分析器，吐出一份**可读 + 可执行**的报告"。其中 12306 部分**收集并返回"订票计划数据"**（出发/到达站、几点前到、几点后走、官方跳转链接），把"实名登录 + 验证码 + 支付 + 选车次"这件**只能在 12306 官方完成**的事，原样交还给用户——见 §3.5 与附录 A 的合规说明。
 
@@ -66,13 +119,14 @@
 
 | 文件 | 作用 | 依赖 |
 |------|------|------|
-| `analytics.py` | **纯函数**日程统计：总数、按天/按分类分布、最忙日、相邻紧凑对 | 标准库（`datetime`/`collections`） |
-| `travel.py` | 出行探测（城市词典扫描）+ 车站电报码映射 + **12306 订票计划** + 余票查询 best-effort 跳转 | 标准库（`datetime`/`urllib`） |
-| `briefing.py` | 每日简报：千问（DashScope）生成，**无 key/失败自动降级**为规则模板 | 可选 `openai` + `loguru`（缺失可单测） |
-| `agenda.py` | **编排器**：取数 → 三段并装配 → `AgendaReport` | `crud` + 上述三模块 |
-| `routes/agenda.py` | 端点 `POST /api/agenda/analyze` | `schemas` + `response` + `agenda` |
-| `tests/test_day4.py` | 29 条纯函数测试（analytics / travel / briefing 兜底） | 标准库 |
-| `src/components/AgendaPanel.vue` | 抽屉式报告面板：三段展示 + 简报 TTS 播报 + 订票跳转/复制 | Day2 store、Day3 `useSpeech`、dayjs |
+| `agenda/__init__.py` | 子包入口；对外暴露 `build_agenda_report` | —— |
+| `agenda/analytics.py` | **纯函数**日程统计：总数、按天/按分类分布、最忙日、相邻紧凑对 | 标准库（`datetime`/`collections`） |
+| `agenda/travel.py` | 出行探测（城市词典扫描）+ 车站电报码映射 + **12306 订票计划** + 余票查询 best-effort 跳转 | 标准库（`datetime`/`urllib`） |
+| `agenda/briefing.py` | 每日简报：千问（DashScope）生成，**无 key/失败自动降级**为规则模板 | 可选 `openai` + `loguru`（缺失可单测） |
+| `agenda/orchestrator.py` | **编排器**：取数 → 三段并装配 → `AgendaReport` | `crud` + 上述三模块 |
+| `routes/agenda.py` | 端点 `POST /api/agenda/analyze`（与 `events.py`/`voice.py`/`sse.py` 同级） | `schemas` + `response` + `agenda` |
+| `tests/test_day4.py` | 纯函数测试（analytics / travel / briefing 兜底） | 标准库 |
+| `frontend/src/components/AgendaPanel.vue` | 抽屉式报告面板：三段展示 + 简报 TTS 播报 + 订票跳转/复制 | Day2 store、Day3 `useSpeech`、dayjs |
 
 ### 1.2 改动文件（在既有文件上**增量**）
 
@@ -80,17 +134,19 @@
 |------|------|
 | `crud.py` | 新增 `get_events_by_range(start, end)`（区间取数；Day1 只有按天/按月/全量） |
 | `schemas.py` | 新增请求模型 `AgendaRequest`；新增**文档型**响应模型（`DataAnalysis`/`DailyBriefing`/`BookingPlan`/`AgendaReport`，与 Day1 `RecognizeResponse` 同风格，仅作契约说明） |
-| `main.py` | `include_router(agenda_router)`（其余 `lifespan`/CORS 不动） |
-| `src/api/index.js` | 新增 `analyzeAgenda(payload)`（超时放宽到 60s，简报走 LLM 可能慢） |
-| `src/stores/calendar.js` | 新增 `homeCity`/`agendaVisible`/`agendaLoading`/`agendaReport` 与 `openAgenda`/`closeAgenda`/`runAgenda`/`setHomeCity` |
-| `src/App.vue` | 工具栏加「行程安排」按钮（`isBusy`/`agendaLoading` 禁用），挂载 `<AgendaPanel />` |
+| `main.py` | `from routes.agenda import router as agenda_router` + `app.include_router(agenda_router)`（其余 `lifespan`/CORS 不动） |
+| `frontend/src/api/`（index.js） | 新增 `analyzeAgenda(payload)`（超时放宽到 60s，简报走 LLM 可能慢） |
+| `frontend/src/stores/`（calendar.js） | 新增 `homeCity`/`agendaVisible`/`agendaLoading`/`agendaReport` 与 `openAgenda`/`closeAgenda`/`runAgenda`/`setHomeCity` |
+| `frontend/src/App.vue` | 工具栏加「行程安排」按钮（`isBusy`/`agendaLoading` 禁用），挂载 `<AgendaPanel />` |
 
 ### 1.3 **不需要**做的（避免误改）
 
 | 误以为要改 | 实际 |
 |------------|------|
 | 给事件表加"目的城市/时长"字段 | **不需要**。出行靠标题/描述/分类里的城市词探测；时长沿用 Day3 结论（无时长字段，分析以**事件数量/起点间隔**为主，不臆造时长） |
-| 新建一套 LLM 客户端 | **复用** Day1 `nlp_parser` 的千问范式（同 `base_url`/`qwen-plus`/去 fence 解析）；`briefing.py` 只是把它**惰性化 + 可降级** |
+| 新建一套 LLM 客户端 | **复用** `nlp_parser` 的千问范式（同 `base_url`/`qwen-plus`/去 fence 解析）；`agenda/briefing.py` 只是把它**惰性化 + 可降级** |
+| 改 `intent.py`/`match_resolver.py`/四意图链路 | **不碰**。Day4 是独立新增的"分析/规划"路由，不进意图识别与增删改查链路 |
+| 改 `db/` 同步层或 `routes/sse.py` | **不碰**。Day4 报告是一次性 HTTP 请求，不走本地 IndexedDB 同步、不走 SSE 推送 |
 | 加图表库（ECharts 等） | MVP **不加依赖**，`AgendaPanel` 用 Element Plus + 纯 CSS 柱条即可；需要更强可视化时再引（见附录 B） |
 | 后端去抓取/代订 12306 | **绝不**。只生成计划 + 跳转，详见 §3.5 / 附录 A |
 
@@ -103,25 +159,25 @@ main.py
   └── include_router(routes.agenda.router)            ← Day4 唯一注册改动
 
 routes/agenda.py
-  └── agenda.build_agenda_report(...)
+  └── from agenda import build_agenda_report          ← 子包对外唯一入口
         ├── crud.get_events_by_range(start, end)       ← Day4 新增取数
-        ├── analytics.analyze_range(events, ...)        ← 纯函数
-        ├── briefing.generate_briefing(by_day)          ← LLM 主 + 模板兜底
-        │     └── (可选) Day1 千问范式 OpenAI 客户端（惰性、可降级）
-        └── travel.build_booking_plan(events, home_city)
-              ├── travel.detect_trips(...)              ← 城市词典扫描
-              └── travel.leftticket_url(...)            ← best-effort 跳转
+        ├── agenda.analytics.analyze_range(...)         ← 纯函数
+        ├── agenda.briefing.generate_briefing(...)      ← LLM 主 + 模板兜底
+        │     └── (可选) 千问范式 OpenAI 客户端（惰性、可降级）
+        └── agenda.travel.build_booking_plan(...)
+              ├── agenda.travel.detect_trips(...)       ← 城市词典扫描
+              └── agenda.travel.leftticket_url(...)     ← best-effort 跳转
 
 前端
   App.vue ──「行程安排」按钮── store.openAgenda() / store.runAgenda(scope)
      └── <AgendaPanel/>（el-drawer）
             ├── 数据分析：统计卡片 + CSS 柱条
-            ├── 每日简报：卡片 + useSpeech.speak()（Day3）
+            ├── 每日简报：卡片 + useSpeech.speak()（Day3 composables）
             └── 12306 订票计划：行程卡片 + window.open(deeplink) + 复制 + 免责声明
   api.analyzeAgenda → /api/agenda/analyze（拦截器沿用 Day2/Day3）
 ```
 
-> **依赖单向、可单测**：`analytics`/`travel` 只依赖标准库；`briefing` 把 LLM 收在惰性构造里，缺 key 直接走模板。因此 `tests/test_day4.py` 不装 Whisper/LLM/dateparser 也能全绿（与 Day3 `select_due`/`check_conflict` 一脉相承）。
+> **依赖单向、可单测**：`agenda.analytics`/`agenda.travel` 只依赖标准库；`agenda.briefing` 把 LLM 收在惰性构造里，缺 key 直接走模板。因此 `tests/test_day4.py` 不装 ASR/LLM/dateparser 也能全绿。
 
 ---
 
@@ -166,7 +222,7 @@ analytics.analyze_range(events, start_date, end_date, tight_minutes=30) →
 
 > **为什么放后端算而不是前端？** 一是前端 `monthEvents` 只覆盖"当前视图月"，而分析范围可能跨月（未来7天可能横跨月底）；后端 `get_events_by_range` 一次取齐更准。二是"最忙日/紧凑对"这类逻辑放后端便于被 `test_day4.py` 单测、也便于未来给简报/订票复用同一份口径。
 >
-> **为什么紧凑对复用 ±窗口思路？** 和 Day3 `conflict.check_conflict` 同源：事件无时长，"挨太近"只能用**起点间隔**衡量。这里把"同日相邻两件起点相差 < 30 分钟"标为紧凑对，供简报提醒"留出路程时间"。
+> **为什么紧凑对复用 ±窗口思路？** 和 Day3 的冲突判定同源：事件无时长，"挨太近"只能用**起点间隔**衡量。这里把"同日相邻两件起点相差 < 30 分钟"标为紧凑对，供简报提醒"留出路程时间"。
 
 ### 3.3 每日简报（LLM 主路径 + 模板兜底）
 
@@ -182,7 +238,7 @@ briefing.generate_briefing(by_day) →
   返回 { briefs:[{date, weekday, summary, tips:[...]}], method }
 ```
 
-> **沿用 Day1 的"LLM 主、规则兜底"哲学**：和 `nlp_parser`/`time_parser` 一样，简报也是"能用大模型就用，用不了不致命"。区别在于 `nlp_parser` 在模块顶部 `os.environ["DASHSCOPE_API_KEY"]` **硬取**（没配会启动即崩）；`briefing._client()` 改为**惰性 `os.environ.get` + try**，**没配也能跑**（直接模板），这样 Day4 的分析功能在纯离线机器上仍可演示。
+> **沿用 Day1 的"LLM 主、规则兜底"哲学**：和 `nlp_parser`/`time_utils` 一样，简报也是"能用大模型就用，用不了不致命"。区别在于 `nlp_parser` 在模块顶部 `os.environ["DASHSCOPE_API_KEY"]` **硬取**（没配会启动即崩）；`agenda/briefing._client()` 改为**惰性 `os.environ.get` + try**，**没配也能跑**（直接模板），这样 Day4 的分析功能在纯离线机器上仍可演示。
 
 ### 3.4 12306 订票计划（探测 → 约束 → 跳转/手检兜底）
 
@@ -230,6 +286,19 @@ travel.build_booking_plan(events, home_city, transit_buffer=60) →
 
 ## 四、后端代码（新增 / 增量）
 
+> **导入约定**：后端以 `calendar_backend/` 为根（`uvicorn main:app` 在此目录启动）。子包内模块互相引用用 `from agenda.xxx import ...`；引用根级模块（`crud`/`schemas`/`response`/`nlp_parser`）直接 `from crud import ...`。
+
+### 4.0 `agenda/__init__.py`（子包入口）
+
+```python
+# agenda/__init__.py —— 对外只暴露编排器入口，路由层只 import 这一个
+from agenda.orchestrator import build_agenda_report
+
+__all__ = ["build_agenda_report"]
+```
+
+---
+
 ### 4.1 `crud.py` 增量（区间取数）
 
 ```python
@@ -255,7 +324,7 @@ def get_events_by_range(start_date: str, end_date: str) -> List[Dict]:
 
 ---
 
-### 4.2 `analytics.py`（新增，纯函数）
+### 4.2 `agenda/analytics.py`（新增，纯函数）
 
 ```python
 """
@@ -335,7 +404,7 @@ def analyze_range(
 
 ---
 
-### 4.3 `travel.py`（新增，出行探测 + 12306 计划）
+### 4.3 `agenda/travel.py`（新增，出行探测 + 12306 计划）
 
 ```python
 """
@@ -497,13 +566,13 @@ def build_booking_plan(events: List[Dict[str, Any]], home_city: str,
 
 ---
 
-### 4.4 `briefing.py`（新增，LLM 简报 + 模板兜底）
+### 4.4 `agenda/briefing.py`（新增，LLM 简报 + 模板兜底）
 
 ```python
 """
 每日简报（Day4）。
 
-LLM 主路径复用 Day1 nlp_parser 的千问范式（DashScope OpenAI 兼容、qwen-plus、去 fence 解析），
+LLM 主路径复用 nlp_parser 的千问范式（DashScope OpenAI 兼容、qwen-plus、去 fence 解析），
 但做两点稳健化：
   1. 客户端【惰性构造】：os.environ.get（而非 nlp_parser 的硬取），没配 key 不崩，直接走模板；
   2. 任何异常（无 openai 包 / 超时 / JSON 解析失败）都降级为规则模板（method="fallback"）。
@@ -612,7 +681,7 @@ def generate_briefing(by_day: List[Dict[str, Any]],
 
 ---
 
-### 4.5 `agenda.py`（新增，编排器）
+### 4.5 `agenda/orchestrator.py`（新增，编排器）
 
 ```python
 """
@@ -620,15 +689,17 @@ def generate_briefing(by_day: List[Dict[str, Any]],
 
 把"取数 → 三段（数据分析 / 每日简报 / 12306 订票计划） → 装配"收在一处，
 端点只管把请求参数透传进来。范围/家乡城市/分段都可缺省。
+
+导入说明：本模块在 agenda 子包内，引用同包模块用 from agenda.xxx；引用根级 crud 直接 import。
 """
 
 from datetime import datetime, timedelta
 from typing import Optional, List, Dict, Any
 
 from crud import get_events_by_range
-from analytics import analyze_range
-from briefing import generate_briefing
-from travel import build_booking_plan
+from agenda.analytics import analyze_range
+from agenda.briefing import generate_briefing
+from agenda.travel import build_booking_plan
 
 _WEEKDAY = ["星期一", "星期二", "星期三", "星期四", "星期五", "星期六", "星期日"]
 
@@ -695,7 +766,7 @@ def build_agenda_report(
 ### 4.6 `schemas.py` 增量（请求模型 + 文档型响应模型）
 
 ```python
-# schemas.py —— Day4 新增
+# schemas.py —— Day4 新增（追加到既有 schemas，不动 Day1 既有模型）
 
 from typing import Optional, List, Dict
 from pydantic import BaseModel, Field
@@ -770,10 +841,12 @@ class AgendaReport(BaseModel):
 ### 4.7 `routes/agenda.py`（新增端点）
 
 ```python
+# routes/agenda.py —— 与 routes/events.py / routes/voice.py / routes/sse.py 同级
+
 from fastapi import APIRouter
 from schemas import AgendaRequest
 from response import ok
-from agenda import build_agenda_report
+from agenda import build_agenda_report      # 子包对外唯一入口（agenda/__init__.py 暴露）
 
 router = APIRouter(prefix="/api/agenda", tags=["行程分析"])
 
@@ -797,6 +870,8 @@ def analyze(body: AgendaRequest):
     return ok(report)
 ```
 
+> **`response` 模块约定**：沿用 Day1 既有 `response.ok/fail`（返回 `{status,message,data}` 信封）。若你的项目里 `ok` 定义在别的模块名（如 `utils/response.py`），把 `from response import ok` 换成对应路径即可——其余不变。
+
 ---
 
 ### 4.8 `main.py` 增量（注册路由）
@@ -805,22 +880,24 @@ def analyze(body: AgendaRequest):
 # main.py —— 在 Day1/Day3 既有基础上，仅加一行注册
 
 from routes.agenda import router as agenda_router    # Day4 新增
-# ……Day1/Day3 既有 import 不动……
+# ……Day1/Day3 既有 import（routes.events / routes.voice / routes.sse 等）不动……
 
-# ……app = FastAPI(...) / add_middleware / 既有 include_router 不动……
+# ……app = FastAPI(...) / add_middleware(CORS) / 既有 include_router 不动……
 app.include_router(agenda_router)                     # Day4 新增
 ```
 
-> `lifespan`（`init_db` + Day3 的 `bind_loop`/`set_broadcast`/`start_reminder_loop`/`stop_reminder_loop`）、CORS、其余路由全部保持不变。
+> `lifespan`（`db.init_db` + Day3 的 reminder/SSE 启停）、CORS、其余路由全部保持不变。
 
 ---
 
 ## 五、前端代码（新增 / 增量，沿用 Day2/Day3 约定）
 
-### 5.1 `api/index.js` 增量
+> **导入约定**：前端以 `frontend/src/` 为根，沿用项目既有别名 `@ → src`。API 在 `@/api`，store 在 `@/stores/calendar`，组合式在 `@/composables/*`，组件在 `@/components/*`。
+
+### 5.1 `src/api/index.js` 增量
 
 ```javascript
-// api/index.js —— 在 Day2/Day3 既有基础上新增
+// src/api/index.js —— 在 Day2/Day3 既有基础上新增（http 为既有 axios 实例）
 
 /**
  * 一键行程分析。
@@ -834,10 +911,10 @@ export const analyzeAgenda = (payload = {}) =>
 
 > 拦截器沿用 Day2/Day3：`{status:'error'}` 自动 toast、409 放行交 `EventForm`。Agenda 不涉及 409。
 
-### 5.2 `stores/calendar.js` 增量
+### 5.2 `src/stores/calendar.js` 增量
 
 ```javascript
-// stores/calendar.js —— 在 Day2/Day3 既有 store 上增量
+// src/stores/calendar.js —— 在 Day2/Day3 既有 store 上增量
 import { analyzeAgenda } from '@/api'
 
 export const useCalendarStore = defineStore('calendar', {
@@ -881,12 +958,12 @@ export const useCalendarStore = defineStore('calendar', {
 })
 ```
 
-> **为什么 `homeCity` 用 localStorage？** 这是真实 Vue 应用（非 Claude 内的 Artifact），localStorage 可用，能在刷新后记住家乡城市，省去每次重填。若部署到隐私模式被禁用，`try/catch` 兜底，功能不受影响。
+> **为什么 `homeCity` 用 localStorage？** 这是真实 Vue 应用（非 Claude 内的 Artifact），localStorage 可用，能在刷新后记住家乡城市，省去每次重填。若部署到隐私模式被禁用，`try/catch` 兜底，功能不受影响。注意这与 `frontend/src/db/`（IndexedDB 离线同步）是两套独立存储，Day4 只用 localStorage 存一个城市字符串，不进 IndexedDB 同步链路。
 
-### 5.3 `components/AgendaPanel.vue`（新增）
+### 5.3 `src/components/AgendaPanel.vue`（新增）
 
 ```vue
-<!-- components/AgendaPanel.vue
+<!-- src/components/AgendaPanel.vue
      抽屉式「行程安排」报告面板：范围切换 + 三段展示 + 简报播报 + 12306 跳转/复制。
      设计决策：
      - 用 el-drawer 而非整页：分析是"看一眼就走"的辅助动作，抽屉不打断主日历上下文。
@@ -1133,10 +1210,10 @@ watch(() => store.agendaVisible, (v) => {
 </style>
 ```
 
-### 5.4 `App.vue` 增量（按钮 + 挂载）
+### 5.4 `src/App.vue` 增量（按钮 + 挂载）
 
 ```vue
-<!-- App.vue —— 在 Day2/Day3 既有布局上增量 -->
+<!-- src/App.vue —— 在 Day2/Day3 既有布局上增量 -->
 <template>
   <!-- ……既有头部 / 工具栏…… -->
   <div class="toolbar">
@@ -1154,7 +1231,7 @@ watch(() => store.agendaVisible, (v) => {
     </el-button>
   </div>
 
-  <!-- ……既有 CalendarGrid / EventList / EventForm / RecognitionConfirm…… -->
+  <!-- ……既有 CalendarGrid / EventList / EventForm / RecognitionConfirm / BatchConfirmDialog / SearchBox…… -->
 
   <!-- [Day4] 行程分析抽屉 -->
   <AgendaPanel />
@@ -1164,7 +1241,7 @@ watch(() => store.agendaVisible, (v) => {
 import { onMounted } from 'vue'
 import { Guide } from '@element-plus/icons-vue'
 import { useCalendarStore } from '@/stores/calendar'
-import { useReminder } from '@/composables/useReminder'      // Day3
+import { useReminder } from '@/composables/useReminder'      // Day3（SSE）
 import AgendaPanel from '@/components/AgendaPanel.vue'        // Day4
 
 const store = useCalendarStore()
@@ -1177,7 +1254,7 @@ onMounted(() => {
   }
 })
 
-useReminder()   // Day3：SSE 长连接
+useReminder()   // Day3：SSE 长连接（对接 routes/sse.py）
 </script>
 ```
 
@@ -1188,7 +1265,9 @@ useReminder()   // Day3：SSE 长连接
 ## 六、逻辑测试 `tests/test_day4.py`（纯函数，可直接 `python3` 运行）
 
 ```python
+# tests/test_day4.py —— 在 calendar_backend/tests/ 下；从 agenda 子包导入被测纯函数。
 import sys, os
+# 把 calendar_backend/（tests 的上一级）加进 sys.path，便于 import agenda.* 与 crud
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 _p = _f = 0
@@ -1197,9 +1276,9 @@ def check(name, cond):
     if cond: _p += 1; print(f"  ✓ {name}")
     else:    _f += 1; print(f"  ✗ {name}")
 
-from analytics import analyze_range
-from travel import detect_trips, build_booking_plan, leftticket_url
-from briefing import _fallback, _has_tight
+from agenda.analytics import analyze_range
+from agenda.travel import detect_trips, build_booking_plan, leftticket_url
+from agenda.briefing import _fallback, _has_tight
 
 EV = [
     {"id": 1, "title": "周会",          "event_date": "2026-06-01", "event_time": "10:00", "category": "工作", "reminder": 1, "description": ""},
@@ -1266,10 +1345,12 @@ sys.exit(1 if _f else 0)
 运行：
 
 ```bash
-cd <backend>
+cd calendar_backend
 python3 tests/test_day4.py
-# 结果: 29 通过, 0 失败   （不依赖 Whisper/LLM/dateparser，纯函数即可全绿）
+# 结果: 29 通过, 0 失败   （不依赖 ASR/LLM/dateparser，纯函数即可全绿）
 ```
+
+> **关于 import 路径**：测试通过 `sys.path.insert(..., calendar_backend/)` 让 `from agenda.xxx import ...` 与 `from crud import ...` 都能解析（和后端运行时同一套根）。若你的 `tests/` 里已有 `conftest.py` 统一加根，可删掉这行。
 
 ---
 
@@ -1279,6 +1360,7 @@ python3 tests/test_day4.py
 
 ```bash
 # 后端
+cd calendar_backend
 pip install -r requirements.txt          # Day4 不新增依赖
 export DASHSCOPE_API_KEY=sk-...           # 配了 → 简报走 LLM；不配 → 简报走模板，其余照常
 uvicorn main:app --reload --port 8000
@@ -1394,8 +1476,8 @@ curl -s -X POST "$BASE/agenda/analyze" -H "Content-Type: application/json" \
 - `/docs` 多出 `POST /api/agenda/analyze`（tag：行程分析）。
 - `curl /api/agenda/analyze` 返回三段：`data_analysis` 计数/最忙日/紧凑对正确；`daily_briefing` 配 key 走 `llm`、没配走 `fallback`；`booking_plan` 对异地事件给出"几点前到 / 几点后走 + 站名 + 跳转 + 手检说明"。
 - 前端「行程安排」按钮 → 抽屉三段渲染；简报可 TTS 播报；订票卡片「去 12306 预订」跳官方页、「复制」可复制；底部常驻免责声明；改出发城市/范围会重算。
-- `python3 tests/test_day4.py` → **全绿**（纯函数，不依赖 Whisper/LLM/dateparser）。
-- Day1–3 既有能力**全部回归通过**：手动 CRUD、语音四意图、到点提醒、防冲突，均不受影响（Day4 只新增一个路由 + 一个抽屉，未触碰既有链路）。
+- `python3 tests/test_day4.py` → **全绿**（纯函数，不依赖 ASR/LLM/dateparser）。
+- Day1–3 既有能力**全部回归通过**：手动 CRUD、语音四意图、到点提醒（SSE）、防冲突，均不受影响（Day4 只新增一个路由 + 一个子包 + 一个抽屉，未触碰既有链路、未碰 `intent.py`/`db/`/`routes/sse.py`）。
 
 至此，语音日历从「增删改查 + 语音四意图 + 到点提醒 + 防冲突」再进一步，拥有**「一键把日程喂给 AI，拿回数据分析 + 每日简报 + 12306 订票计划」**的行程规划闭环。
 
@@ -1416,7 +1498,7 @@ curl -s -X POST "$BASE/agenda/analyze" -H "Content-Type: application/json" \
 
 **A.3 车站电报码表的来源**
 
-- `travel.STATION_MAP` 内置常用城市仅为开箱即用；**权威清单**应从 12306 公布的车站名→电报码数据（`station_name.js`）抓取并**缓存到本地表**，定期更新；命中不到的城市，from/to 站留空 + 提示用户在 12306 选择，不影响其它段。
+- `agenda/travel.STATION_MAP` 内置常用城市仅为开箱即用；**权威清单**应从 12306 公布的车站名→电报码数据（`station_name.js`）抓取并**缓存到本地表**，定期更新；命中不到的城市，from/to 站留空 + 提示用户在 12306 选择，不影响其它段。
 
 **A.4 时长缺失下的约束语义**
 
@@ -1424,16 +1506,16 @@ curl -s -X POST "$BASE/agenda/analyze" -H "Content-Type: application/json" \
 
 **A.5 简报为何确定性兜底**
 
-- 与 Day1 `nlp_parser` 同源：LLM 提升体验但不应是单点。`briefing` 把客户端**惰性化 + 全异常降级**，保证"没网/没 key/超时"也能给出一份模板简报，分析功能始终可用。
+- 与 `nlp_parser` 同源：LLM 提升体验但不应是单点。`agenda/briefing` 把客户端**惰性化 + 全异常降级**，保证"没网/没 key/超时"也能给出一份模板简报，分析功能始终可用。
 - 订票计划的输入（目的城市、锚点事件）**全部确定性**（城市词典 + 事件时间），**不让 LLM 直接产出可执行的购票参数**，避免"幻觉出一个不存在的车次/站"。LLM 只负责把简报写得像人话。
 
 ---
 
 ## 附录 B：后续（Day5+）展望
 
+- **第五意图：12306 火车信息查询**：把"查火车"接进 `intent.py`/`nlp_parser` 的意图识别（四意图→五意图），命中后走单独的查询模块抓真实车次/余票/经停/换乘——仍**只查询、只跳转、不代订**（这是 Day4 `candidate_trains` 占位真正落地的第一步）。
 - **事件加"时长/地点"字段**：返程锚改为"末件结束后出发"；冲突判定（Day3）从 ±30 分钟粗判升级为真正区间重叠；订票约束更精确。
 - **出行探测增强**：在确定性城市词典之上，加一层**可选 LLM 抽取**（"下周三去上海开会"→目的=上海、截止=事件时间），但抽取结果仍须落在车站表里、且**经用户确认**才进计划，守住"不幻觉购票参数"。
-- **候选车次（需合规数据源）**：若接入官方/有授权的时刻数据，通过 `travel.TrainSource` 抽象把 `candidate_trains` 填进去（保持上层不变），仍只展示+跳转、不代订。
+- **候选车次（需合规数据源）**：若接入官方/有授权的时刻数据，通过 `agenda.travel.TrainSource` 抽象把 `candidate_trains` 填进去（保持上层不变），仍只展示+跳转、不代订。
 - **报告导出**：把 `AgendaReport` 导出为 `.md`（简报）或 `.ics`（把出行约束作为待办/行程写进日历）。
-- **机票/酒店扩展**：同样的"探测→约束→官方跳转"范式可推广到机票、酒店——边界一致：**只规划、只跳转、不代订**。
 - **可视化升级**：数据分析段在需要时引入 ECharts（按天热力、分类饼图），替换当前纯 CSS 柱条。

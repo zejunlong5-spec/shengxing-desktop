@@ -10,11 +10,8 @@
 from datetime import datetime
 from typing import List, Dict, Any, Optional, Callable
 
-_FMT = "%Y-%m-%d %H:%M"
-
-
-def _to_dt(date_str: str, time_str: str) -> datetime:
-    return datetime.strptime(f"{date_str} {time_str}", _FMT)
+from utils.time_utils import TimeCalculator
+from utils.speech_utils import describe_conflicts
 
 
 def check_conflict(
@@ -38,7 +35,7 @@ def check_conflict(
         from crud import get_events_by_date as fetch   # 延迟导入，避免测试强依赖
 
     try:
-        target = _to_dt(date_str, time_str)
+        target = TimeCalculator.to_datetime(date_str, time_str)
     except (ValueError, TypeError):
         return []   # 时间非法不判冲突，交给上游 Pydantic 校验
 
@@ -47,17 +44,9 @@ def check_conflict(
         if exclude_id is not None and ev.get("id") == exclude_id:
             continue
         try:
-            other = _to_dt(ev["event_date"], ev["event_time"])
+            other = TimeCalculator.to_datetime(ev["event_date"], ev["event_time"])
         except (ValueError, KeyError, TypeError):
             continue
         if abs((target - other).total_seconds()) < window_minutes * 60:
             conflicts.append(ev)
     return conflicts
-
-
-def describe_conflicts(conflicts: List[Dict[str, Any]]) -> str:
-    """生成一句可展示/可播报的冲突说明。"""
-    if not conflicts:
-        return ""
-    parts = [f"{c['event_time']} {c['title']}" for c in conflicts]
-    return "该时段已有安排：" + "，".join(parts)

@@ -2,7 +2,19 @@
   <div class="app-container">
     <header class="app-header">
       <h1 class="app-title">📅 语音日历</h1>
-      <VoiceButton />
+      <div class="header-actions">
+        <!-- [Day4] 行程安排按钮：忙碌或分析中禁用 -->
+        <el-button
+          type="primary" plain
+          :disabled="store.isBusy || store.agendaLoading"
+          :loading="store.agendaLoading"
+          @click="store.openAgenda"
+          style="margin-right: 8px"
+        >
+          行程安排
+        </el-button>
+        <VoiceButton />
+      </div>
     </header>
 
     <main class="app-main">
@@ -18,6 +30,9 @@
     <EventForm />
     <RecognitionConfirm />
     <BatchConfirmDialog />
+
+    <!-- [Day4] 行程分析抽屉 -->
+    <AgendaPanel />
   </div>
 </template>
 
@@ -31,6 +46,7 @@ import EventForm from '@/components/EventForm.vue'
 import RecognitionConfirm from '@/components/RecognitionConfirm.vue'
 import BatchConfirmDialog from '@/components/BatchConfirmDialog.vue'
 import VoiceButton from '@/components/VoiceButton.vue'
+import AgendaPanel from '@/components/AgendaPanel.vue'        // Day4
 
 const store = useCalendarStore()
 const syncStatus = ref('syncing') // syncing | ready | error
@@ -80,6 +96,10 @@ body {
   justify-content: space-between;
   padding: 12px 0;
   margin-bottom: 16px;
+}
+.header-actions {
+  display: flex;
+  align-items: center;
 }
 .app-title {
   font-size: 22px;
