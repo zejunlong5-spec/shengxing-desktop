@@ -10,8 +10,9 @@ from datetime import datetime
 from typing import Optional
 from anthropic import Anthropic
 from loguru import logger
+from config import LLM_MODEL, LLM_TIMEOUT, LLM_MAX_TOKENS
 
-client = Anthropic()   # 自动读取 ANTHROPIC_API_KEY 环境变量
+client = Anthropic(timeout=LLM_TIMEOUT)   # 自动读取 ANTHROPIC_API_KEY 环境变量
 
 _SYSTEM = """
 你是日历助手的 NLP 解析器，将用户指令解析为结构化 JSON。
@@ -22,8 +23,8 @@ _SYSTEM = """
   "intent":  "add" | "query" | "delete" | "update",
   "add":     {{ "date":"YYYY-MM-DD"|null, "time":"HH:MM"|null, "title":"string", "description":"string" }},
   "query":   {{ "start_date":"YYYY-MM-DD"|null, "end_date":"YYYY-MM-DD"|null, "keyword":"string"|null }},
-  "delete":  {{ "date":"YYYY-MM-DD"|null, "keyword":"string" }},
-  "update":  {{ "search_date":"YYYY-MM-DD"|null, "keyword":"string", "new_date":"YYYY-MM-DD"|null, "new_time":"HH:MM"|null, "new_title":"string"|null }},
+  "delete":  {{ "date":"YYYY-MM-DD"|null, "search_time":"HH:MM"|null, "keyword":"string" }},
+  "update":  {{ "search_date":"YYYY-MM-DD"|null, "search_time":"HH:MM"|null, "keyword":"string", "new_date":"YYYY-MM-DD"|null, "new_time":"HH:MM"|null, "new_title":"string"|null }},
   "confidence": 0.0,
   "ambiguity": null
 }}
@@ -49,8 +50,8 @@ def parse_with_llm(text: str) -> dict:
     weekday = _WEEKDAY_MAP[now.weekday()]
 
     resp = client.messages.create(
-        model="claude-sonnet-4-20250514",
-        max_tokens=512,
+        model=LLM_MODEL,
+        max_tokens=LLM_MAX_TOKENS,
         system=_SYSTEM.format(today=today, weekday=weekday),
         messages=[{"role": "user", "content": text}]
     )

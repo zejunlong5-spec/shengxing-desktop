@@ -68,8 +68,6 @@ def parse_time(text: str) -> Tuple[Optional[str], Optional[str], str]:
         t = _extract_explicit_time(text) or _extract_keyword_time(text)
         if t:
             parsed_time = t
-    if parsed_date and not parsed_time:
-        parsed_time = "09:00"
     if not parsed_date:
         return None, None, "failed"
     method = "dateparser" if parts == ["dateparser"] else \

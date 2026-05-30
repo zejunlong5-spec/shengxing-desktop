@@ -46,7 +46,7 @@ class RecognizeResponse(BaseModel):
     """POST /api/voice/recognize 的 data 字段"""
     text:          str            # 识别文本（可能为空）
     confidence:    float          # 0–1
-    model_used:    str            # small / base / tiny / none
+    model_used:    str            # "ali_isi" / "none"
     fallback_used: bool
     warning:       Optional[str]  # 展示给用户的提示
     action:        str            # proceed / confirm_required / manual_input
@@ -87,6 +87,13 @@ class ParseResult(BaseModel):
     confidence: float
     ambiguity:  Optional[str]         = None
     method:     str                   # llm / fallback
+
+
+# ── 语音指令请求（Day3 voice_command）────────────────────────────
+
+class VoiceCommandReq(BaseModel):
+    """POST /api/voice/command 请求体"""
+    text: str = Field(..., min_length=1, max_length=500, description="用户语音识别后的文本")
 
 
 # ── 通用请求 ────────────────────────────────────────────────────
