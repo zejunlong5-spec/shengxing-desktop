@@ -12,129 +12,18 @@
 依赖：仅依赖 intent.py（标准库），可脱离数据库/LLM 单测。
 """
 
-from datetime import datetime, timedelta
+from datetime import datetime
 from typing import Optional, Dict, Any, List
 
-from intent import match_events
+from utils.match_utils import FuzzyEventMatcher
+from utils.time_utils import TimeCalculator
+from utils.text_utils import DateTimeHumanizer
 
 try:
     from loguru import logger
 except ImportError:
     import logging
     logger = logging.getLogger(__name__)
-
-_FMT = "%Y-%m-%d %H:%M"
-
-
-# ────────────────────────────────────────────────────────────────────────────
-# 文案美化（播报 / toast 用）—— 从 voice_command.py 导入以避免循环依赖，
-# 但为独立可测，在此也提供一份本地实现供本模块内部使用
-# ────────────────────────────────────────────────────────────────────────────
-def _humanize_time(time_str: Optional[str]) -> str:
-    """'15:30' -> '下午3点30分'"""
-    if not time_str:
-        return ""
-    try:
-        h, m = map(int, time_str.split(":"))
-    except ValueError:
-        return time_str
-    if h < 6:
-        period, disp = "凌晨", h or 12
-    elif h < 12:
-        period, disp = "上午", h
-    elif h == 12:
-        period, disp = "中午", 12
-    elif h < 18:
-        period, disp = "下午", h - 12
-    else:
-        period, disp = "晚上", h - 12
-    suffix = f"{m}分" if m else ""
-    return f"{period}{disp}点{suffix}"
-
-
-def _humanize_date(date_str: str, today: Optional[datetime] = None) -> str:
-    """'2026-05-31' -> '明天'，超出相对范围则返回 '5月31日'"""
-    today = (today or datetime.now()).date()
-    try:
-        d = datetime.strptime(date_str, "%Y-%m-%d").date()
-    except ValueError:
-        return date_str
-    diff = (d - today).days
-    label = {0: "今天", 1: "明天", 2: "后天", -1: "昨天"}.get(diff)
-    return label or f"{d.month}月{d.day}日"
-
-
-# ────────────────────────────────────────────────────────────────────────────
-# 修改时间计算（绝对 / 相对）
-# ────────────────────────────────────────────────────────────────────────────
-def compute_new_time(
-    target:        Dict[str, Any],
-    new_date:      Optional[str],
-    new_time:      Optional[str],
-    keyword:       Optional[str],
-    delta_minutes: Optional[int],
-) -> Dict[str, Optional[str]]:
-    """
-    根据"绝对新时间"或"推迟/提前相对量"计算目标事件的新日期时间。
-
-    - 相对模式（推迟/提前/顺延）：在原时间上叠加 delta_minutes
-    - 绝对模式：直接用新值；只说了日期没说时间则沿用原事件时间
-    """
-    relative = keyword in ("推迟", "延期", "顺延", "提前")
-    if relative and delta_minutes is not None:
-        sign = -1 if keyword == "提前" else 1
-        try:
-            base = datetime.strptime(
-                f"{target['event_date']} {target['event_time']}", _FMT
-            )
-        except (ValueError, KeyError):
-            return {"event_date": new_date, "event_time": new_time}
-        nt = base + timedelta(minutes=sign * delta_minutes)
-        return {
-            "event_date": nt.strftime("%Y-%m-%d"),
-            "event_time": nt.strftime("%H:%M"),
-        }
-    # 绝对：缺哪边沿用原值
-    return {
-        "event_date": new_date or target.get("event_date"),
-        "event_time": new_time or target.get("event_time"),
-    }
-
-
-# ────────────────────────────────────────────────────────────────────────────
-# 时间窗口过滤
-# ────────────────────────────────────────────────────────────────────────────
-def _filter_by_time(
-    events: List[Dict[str, Any]],
-    time_str: Optional[str],
-    window_minutes: int = 30,
-) -> List[Dict[str, Any]]:
-    """
-    按时间窗口过滤事件，返回在 time_str ± window_minutes 范围内的事件。
-
-    用于 delete/update 场景：用户说了具体时间（如"九点"），先用时间缩小候选范围。
-    窗口设为 ±30 分钟以容忍语音识别的轻微偏差和事件时间的常见偏移。
-    """
-    if not time_str:
-        return events
-    try:
-        target_h, target_m = map(int, time_str.split(":"))
-        target_minutes = target_h * 60 + target_m
-    except (ValueError, AttributeError):
-        return events
-
-    filtered = []
-    for ev in events:
-        ev_time = ev.get("event_time", "")
-        try:
-            eh, em = map(int, ev_time.split(":"))
-            ev_minutes = eh * 60 + em
-        except (ValueError, AttributeError):
-            filtered.append(ev)  # 时间格式异常的事件保留，不丢弃
-            continue
-        if abs(ev_minutes - target_minutes) <= window_minutes:
-            filtered.append(ev)
-    return filtered
 
 
 # ────────────────────────────────────────────────────────────────────────────
@@ -192,9 +81,9 @@ def resolve_matches(
 
     # ── 时间窗口过滤（标题优先，时间辅助缩小范围）─────────────────────
     if time_str:
-        events = _filter_by_time(events, time_str)
+        events = TimeCalculator.filter_by_window(events, time_str)
 
-    matches = match_events(events, title)       # [(event, score), ...]
+    matches = FuzzyEventMatcher.match(events, title)       # [(event, score), ...]
     title_empty = not title
 
     is_update = intent == "update"
@@ -203,7 +92,7 @@ def resolve_matches(
     if not matches and time_str and title:
         # 时间窗口内无匹配，但用户提供了标题关键词
         # 回退：不过滤时间，全量标题匹配（标题优先原则）
-        matches = match_events(original_events, title)
+        matches = FuzzyEventMatcher.match(original_events, title)
         if matches:
             logger.info(
                 f"时间窗口过滤无匹配，回退全量: time={time_str} title={title!r}"
@@ -212,7 +101,7 @@ def resolve_matches(
     # ── 无匹配 ──────────────────────────────────────────────────────────
     if not matches:
         kw_display = f"「{title}」" if title else "相关"
-        day_label = _humanize_date(date_str, today) if date_str else ""
+        day_label = DateTimeHumanizer.date(date_str, today) if date_str else ""
         return {
             "action": "not_found",
             "date":   date_str,
@@ -233,8 +122,8 @@ def resolve_matches(
             "date":   date_str or ev.get("event_date"),
             "event":  ev,
             "speech_fields": {
-                "day_label":  _humanize_date(date_str or ev.get("event_date", ""), today),
-                "time_label": _humanize_time(ev.get("event_time")),
+                "day_label":  DateTimeHumanizer.date(date_str or ev.get("event_date", ""), today),
+                "time_label": DateTimeHumanizer.time(ev.get("event_time")),
                 "title":      ev.get("title", ""),
             },
         }
@@ -251,7 +140,7 @@ def resolve_matches(
             "date":       date_str,
             "candidates": candidates,
             "speech_fields": {
-                "day_label": _humanize_date(date_str, today) if date_str else "",
+                "day_label": DateTimeHumanizer.date(date_str, today) if date_str else "",
                 "count":     len(candidates),
             },
         }
@@ -260,72 +149,20 @@ def resolve_matches(
     if is_update:
         if "event" in result:
             ev = result["event"]
-            nt = compute_new_time(ev, new_date, new_time, update_kw, delta_minutes)
+            nt = TimeCalculator.compute_new_time(ev, new_date, new_time, update_kw, delta_minutes)
             result["new_date"] = nt["event_date"]
             result["new_time"] = nt["event_time"]
             result["speech_fields"]["new_day_label"] = (
-                _humanize_date(nt["event_date"], today) if nt["event_date"] else ""
+                DateTimeHumanizer.date(nt["event_date"], today) if nt["event_date"] else ""
             )
-            result["speech_fields"]["new_time_label"] = _humanize_time(nt["event_time"])
+            result["speech_fields"]["new_time_label"] = DateTimeHumanizer.time(nt["event_time"])
         elif "candidates" in result:
             def _make_proposal(ev: Dict[str, Any]) -> Dict[str, Any]:
-                nt = compute_new_time(ev, new_date, new_time, update_kw, delta_minutes)
+                nt = TimeCalculator.compute_new_time(ev, new_date, new_time, update_kw, delta_minutes)
                 return {**ev, "new_date": nt["event_date"], "new_time": nt["event_time"]}
             result["candidates"] = [_make_proposal(ev) for ev in result["candidates"]]
 
     return result
 
-
-# ────────────────────────────────────────────────────────────────────────────
-# 播报文案构建（供调用方使用，避免硬编码字符串分散在各处）
-# ────────────────────────────────────────────────────────────────────────────
-def build_speech(result: Dict[str, Any], intent: str) -> str:
-    """
-    根据 resolve_matches() 返回的结构生成播报/toast 文案。
-    """
-    action = result.get("action", "")
-    sf = result.get("speech_fields", {})
-
-    # delete 系列
-    if action == "not_found":
-        day = sf.get("day_label", "")
-        kw  = sf.get("kw_display", "相关")
-        return f"{day}没有找到{kw}的安排" if day else f"没有找到{kw}的安排"
-
-    if action == "confirm_delete":
-        return (
-            f"要删除{sf.get('day_label','')}"
-            f"{sf.get('time_label','')}的"
-            f"{sf.get('title','')}吗？"
-        )
-
-    if action == "batch_confirm_delete":
-        day = sf.get("day_label", "")
-        cnt = sf.get("count", 0)
-        return f"{day}共有{cnt}个安排，请逐个确认是否删除" if day else f"共有{cnt}个安排，请逐个确认是否删除"
-
-    if action == "disambiguate_delete":
-        cnt = sf.get("count", 0)
-        return f"找到 {cnt} 个匹配，请选择要删除哪一个"
-
-    # update 系列
-    if action == "confirm_update":
-        return (
-            f"要把{sf.get('title','')}从"
-            f"{sf.get('day_label','')}"
-            f"{sf.get('time_label','')}"
-            f"改到"
-            f"{sf.get('new_day_label','')}"
-            f"{sf.get('new_time_label','')}吗？"
-        )
-
-    if action == "batch_confirm_update":
-        day = sf.get("day_label", "")
-        cnt = sf.get("count", 0)
-        return f"{day}共有{cnt}个安排，请逐个确认修改" if day else f"共有{cnt}个安排，请逐个确认修改"
-
-    if action == "disambiguate_update":
-        cnt = sf.get("count", 0)
-        return f"找到 {cnt} 个匹配，请选择要修改哪一个"
-
-    return ""
+# ── 向后兼容别名（build_speech 已提取到 utils/speech_utils.py）──────────
+from utils.speech_utils import build_speech

@@ -1,14 +1,16 @@
 """
 意图识别 + 文本要素抽取（Day3 增强，向后兼容 Day1/Day2）。
 
-只依赖标准库（re / difflib），可脱离 Whisper/LLM/数据库单测。
+只依赖标准库（re），可脱离 Whisper/LLM/数据库单测。
 
 对外接口：
     detect_intent(text)          -> "add" | "query" | "delete" | "update"
     extract_title(text, intent)  -> str         # 事件标题
     split_update(text)           -> (before, after, kw)  # 拆修改指令
     parse_relative_delta(text)   -> int | None  # 推迟/提前的分钟数
-    match_events(events, title)  -> list[(event, score)]  # 模糊匹配候选
+
+模糊匹配算法已提取到 utils/match_utils.py 的 FuzzyEventMatcher 类。
+中文数字解析已提取到 utils/text_utils.py 的 ChineseNumberParser 类。
 
 优先级修正说明
 --------------
@@ -18,8 +20,10 @@ Day3 修正：update > delete > query > add
 """
 
 import re
-import difflib
-from typing import Optional, Tuple, List, Dict, Any
+from typing import Optional, Tuple, List
+
+from utils.text_utils import ChineseNumberParser
+from utils.match_utils import FuzzyEventMatcher
 
 try:
     from loguru import logger
@@ -65,14 +69,6 @@ _TRIM       = re.compile(r"^(的|了|把|在|去|要|来|吧|呢)+|(的|了|吧|
 
 # 修改关键词（split_update 用）
 _UPDATE_KW  = re.compile(r"(改到|改成|改为|换到|换成|挪到|推迟|提前|延期|顺延|调整到|调到)")
-
-# 中文数字映射（parse_relative_delta 用）
-_CN_NUM = {
-    "零": 0, "一": 1, "两": 2, "二": 2,
-    "三": 3, "四": 4, "五": 5, "六": 6,
-    "七": 7, "八": 8, "九": 9, "十": 10,
-}
-
 
 # ────────────────────────────────────────────────────────────────────────────
 # 基础意图识别
@@ -140,21 +136,6 @@ def split_update(text: str) -> Tuple[str, str, Optional[str]]:
 # ────────────────────────────────────────────────────────────────────────────
 # parse_relative_delta：相对时间差（分钟数，恒正）
 # ────────────────────────────────────────────────────────────────────────────
-def _cn_to_int(token: str) -> Optional[int]:
-    """把 '一''两''十五' 等中文数字转 int（支持到 99）。"""
-    if not token:
-        return None
-    if token.isdigit():
-        return int(token)
-    if token == "十":
-        return 10
-    if "十" in token:
-        left, _, right = token.partition("十")
-        tens = _CN_NUM.get(left, 1) if left else 1
-        ones = _CN_NUM.get(right, 0) if right else 0
-        return tens * 10 + ones
-    return _CN_NUM.get(token)
-
 
 def parse_relative_delta(text: str) -> Optional[int]:
     """
@@ -169,13 +150,14 @@ def parse_relative_delta(text: str) -> Optional[int]:
         一天=1440、两天=2880
         组合：一小时三十分=90
     """
+    cn = ChineseNumberParser.parse
     minutes = 0
     matched = False
 
     # 整数或分数小时（"一个半小时" / "一小时" / "两小时"）
     m_hour = re.search(r"([一二两三四五六七八九十\d]+)\s*个?\s*半?\s*(?:小时|钟头)", text)
     if m_hour:
-        minutes += (_cn_to_int(m_hour.group(1)) or 0) * 60
+        minutes += (cn(m_hour.group(1)) or 0) * 60
         if "半" in m_hour.group(0):
             minutes += 30
         matched = True
@@ -186,7 +168,7 @@ def parse_relative_delta(text: str) -> Optional[int]:
     # 分钟
     m_min = re.search(r"([一二两三四五六七八九十\d]+)\s*分钟?", text)
     if m_min:
-        val = _cn_to_int(m_min.group(1))
+        val = cn(m_min.group(1))
         if val:
             minutes += val
             matched = True
@@ -195,98 +177,15 @@ def parse_relative_delta(text: str) -> Optional[int]:
     if not matched:
         m_day = re.search(r"([一二两三四五六七八九十\d]+)?\s*天", text)
         if m_day:
-            val = _cn_to_int(m_day.group(1) or "一") or 1
+            val = cn(m_day.group(1) or "一") or 1
             return val * 24 * 60
 
     return minutes if matched else None
 
 
-# ────────────────────────────────────────────────────────────────────────────
-# match_events：标题 + 时间联合模糊匹配
-# ────────────────────────────────────────────────────────────────────────────
-def _title_score(query: str, title: str) -> float:
-    """
-    计算 query 与 title 的相似度（0~1）。
-    子串包含关系直接给满分 1.0；否则用编辑距离比。
-    """
-    if not query:
-        return 0.0
-    q, t = query.strip(), title.strip()
-    # 完全包含
-    if q in t or t in q:
-        return 1.0
-    # SequenceMatcher 编辑距离
-    return difflib.SequenceMatcher(None, q, t).ratio()
+# ── 向后兼容别名 ─────────────────────────────────────────────────────────
+# 以下函数已提取到 utils 包，保留模块级别名方便已依赖 intent.py 的调用方平滑迁移
 
+from utils.match_utils import FuzzyEventMatcher
 
-def _time_proximity_score(event_time: Optional[str], query_time: Optional[str]) -> float:
-    """
-    计算时间邻近度（0~1）。
-
-    - diff = 0 分钟 → 1.0（精确匹配）
-    - 每 30 分钟衰减 ~0.17，3 小时（180 分钟）后衰减到 0
-    - query_time 为 None → 返回 0（不影响纯标题匹配）
-
-    公式：max(0, 1.0 - diff_min / 180)
-    """
-    if not query_time or not event_time:
-        return 0.0
-    try:
-        eh, em = map(int, event_time.split(":"))
-        qh, qm = map(int, query_time.split(":"))
-        diff_min = abs((eh * 60 + em) - (qh * 60 + qm))
-        return max(0.0, 1.0 - diff_min / 180.0)
-    except (ValueError, TypeError):
-        return 0.0
-
-
-def match_events(
-    events: List[Dict[str, Any]],
-    title: str,
-    query_time: Optional[str] = None,
-    threshold: float = 0.4,
-) -> List[Tuple[Dict[str, Any], float]]:
-    """
-    在候选事件列表中按标题+时间联合相似度排序，返回 [(event, score), ...]。
-
-    参数：
-        events     : 候选事件列表（通常是某天的所有事件）
-        title      : 从语音中抽取的事件标题关键词
-        query_time : 语音中提到的时间 "HH:MM"（可选，用于时间邻近加分）
-        threshold  : 低于此相似度的结果被过滤掉（默认 0.4）
-
-    评分公式：
-        combined = 0.6 × title_score + 0.4 × time_score
-        - 标题为主（60%），时间为辅（40%）
-        - query_time 为 None 时退化为纯标题匹配
-
-    返回：
-        - title 为空 → 按时间邻近排序（有 query_time）或全返回
-        - 否则 → 相似度 >= threshold 的事件，按分数从高到低排列
-
-    示例（模糊场景）：
-        存储事件: "部门开会" @ 09:00
-        语音识别: "开会" @ 09:00
-        title_score=1.0, time_score=1.0 → combined=1.0 → 命中
-    """
-    if not title:
-        # 无标题时：有 query_time 则按时间邻近排序，否则全部返回
-        if query_time:
-            scored = [
-                (ev, _time_proximity_score(ev.get("event_time"), query_time))
-                for ev in events
-            ]
-            scored.sort(key=lambda p: p[1], reverse=True)
-            return scored
-        return [(e, 0.0) for e in events]
-
-    # 标题 + 时间联合评分
-    scored = []
-    for ev in events:
-        ts = _title_score(title, ev.get("title", ""))
-        tps = _time_proximity_score(ev.get("event_time"), query_time)
-        combined = 0.6 * ts + 0.4 * tps
-        scored.append((ev, combined))
-    filtered = [(ev, s) for ev, s in scored if s >= threshold]
-    filtered.sort(key=lambda p: p[1], reverse=True)
-    return filtered
+match_events = FuzzyEventMatcher.match

@@ -112,11 +112,11 @@ def fuzzy_search_events(
     返回：
         按相似度从高到低排列的事件列表
     """
-    from intent import match_events   # 延迟导入，避免循环依赖
+    from utils.match_utils import FuzzyEventMatcher   # 延迟导入，避免循环依赖
     events = get_events_by_date(date_str)
     if not keyword:
         return events                  # 无关键词则返回当天全部，交前端消歧
-    matched = match_events(events, keyword, query_time=query_time, threshold=threshold)
+    matched = FuzzyEventMatcher.match(events, keyword, query_time=query_time, threshold=threshold)
     return [ev for ev, _score in matched]
 
 
