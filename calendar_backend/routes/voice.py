@@ -115,9 +115,10 @@ def _from_parse_result(pr: dict, raw_text: str = "") -> dict:
     # ── delete ────────────────────────────────────────────────────
     elif intent == "delete":
         d = pr.get("delete") or {}
-        date_str = d.get("date")
-        keyword  = d.get("keyword") or ""
-        params   = {"date": date_str, "keyword": keyword}
+        date_str   = d.get("date")
+        keyword    = d.get("keyword") or ""
+        query_time = d.get("search_time")        # LLM 提取的时间（可选）
+        params     = {"date": date_str, "keyword": keyword, "search_time": query_time}
 
         # 从原始语音文本补充解析时间（LLM delete schema 不含 time）
         time_str = _parse_time_from_text(raw_text)
@@ -144,12 +145,14 @@ def _from_parse_result(pr: dict, raw_text: str = "") -> dict:
         u = pr.get("update") or {}
         search_date = u.get("search_date")
         keyword     = u.get("keyword") or ""
+        query_time  = u.get("search_time")       # LLM 提取的原事件时间（可选）
         new_date    = u.get("new_date")
         new_time    = u.get("new_time")
         new_title   = u.get("new_title")
         params = {
             "search_date": search_date,
             "keyword":     keyword,
+            "search_time": query_time,
             "new_date":    new_date,
             "new_time":    new_time,
             "new_title":   new_title,

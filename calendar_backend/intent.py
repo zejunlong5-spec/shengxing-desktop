@@ -202,7 +202,7 @@ def parse_relative_delta(text: str) -> Optional[int]:
 
 
 # ────────────────────────────────────────────────────────────────────────────
-# match_events：模糊标题匹配
+# match_events：标题 + 时间联合模糊匹配
 # ────────────────────────────────────────────────────────────────────────────
 def _title_score(query: str, title: str) -> float:
     """
@@ -219,35 +219,74 @@ def _title_score(query: str, title: str) -> float:
     return difflib.SequenceMatcher(None, q, t).ratio()
 
 
+def _time_proximity_score(event_time: Optional[str], query_time: Optional[str]) -> float:
+    """
+    计算时间邻近度（0~1）。
+
+    - diff = 0 分钟 → 1.0（精确匹配）
+    - 每 30 分钟衰减 ~0.17，3 小时（180 分钟）后衰减到 0
+    - query_time 为 None → 返回 0（不影响纯标题匹配）
+
+    公式：max(0, 1.0 - diff_min / 180)
+    """
+    if not query_time or not event_time:
+        return 0.0
+    try:
+        eh, em = map(int, event_time.split(":"))
+        qh, qm = map(int, query_time.split(":"))
+        diff_min = abs((eh * 60 + em) - (qh * 60 + qm))
+        return max(0.0, 1.0 - diff_min / 180.0)
+    except (ValueError, TypeError):
+        return 0.0
+
+
 def match_events(
     events: List[Dict[str, Any]],
     title: str,
+    query_time: Optional[str] = None,
     threshold: float = 0.4,
 ) -> List[Tuple[Dict[str, Any], float]]:
     """
-    在候选事件列表中按标题相似度排序，返回 [(event, score), ...]。
+    在候选事件列表中按标题+时间联合相似度排序，返回 [(event, score), ...]。
 
     参数：
-        events    : 候选事件列表（通常是某天的所有事件）
-        title     : 从语音中抽取的事件标题关键词
-        threshold : 低于此相似度的结果被过滤掉（默认 0.4）
+        events     : 候选事件列表（通常是某天的所有事件）
+        title      : 从语音中抽取的事件标题关键词
+        query_time : 语音中提到的时间 "HH:MM"（可选，用于时间邻近加分）
+        threshold  : 低于此相似度的结果被过滤掉（默认 0.4）
+
+    评分公式：
+        combined = 0.6 × title_score + 0.4 × time_score
+        - 标题为主（60%），时间为辅（40%）
+        - query_time 为 None 时退化为纯标题匹配
 
     返回：
-        - title 为空 → 返回全部事件（交上层消歧）
+        - title 为空 → 按时间邻近排序（有 query_time）或全返回
         - 否则 → 相似度 >= threshold 的事件，按分数从高到低排列
 
     示例（模糊场景）：
-        存储事件: "部门开会"
-        语音识别: "开会"
-        _title_score("开会","部门开会") = 1.0  ("开会" in "部门开会")
-        → 命中，score=1.0
+        存储事件: "部门开会" @ 09:00
+        语音识别: "开会" @ 09:00
+        title_score=1.0, time_score=1.0 → combined=1.0 → 命中
     """
     if not title:
+        # 无标题时：有 query_time 则按时间邻近排序，否则全部返回
+        if query_time:
+            scored = [
+                (ev, _time_proximity_score(ev.get("event_time"), query_time))
+                for ev in events
+            ]
+            scored.sort(key=lambda p: p[1], reverse=True)
+            return scored
         return [(e, 0.0) for e in events]
-    scored = [
-        (ev, _title_score(title, ev.get("title", "")))
-        for ev in events
-    ]
+
+    # 标题 + 时间联合评分
+    scored = []
+    for ev in events:
+        ts = _title_score(title, ev.get("title", ""))
+        tps = _time_proximity_score(ev.get("event_time"), query_time)
+        combined = 0.6 * ts + 0.4 * tps
+        scored.append((ev, combined))
     filtered = [(ev, s) for ev, s in scored if s >= threshold]
     filtered.sort(key=lambda p: p[1], reverse=True)
     return filtered
