@@ -10,8 +10,9 @@ from datetime import datetime
 from typing import Optional
 from anthropic import Anthropic
 from loguru import logger
+from config import LLM_MODEL, LLM_TIMEOUT, LLM_MAX_TOKENS
 
-client = Anthropic()   # 自动读取 ANTHROPIC_API_KEY 环境变量
+client = Anthropic(timeout=LLM_TIMEOUT)   # 自动读取 ANTHROPIC_API_KEY 环境变量
 
 _SYSTEM = """
 你是日历助手的 NLP 解析器，将用户指令解析为结构化 JSON。
@@ -49,8 +50,8 @@ def parse_with_llm(text: str) -> dict:
     weekday = _WEEKDAY_MAP[now.weekday()]
 
     resp = client.messages.create(
-        model="claude-sonnet-4-20250514",
-        max_tokens=512,
+        model=LLM_MODEL,
+        max_tokens=LLM_MAX_TOKENS,
         system=_SYSTEM.format(today=today, weekday=weekday),
         messages=[{"role": "user", "content": text}]
     )

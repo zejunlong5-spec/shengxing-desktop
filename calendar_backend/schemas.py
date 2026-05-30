@@ -46,7 +46,7 @@ class RecognizeResponse(BaseModel):
     """POST /api/voice/recognize 的 data 字段"""
     text:          str            # 识别文本（可能为空）
     confidence:    float          # 0–1
-    model_used:    str            # small / base / tiny / none
+    model_used:    str            # "ali_isi" / "none"
     fallback_used: bool
     warning:       Optional[str]  # 展示给用户的提示
     action:        str            # proceed / confirm_required / manual_input

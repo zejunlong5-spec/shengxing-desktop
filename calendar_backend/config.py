@@ -8,14 +8,6 @@ All values can be overridden via environment variables for deployment flexibilit
 import os
 
 
-# ── Whisper 模型降级链 ────────────────────────────────────────────
-# (模型尺寸, 最低可接受置信度)
-WHISPER_MODEL_CHAIN = [
-    ("small", 0.65),
-    ("base",  0.50),
-    ("tiny",  0.0),      # 兜底，不设下限
-]
-
 # ── 置信度阈值 ────────────────────────────────────────────────────
 HIGH_CONFIDENCE   = 0.65   # Proceed without user confirmation
 MEDIUM_CONFIDENCE = 0.40   # Show confirmation dialog
@@ -47,5 +39,5 @@ TTS_FORMAT = os.getenv("TTS_FORMAT", "mp3")
 DB_TIMEOUT = float(os.getenv("DB_TIMEOUT", "5.0"))
 
 # ── CORS ──────────────────────────────────────────────────────────
-_CORS_DEFAULT = "http://localhost:5173,http://127.0.0.1:5173,http://localhost:4173"
+_CORS_DEFAULT = "http://localhost:5173,http://127.0.0.1:5173,http://localhost:4173,http://[::1]:5173"
 CORS_ORIGINS = os.getenv("CORS_ORIGINS", _CORS_DEFAULT).split(",")

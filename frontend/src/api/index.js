@@ -70,7 +70,7 @@ export const getCalendarEnrichment = (year, month) =>
  * 响应 data 字段（Day1 RecognizeResponse）：
  *   text          string  识别文本（可能为空字符串）
  *   confidence    number  置信度 0–1
- *   model_used    string  small / base / tiny / none
+ *   model_used    string  "ali_isi" / "none"
  *   fallback_used boolean 是否触发了模型降级
  *   warning       string? 需展示给用户的提示（如"置信度偏低"）
  *   action        string  proceed | confirm_required | manual_input

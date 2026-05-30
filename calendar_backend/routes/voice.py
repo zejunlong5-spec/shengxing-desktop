@@ -9,7 +9,7 @@ from intent import detect_intent, extract_title
 from time_parser import parse_time
 from schemas import VoiceParseRequest
 from tts import synthesize, VOICES
-from config import TTS_FORMAT
+from config import TTS_FORMAT, HIGH_CONFIDENCE, MEDIUM_CONFIDENCE
 from loguru import logger
 
 router = APIRouter(prefix="/api/voice", tags=["语音交互"])
@@ -24,9 +24,9 @@ class SynthesizeRequest(BaseModel):
 
 def _action(confidence: float, text: str) -> str:
     """将置信度映射为前端指令"""
-    if not text:          return "manual_input"
-    if confidence >= 0.65: return "proceed"
-    if confidence >= 0.40: return "confirm_required"
+    if not text:                       return "manual_input"
+    if confidence >= HIGH_CONFIDENCE:   return "proceed"
+    if confidence >= MEDIUM_CONFIDENCE: return "confirm_required"
     return "manual_input"
 
 
