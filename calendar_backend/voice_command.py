@@ -21,14 +21,16 @@
         return result   # 直接返回给前端
 
 返回值 action 字段含义（前端据此展示不同 UI）：
-    prefill_create     → 打开预填创建表单
-    show_date          → 展示查询结果
-    confirm_delete     → 弹单条事件删除确认框
-    disambiguate_delete→ 展示多候选，让用户选择要删哪个
-    confirm_update     → 弹修改确认框（含新日期/时间预览）
-    disambiguate_update→ 展示多候选，让用户选择要改哪个
-    need_time          → 提示用户补充日期信息
-    not_found          → 该日期/关键词无匹配事件
+    prefill_create       → 打开预填创建表单
+    show_date            → 展示查询结果
+    confirm_delete       → 弹单条事件删除确认框
+    batch_confirm_delete → 多条事件逐个弹窗确认删除（只给时间不给标题时）
+    disambiguate_delete  → 展示多候选，让用户选择要删哪个
+    confirm_update       → 弹修改确认框（含新日期/时间预览）
+    batch_confirm_update → 多条事件逐个弹窗确认修改
+    disambiguate_update  → 展示多候选，让用户选择要改哪个
+    need_time            → 提示用户补充日期信息
+    not_found            → 该日期/关键词无匹配事件
 
 依赖（parse_time / fetch / speak）均可注入，脱离重型依赖可直接单测。
 """
@@ -42,17 +44,14 @@ from intent import (
     extract_title,
     split_update,
     parse_relative_delta,
-    match_events,
 )
+from match_resolver import resolve_matches, build_speech
 
 try:
     from loguru import logger
 except ImportError:
     import logging
     logger = logging.getLogger(__name__)
-
-_FMT = "%Y-%m-%d %H:%M"
-
 
 # ────────────────────────────────────────────────────────────────────────────
 # 文案美化（播报 / toast 用）
@@ -104,43 +103,6 @@ def _query_speech(date_str: str, events: List[Dict[str, Any]],
 
 
 # ────────────────────────────────────────────────────────────────────────────
-# 修改时间计算（绝对 / 相对）
-# ────────────────────────────────────────────────────────────────────────────
-def _compute_new_time(
-    target:        Dict[str, Any],
-    new_date:      Optional[str],
-    new_time:      Optional[str],
-    keyword:       Optional[str],
-    delta_minutes: Optional[int],
-) -> Dict[str, Optional[str]]:
-    """
-    根据"绝对新时间"或"推迟/提前相对量"计算目标事件的新日期时间。
-
-    - 相对模式（推迟/提前/顺延）：在原时间上叠加 delta_minutes
-    - 绝对模式：直接用新值；只说了日期没说时间则沿用原事件时间
-    """
-    relative = keyword in ("推迟", "延期", "顺延", "提前")
-    if relative and delta_minutes is not None:
-        sign = -1 if keyword == "提前" else 1
-        try:
-            base = datetime.strptime(
-                f"{target['event_date']} {target['event_time']}", _FMT
-            )
-        except (ValueError, KeyError):
-            return {"event_date": new_date, "event_time": new_time}
-        nt = base + timedelta(minutes=sign * delta_minutes)
-        return {
-            "event_date": nt.strftime("%Y-%m-%d"),
-            "event_time": nt.strftime("%H:%M"),
-        }
-    # 绝对：缺哪边沿用原值
-    return {
-        "event_date": new_date or target.get("event_date"),
-        "event_time": new_time or target.get("event_time"),
-    }
-
-
-# ────────────────────────────────────────────────────────────────────────────
 # 默认时间解析（当未注入 parse_time 时的简单 fallback）
 # ────────────────────────────────────────────────────────────────────────────
 def _default_parse_time(text: str, today: Optional[datetime] = None):
@@ -174,8 +136,9 @@ def _default_parse_time(text: str, today: Optional[datetime] = None):
             date_str = (now + timedelta(days=delta or 7)).strftime("%Y-%m-%d")
 
     # 时间（简单正则）
+    # [午晨上] 的 "上" 用于匹配 "早上"、"晚上"
     m_t = re.search(
-        r"([上下早晚中凌]?[午晨]?)([一两三四五六七八九十\d]+)\s*点([半一两三四五六七八九十\d]*分?)",
+        r"([上下早晚中凌]?[午晨上]?)([一两三四五六七八九十\d]+)\s*点([半一两三四五六七八九十\d]*分?)",
         text
     )
     if m_t:
@@ -266,6 +229,8 @@ def handle_command(
     if intent == "query":
         date_str, _, _ = parse_time(text)
         if not date_str:
+            date_str, _, _ = _default_parse_time(text)
+        if not date_str:
             return {
                 "intent": intent,
                 "action": "need_time",
@@ -287,6 +252,8 @@ def handle_command(
     # ════════════════════════════════════════════════════════════════════════
     if intent == "add":
         date_str, time_str, method = parse_time(text)
+        if not date_str:
+            date_str, time_str, _ = _default_parse_time(text)
         title = extract_title(text, "add")
         if not date_str:
             return {
@@ -312,6 +279,9 @@ def handle_command(
     # ════════════════════════════════════════════════════════════════════════
     if intent == "delete":
         date_str, time_str, _ = parse_time(text)
+        # 回退：dateparser 对含噪声文本可能失败，用内置规则兜底
+        if not date_str:
+            date_str, time_str, _ = _default_parse_time(text)
         title = extract_title(text, "delete")
 
         if not date_str:
@@ -322,44 +292,11 @@ def handle_command(
                 "speech": "请说明要取消哪一天的安排",
             }
 
-        events  = fetch(date_str)
-        matches = match_events(events, title, query_time=time_str)     # [(event, score), ...]
-        day_label = humanize_date(date_str, today)
-
-        # 未找到
-        if not matches:
-            kw_display = f"“{title}”" if title else "相关"
-            return {
-                "intent": intent,
-                "action": "not_found",
-                "date":   date_str,
-                "title":  title,
-                "speech": f"{day_label}没有找到{kw_display}的安排",
-            }
-
-        # 单条 → 直接弹确认
-        if len(matches) == 1:
-            ev = matches[0][0]
-            return {
-                "intent": intent,
-                "action": "confirm_delete",
-                "date":   date_str,
-                "event":  ev,
-                "speech": (
-                    f"要删除{day_label}{humanize_time(ev['event_time'])}的"
-                    f"{ev['title']}吗？"
-                ),
-            }
-
-        # 多条 → 消歧
-        candidates = [ev for ev, _ in matches]
-        return {
-            "intent":     intent,
-            "action":     "disambiguate_delete",
-            "date":       date_str,
-            "candidates": candidates,
-            "speech":     f"找到 {len(candidates)} 个匹配，请选择要删除哪一个",
-        }
+        events = fetch(date_str)
+        result = resolve_matches(events, title, "delete", today,
+                                 date_str=date_str, time_str=time_str)
+        speech = build_speech(result, "delete")
+        return {"intent": intent, **result, "speech": speech}
 
     # ════════════════════════════════════════════════════════════════════════
     # 修改：split_update → 模糊匹配 → 计算新时间 → 确认 / 消歧
@@ -367,7 +304,10 @@ def handle_command(
     if intent == "update":
         before, after, kw = split_update(text)
         # 从"原事件侧"解析日期与标题
-        orig_date, time_str, _ = parse_time(before)
+        orig_date, orig_time, _ = parse_time(before)
+        # 回退：dateparser 对含噪声文本可能失败，用内置规则兜底
+        if not orig_date:
+            orig_date, orig_time, _ = _default_parse_time(before)
         title = extract_title(before, "update")
 
         if not orig_date:
@@ -378,61 +318,20 @@ def handle_command(
                 "speech": "请说明要修改哪一天的哪件事",
             }
 
-        events  = fetch(orig_date)
-        matches = match_events(events, title, query_time=time_str)
-        day_label = humanize_date(orig_date, today)
-
-        if not matches:
-            kw_display = f"“{title}”" if title else "相关"
-            return {
-                "intent": intent,
-                "action": "not_found",
-                "date":   orig_date,
-                "title":  title,
-                "speech": f"{day_label}没有找到{kw_display}的安排",
-            }
-
-        # 从"新时间侧"解析新日期/时间
+        events = fetch(orig_date)
         new_date = new_time = None
         if after:
             new_date, new_time, _ = parse_time(after)
-        # 同时尝试解析相对时间差（"推迟一小时" / "提前30分钟"）
         delta_minutes = parse_relative_delta(after or text)
 
-        def make_proposal(ev: Dict[str, Any]) -> Dict[str, Any]:
-            """为单个事件生成修改提案（含 new_date / new_time）。"""
-            nt = _compute_new_time(ev, new_date, new_time, kw, delta_minutes)
-            return {**ev, "new_date": nt["event_date"], "new_time": nt["event_time"]}
-
-        # 单条 → 直接弹修改确认
-        if len(matches) == 1:
-            ev = matches[0][0]
-            p  = make_proposal(ev)
-            return {
-                "intent":   intent,
-                "action":   "confirm_update",
-                "event":    ev,
-                "new_date": p["new_date"],
-                "new_time": p["new_time"],
-                "speech": (
-                    f"要把{ev['title']}从"
-                    f"{humanize_date(ev['event_date'], today)}"
-                    f"{humanize_time(ev['event_time'])}"
-                    f"改到"
-                    f"{humanize_date(p['new_date'], today) if p['new_date'] else ''}"
-                    f"{humanize_time(p['new_time'])}吗？"
-                ),
-            }
-
-        # 多条 → 消歧（每条候选都附带提案）
-        candidates = [make_proposal(ev) for ev, _ in matches]
-        return {
-            "intent":     intent,
-            "action":     "disambiguate_update",
-            "date":       orig_date,
-            "candidates": candidates,
-            "speech":     f"找到 {len(matches)} 个匹配，请选择要修改哪一个",
-        }
+        result = resolve_matches(
+            events, title, "update", today, date_str=orig_date,
+            time_str=orig_time,
+            new_date=new_date, new_time=new_time,
+            delta_minutes=delta_minutes, update_kw=kw,
+        )
+        speech = build_speech(result, "update")
+        return {"intent": intent, **result, "speech": speech}
 
     # 兜底（理论上不会到这里）
     return {"intent": intent, "action": "not_found", "speech": "暂不支持该指令"}

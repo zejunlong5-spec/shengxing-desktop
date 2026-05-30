@@ -17,6 +17,9 @@ http.interceptors.response.use(
     return res.data // 直接返回 { status, message, data }
   },
   (err) => {
+    // [Day3] 时段冲突：不弹错误 toast，交给 EventForm 弹确认
+    if (err.response?.status === 409) return Promise.reject(err)
+
     // 网络错误 / 后端 4xx 5xx（HTTPException detail）
     const msg =
       err.response?.data?.detail?.message ||
@@ -46,10 +49,12 @@ export const getEventsByMonth = (year, month) =>
   http.get('/events', { params: { year, month } })
 
 /** 创建事件 */
-export const createEvent = (data) => http.post('/events', data)
+export const createEvent = (data, force = false) =>
+  http.post('/events', data, { params: force ? { force: true } : {} })
 
 /** 修改事件 */
-export const updateEvent = (id, data) => http.put(`/events/${id}`, data)
+export const updateEvent = (id, data, force = false) =>
+  http.put(`/events/${id}`, data, { params: force ? { force: true } : {} })
 
 /** 删除事件 */
 export const deleteEvent = (id) => http.delete(`/events/${id}`)

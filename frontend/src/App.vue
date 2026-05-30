@@ -17,16 +17,19 @@
 
     <EventForm />
     <RecognitionConfirm />
+    <BatchConfirmDialog />
   </div>
 </template>
 
 <script setup>
 import { onMounted, ref } from 'vue'
 import { useCalendarStore } from '@/stores/calendar'
+import { useReminder } from '@/composables/useReminder'
 import CalendarGrid from '@/components/CalendarGrid.vue'
 import EventList from '@/components/EventList.vue'
 import EventForm from '@/components/EventForm.vue'
 import RecognitionConfirm from '@/components/RecognitionConfirm.vue'
+import BatchConfirmDialog from '@/components/BatchConfirmDialog.vue'
 import VoiceButton from '@/components/VoiceButton.vue'
 
 const store = useCalendarStore()
@@ -42,7 +45,15 @@ onMounted(async () => {
     store.fetchDayEvents(store.selectedDate)
     store.fetchMonthEvents()
   }
+
+  // [Day3] 首次进入申请系统通知权限（被拒也没关系，降级为应用内通知）
+  if ('Notification' in window && Notification.permission === 'default') {
+    Notification.requestPermission().catch(() => {})
+  }
 })
+
+// [Day3] 建立 SSE 长连接（内部 onMounted 自动 connect，onUnmounted 自动断开）
+useReminder()
 </script>
 
 <style>
@@ -94,6 +105,18 @@ body {
 @media (max-width: 700px) {
   .app-main {
     grid-template-columns: 1fr;
+  }
+  .app-container {
+    padding: 12px;
+    /* 避开 iOS 底部 Home 指示条 */
+    padding-bottom: calc(12px + env(safe-area-inset-bottom));
+  }
+  .voice-btn {           /* 触屏放大语音按钮，更易长按 */
+    width: 52px;
+    height: 52px;
+  }
+  .date-cell {           /* 日历格子命中区不小于 44px */
+    min-height: 44px;
   }
 }
 </style>
