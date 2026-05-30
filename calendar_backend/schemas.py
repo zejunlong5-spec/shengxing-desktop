@@ -89,6 +89,13 @@ class ParseResult(BaseModel):
     method:     str                   # llm / fallback
 
 
+# ── 语音指令请求（Day3 voice_command）────────────────────────────
+
+class VoiceCommandReq(BaseModel):
+    """POST /api/voice/command 请求体"""
+    text: str = Field(..., min_length=1, max_length=500, description="用户语音识别后的文本")
+
+
 # ── 通用请求 ────────────────────────────────────────────────────
 
 class VoiceParseRequest(BaseModel):

@@ -62,43 +62,40 @@ export const searchEvents = (keyword, date) =>
 export const getCalendarEnrichment = (year, month) =>
   http.get(`/events/enrich/${year}/${month}`)
 
-// ---- 语音接口（下午用） ----
+// ---- 语音接口（Day3 统一管道） ----
 
 /**
- * 上传音频 → 识别文字
+ * 上传音频 → 结构化参数（一次请求完成全链路）
  *
- * 响应 data 字段（Day1 RecognizeResponse）：
- *   text          string  识别文本（可能为空字符串）
- *   confidence    number  置信度 0–1
- *   model_used    string  "ali_isi" / "none"
- *   fallback_used boolean 是否触发了模型降级
- *   warning       string? 需展示给用户的提示（如"置信度偏低"）
- *   action        string  proceed | confirm_required | manual_input
- *   intent        string? 仅 action=proceed 时有值（粗判意图）
+ * 后端自动完成：ASR → LLM 解析（规则兜底）→ 模糊事件匹配
+ *
+ * 响应 data 字段：
+ *   text        string  识别文本
+ *   confidence  number  置信度 0–1
+ *   intent      string  "add" | "query" | "delete" | "update"
+ *   action      string  prefill_create | show_date | confirm_delete |
+ *                       disambiguate_delete | confirm_update |
+ *                       disambiguate_update | need_time | not_found
+ *   params      object  各 action 对应的参数字典
+ *   candidates  array   匹配到的候选事件列表
+ *   speech      string  可播报/toast 的文案
+ *   ambiguity   string? 歧义说明
+ *   method      string  "llm" | "rule"
+ *
+ * 前端按 action 分支处理：
+ *   prefill_create      → openForm(params)
+ *   show_date           → fetchAndShowCalendar(params.start_date)
+ *   confirm_delete      → showDeleteConfirm(candidates[0], speech)
+ *   disambiguate_delete → showPickList(candidates)
+ *   confirm_update      → showUpdateConfirm(candidates[0], params, speech)
+ *   disambiguate_update → showPickList(candidates)
+ *   need_time           → showToast(speech)
+ *   not_found           → showToast(speech)
  */
 export const recognizeVoice = (audioBlob) => {
   const form = new FormData()
   form.append('file', audioBlob, 'recording.wav')
-  // 不手动设 Content-Type，让浏览器自动加 boundary 参数
   return http.post('/voice/recognize', form, {
-    timeout: 30000, // Whisper 识别可能比较慢
+    timeout: 30000,
   })
 }
-
-/**
- * 文字 → 结构化意图
- *
- * 响应 data 字段（Day1 ParseResult）：
- *   intent     "add" | "query" | "delete" | "update"
- *   add        { date, time, title, description }     仅 intent=add 时非空
- *   query      { start_date, end_date, keyword }      仅 intent=query 时非空
- *   delete     { date, keyword }                       仅 intent=delete 时非空
- *   update     { search_date, keyword, new_date, new_time, new_title }
- *   confidence number  0–1
- *   ambiguity  string? 歧义说明（如"未指定具体年份"）
- *   method     "llm" | "fallback"
- *
- * 注意：后端嵌套结构，前端要根据 intent 取对应子对象。
- */
-export const parseVoiceText = (text) =>
-  http.post('/voice/parse', { text })

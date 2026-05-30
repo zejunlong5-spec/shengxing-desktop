@@ -63,7 +63,7 @@ import { useVoicePipeline } from '@/composables/useVoicePipeline'
 
 const store = useCalendarStore()
 const { startRecording, stopRecording } = useRecorder()
-const { handleVoiceText } = useVoicePipeline()
+const { handleStructuredResult } = useVoicePipeline()
 
 const hintText = computed(() => {
   const map = {
@@ -88,33 +88,38 @@ async function onClick() {
 }
 
 /**
- * 根据 Day1 后端返回的 action 分流：
- *   proceed          → 直接进入解析+处理流水线
- *   confirm_required → 弹文本框让用户确认
- *   manual_input     → 提示用户手动输入
+ * 根据置信度分流（Day3 统一管道）：
+ *   confidence >= HIGH (0.65) → 直接执行结构化结果
+ *   confidence >= MED  (0.40) → 弹文本框让用户确认后再执行
+ *   confidence <  MED          → 提示用户手动输入
  */
-async function dispatchByAction(rec) {
-  const { text, action, warning } = rec
+async function dispatchByAction(data) {
+  const { text, confidence } = data
+  const HIGH = 0.65
+  const MED = 0.40
 
-  if (action === 'manual_input' || !text) {
-    ElMessage.warning(warning || '没有听清，请手动输入或重新录制')
+  if (!text || confidence < MED) {
+    ElMessage.warning('没有听清，请手动输入或重新录制')
     store.setVoiceState('idle')
     return
   }
 
-  if (action === 'confirm_required') {
-    // 交给 RecognitionConfirm 组件处理
-    store.openRecognitionConfirm(rec)
-    // 注意：保持 voiceState=processing 直到用户确认或取消
+  if (confidence < HIGH) {
+    // 中置信度：交 RecognitionConfirm 确认
+    store.openRecognitionConfirm({
+      text,
+      confidence,
+      warning: data.speech || '识别置信度偏低，请确认文本',
+      // 保存完整结构化结果，确认后直接使用
+      structured: data,
+    })
     return
   }
 
-  // action === 'proceed'
-  if (warning) ElMessage.info(warning) // 偶尔置信度刚过线时也给提示
+  // 高置信度：直接执行
   try {
-    await handleVoiceText(text)
+    handleStructuredResult(data)
   } finally {
-    // 安全兜底：无论流水线是否异常，都回到 idle
     store.setVoiceState('idle')
   }
 }
