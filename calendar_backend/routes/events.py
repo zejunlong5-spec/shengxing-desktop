@@ -7,6 +7,7 @@ from crud import (
     get_events_by_date, get_events_by_month,
     update_event, delete_event, search_events
 )
+from enrichment import get_month_enrichment
 
 router = APIRouter(prefix="/api/events", tags=["事件管理"])
 
@@ -61,3 +62,10 @@ def remove_event(event_id: int):
     if not delete_event(event_id):
         fail("事件不存在", 404)
     return ok(msg="事件已删除")
+
+
+@router.get("/enrich/{year}/{month}")
+def calendar_enrich(year: int, month: int):
+    """返回指定月份的农历、节气、节假日富化数据"""
+    data = get_month_enrichment(year, month)
+    return ok(data)
