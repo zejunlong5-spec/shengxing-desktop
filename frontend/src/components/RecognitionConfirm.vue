@@ -41,11 +41,12 @@
 
 <script setup>
 import { ref, computed, watch, nextTick } from 'vue'
+import { ElMessage } from 'element-plus'
 import { useCalendarStore } from '@/stores/calendar'
 import { useVoicePipeline } from '@/composables/useVoicePipeline'
 
 const store = useCalendarStore()
-const { handleVoiceText } = useVoicePipeline()
+const { handleStructuredResult } = useVoicePipeline()
 
 const textInput = ref(null)
 const editedText = ref('')
@@ -74,9 +75,18 @@ async function onConfirm() {
   const text = editedText.value.trim()
   if (!text) return
   store.closeRecognitionConfirm()
-  // 用户确认后的文本进入正常流水线
+
   try {
-    await handleVoiceText(text)
+    // Day3：优先使用后端已解析好的结构化结果
+    const structured = store.pendingRecognition?.structured
+    if (structured) {
+      // 用户可能修改了文本，更新 structured 中的 text
+      handleStructuredResult({ ...structured, text })
+    } else {
+      // 兼容旧格式：只有文本没有结构化结果
+      // （理论上不会走到这里，因为 VoiceButton 总会传 structured）
+      ElMessage.warning('暂不支持手动输入，请重新录音')
+    }
   } finally {
     store.setVoiceState('idle')
   }

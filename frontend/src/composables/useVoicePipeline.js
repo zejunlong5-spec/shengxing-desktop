@@ -1,252 +1,202 @@
 import { useCalendarStore } from '@/stores/calendar'
-import { parseVoiceText } from '@/api'
-import { ElMessage, ElMessageBox } from 'element-plus'
+import { ElMessage } from 'element-plus'
 
 /**
- * 语音结果处理流水线。
+ * 语音结果处理流水线（Day3 统一管道版）。
  *
- * 入口：handleVoiceText(text)
- *   text 为已经过用户确认（或置信度足够高）的识别文本。
+ * 入口：handleStructuredResult(data)
+ *   data 为 POST /api/voice/recognize 返回的完整结构化结果：
+ *   { text, confidence, intent, action, params, candidates, speech, ... }
  *
- * 输出：完成事件操作 + 刷新 UI
- *
- * 各意图完整流程：
- *
- *   add:
- *     text → parse → 得到 parsed.add = {date, time, title, description}
- *     → 打开预填表单 → 用户确认 → 创建事件
- *
- *   query:
- *     text → parse → 得到 parsed.query = {start_date, end_date, keyword}
- *     → 跳转日历到该日 → 加载事件列表 → toast 提示
- *
- *   delete:
- *     text → parse → 得到 parsed.delete = {date, keyword}
- *     → 搜索匹配事件 → 用户确认 → 删除
- *
- *   update:
- *     text → parse → 得到 parsed.update = {search_date, keyword,
- *                                          new_date, new_time, new_title}
- *     → 搜索原事件 → 打开编辑表单预填新值 → 用户确认 → 更新
+ * 后端已完成：ASR → NLP → 事件模糊匹配。
+ * 前端只需按 action 字段展示对应 UI。
  */
 export function useVoicePipeline() {
   const store = useCalendarStore()
 
   /**
-   * 主入口：接收已确认的文本，调后端解析后按意图分发。
+   * 主入口：接收统一格式的结构化结果，按 action 分发。
    */
-  async function handleVoiceText(text) {
-    if (!text) return
+  function handleStructuredResult(data) {
+    if (!data) return
 
-    // 第一步：调后端 LLM 解析（fallback 由后端内部完成）
-    let parsed
-    try {
-      const res = await parseVoiceText(text)
-      parsed = res.data
-    } catch {
-      // 拦截器已弹错误提示
-      return
-    }
+    const { action, params, candidates, speech } = data
 
-    // method=llm 是主路径，fallback 是降级路径
-    if (parsed.method === 'fallback') {
-      ElMessage.info('已使用本地解析，建议核对预填信息')
-    }
+    switch (action) {
+      // ── 添加：打开预填创建表单 ────────────────────────
+      case 'prefill_create':
+        handlePrefillCreate(params, speech)
+        break
 
-    // 后端识别到的歧义（如"3号"未指定月份）
-    if (parsed.ambiguity) {
-      ElMessage.warning(parsed.ambiguity)
-    }
+      // ── 查询：跳转日历 + 展示事件 ──────────────────────
+      case 'show_date':
+        handleShowDate(params, speech)
+        break
 
-    // 第二步：按 intent 分发到对应处理器
-    switch (parsed.intent) {
-      case 'add':
-        return handleAdd(parsed.add)
-      case 'query':
-        return handleQuery(parsed.query)
-      case 'delete':
-        return handleDelete(parsed.delete)
-      case 'update':
-        return handleUpdate(parsed.update)
+      // ── 单条删除确认：打开编辑弹窗（含删除按钮）───────
+      case 'confirm_delete':
+        handleConfirmDelete(params, candidates, speech)
+        break
+
+      // ── 多条删除消歧：toast 列表 + 跳转日期 ──────────
+      case 'disambiguate_delete':
+        handleDisambiguateDelete(params, candidates, speech)
+        break
+
+      // ── 单条修改确认：打开编辑弹窗预填新值 ────────────
+      case 'confirm_update':
+        handleConfirmUpdate(params, candidates, speech)
+        break
+
+      // ── 多条修改消歧：toast 列表 + 跳转日期 ──────────
+      case 'disambiguate_update':
+        handleDisambiguateUpdate(params, candidates, speech)
+        break
+
+      // ── 缺时间 / 未找到 ───────────────────────────────
+      case 'need_time':
+        ElMessage.warning(speech || '请说明具体日期')
+        break
+
+      case 'not_found':
+        ElMessage.warning(speech || '没有找到匹配的事件')
+        break
+
       default:
         ElMessage.warning('无法识别您的意图，请换种说法')
     }
   }
 
-  // ---- 添加事件 ----
-  async function handleAdd(add) {
-    if (!add || !add.date) {
+  // ── prefill_create：打开预填创建表单 ──────────────────
+  function handlePrefillCreate(params, speech) {
+    if (!params || !params.date) {
       ElMessage.warning('没有识别到具体日期，请说得更清楚')
       return
     }
-
     store.openVoiceForm({
-      title: add.title || '',
-      event_date: add.date,
-      event_time: add.time || '09:00',
-      description: add.description || '',
+      title: params.title || '',
+      event_date: params.date,
+      event_time: params.time || '09:00',
+      description: params.description || '',
       category: 'default',
       reminder: true,
     })
+    if (speech) ElMessage.info(speech)
   }
 
-  // ---- 查询事件 ----
-  async function handleQuery(query) {
-    if (!query) {
-      ElMessage.warning('查询参数解析失败')
-      return
-    }
-
-    // Day1 query 字段是 start_date / end_date / keyword
-    const targetDate = query.start_date
+  // ── show_date：跳转日历 + 加载事件 ────────────────────
+  async function handleShowDate(params, speech) {
+    const targetDate = params?.start_date
     if (!targetDate) {
-      // 关键词查询（无日期）
-      if (query.keyword) {
-        try {
-          const list = await store.searchEvents(query.keyword)
-          if (list.length === 0) {
-            ElMessage.info(`没有找到包含「${query.keyword}」的事件`)
-          } else {
-            ElMessage.success(`找到 ${list.length} 个相关事件`)
-            const first = list[0]
-            store.selectedDate = first.event_date
-            const [y, m] = first.event_date.split('-')
-            store.viewYear = parseInt(y)
-            store.viewMonth = parseInt(m)
-            await store.fetchMonthEvents()
-            await store.fetchDayEvents(first.event_date)
-          }
-        } catch {
-          // 拦截器已处理
-        }
+      if (params?.keyword) {
+        store.enterSearchMode(params.keyword)
+        if (speech) ElMessage.info(speech)
         return
       }
-      ElMessage.warning('没有识别到查询条件')
+      ElMessage.warning('没有识别到查询日期')
       return
     }
 
-    // 切换到该日并加载
-    await store.fetchDayEvents(targetDate)
-
-    // 日历视图也跳过去
     const [y, m] = targetDate.split('-')
     store.viewYear = parseInt(y)
     store.viewMonth = parseInt(m)
+    store.selectedDate = targetDate
     await store.fetchMonthEvents()
+    await store.fetchDayEvents(targetDate)
 
-    // 反馈
-    const count = store.dayEvents.length
-    if (count === 0) {
-      ElMessage.info('这天没有事件')
-    } else {
-      const titles = store.dayEvents
-        .map((e) => e.event_time + ' ' + e.title)
-        .join('、')
-      ElMessage.success(`共 ${count} 个事件：${titles}`)
-    }
+    if (speech) ElMessage.info(speech)
   }
 
-  // ---- 删除事件 ----
-  async function handleDelete(del) {
-    if (!del || !del.date) {
-      ElMessage.warning('没有识别到日期')
+  // ── confirm_delete：打开编辑弹窗（含删除按钮）────────
+  function handleConfirmDelete(params, candidates, speech) {
+    const event = (candidates && candidates[0]) || null
+    if (!event) {
+      ElMessage.warning('没有找到匹配的事件')
       return
     }
+    store.selectedDate = event.event_date || params?.date
+    store.openEditForm(event)
+    ElMessage.info(speech || '请确认事件信息后点击「删除」按钮')
+  }
 
-    const keyword = del.keyword || ''
-    let candidates = []
-    try {
-      candidates = await store.searchEvents(keyword, del.date)
-    } catch {
-      return
-    }
-
-    if (candidates.length === 0) {
+  // ── disambiguate_delete：多条候选 ──────────────────────
+  function handleDisambiguateDelete(params, candidates, speech) {
+    if (!candidates || candidates.length === 0) {
       ElMessage.warning('没有找到匹配的事件')
       return
     }
 
-    if (candidates.length === 1) {
-      // 唯一匹配 → 直接确认
-      const event = candidates[0]
-      try {
-        await ElMessageBox.confirm(
-          `要删除「${event.event_time} ${event.title}」吗？`,
-          '确认删除',
-          {
-            confirmButtonText: '删除',
-            cancelButtonText: '取消',
-            type: 'warning',
-          },
-        )
-        await store.deleteEvent(event.id)
-        ElMessage.success('已删除')
-      } catch {
-        // 用户点了取消
-      }
-      return
-    }
-
-    // 多个匹配 → 列出让用户选
     const listText = candidates
-      .map((e, i) => `${i + 1}. ${e.event_time} ${e.title}`)
+      .map((e, i) => `${i + 1}. ${e.event_time || ''} ${e.title}`)
       .join('\n')
 
     ElMessage.warning({
-      message: `找到多个匹配事件，请手动选择删除：\n${listText}`,
-      duration: 5000,
+      message: speech + '\n' + listText,
+      duration: 6000,
     })
-    // 同时跳转到该日期，用户可以在列表中手动删除
-    store.selectedDate = del.date
-    store.fetchDayEvents(del.date)
+
+    // 跳转到该日期，用户点击事件 → 编辑弹窗 → 删除
+    const date = params?.date
+    if (date) {
+      store.selectedDate = date
+      store.fetchDayEvents(date)
+      const [y, m] = date.split('-')
+      store.viewYear = parseInt(y)
+      store.viewMonth = parseInt(m)
+      store.fetchMonthEvents()
+    }
   }
 
-  // ---- 修改事件 ----
-  async function handleUpdate(upd) {
-    if (!upd || !upd.search_date) {
-      ElMessage.warning('没有识别到要修改的事件日期')
-      return
-    }
-
-    let candidates = []
-    try {
-      candidates = await store.searchEvents(upd.keyword || '', upd.search_date)
-    } catch {
-      return
-    }
-
-    if (candidates.length === 0) {
+  // ── confirm_update：打开编辑弹窗预填新值 ──────────────
+  function handleConfirmUpdate(params, candidates, speech) {
+    const event = (candidates && candidates[0]) || null
+    if (!event) {
       ElMessage.warning('没有找到匹配的事件')
       return
     }
 
-    if (candidates.length > 1) {
-      const listText = candidates
-        .map((e, i) => `${i + 1}. ${e.event_time} ${e.title}`)
-        .join('\n')
-      ElMessage.warning({
-        message: `找到多个匹配事件，请在列表中手动编辑：\n${listText}`,
-        duration: 5000,
-      })
-      store.selectedDate = upd.search_date
-      store.fetchDayEvents(upd.search_date)
+    const newFields = {}
+    if (params?.new_date) newFields.event_date = params.new_date
+    if (params?.new_time) newFields.event_time = params.new_time
+    if (params?.new_title) newFields.title = params.new_title
+
+    store.selectedDate = event.event_date
+    store.openVoiceUpdateForm(event, newFields)
+    ElMessage.info(speech || '请确认修改内容后保存')
+  }
+
+  // ── disambiguate_update：多条候选 ──────────────────────
+  function handleDisambiguateUpdate(params, candidates, speech) {
+    if (!candidates || candidates.length === 0) {
+      ElMessage.warning('没有找到匹配的事件')
       return
     }
 
-    // 唯一匹配 → 预填到编辑表单
-    const event = candidates[0]
-    const newFields = {}
-    if (upd.new_date) newFields.event_date = upd.new_date
-    if (upd.new_time) newFields.event_time = upd.new_time
-    if (upd.new_title) newFields.title = upd.new_title
+    const listText = candidates
+      .map((e, i) => {
+        const time = e.event_time || ''
+        const title = e.title || ''
+        const nd = e.new_date ? ` → ${e.new_date}` : ''
+        const nt = e.new_time ? ` ${e.new_time}` : ''
+        return `${i + 1}. ${time} ${title}${nd}${nt}`
+      })
+      .join('\n')
 
-    if (Object.keys(newFields).length === 0) {
-      ElMessage.info('没有识别到要修改的内容，已为您打开编辑窗口')
+    ElMessage.warning({
+      message: speech + '\n' + listText,
+      duration: 6000,
+    })
+
+    const date = params?.search_date || params?.date
+    if (date) {
+      store.selectedDate = date
+      store.fetchDayEvents(date)
+      const [y, m] = date.split('-')
+      store.viewYear = parseInt(y)
+      store.viewMonth = parseInt(m)
+      store.fetchMonthEvents()
     }
-
-    // 打开编辑表单（预填新值，原事件 id 保留以便 PUT）
-    store.openVoiceUpdateForm(event, newFields)
   }
 
-  return { handleVoiceText }
+  return { handleStructuredResult }
 }

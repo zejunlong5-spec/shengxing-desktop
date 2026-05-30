@@ -80,10 +80,28 @@
     </el-form>
 
     <template #footer>
-      <el-button @click="store.closeForm">取消</el-button>
-      <el-button type="primary" @click="handleSubmit" :loading="submitting">
-        {{ isEdit ? '保存' : '添加' }}
-      </el-button>
+      <div style="display: flex; align-items: center">
+        <el-button @click="store.closeForm">取消</el-button>
+        <el-popconfirm
+          v-if="isEdit"
+          title="确定要删除这个事件吗？"
+          confirm-button-text="删除"
+          cancel-button-text="取消"
+          @confirm="handleDelete"
+        >
+          <template #reference>
+            <el-button type="danger" :loading="submitting">删除</el-button>
+          </template>
+        </el-popconfirm>
+        <el-button
+          type="primary"
+          @click="handleSubmit"
+          :loading="submitting"
+          style="margin-left: auto"
+        >
+          {{ isEdit ? '保存' : '添加' }}
+        </el-button>
+      </div>
     </template>
   </el-dialog>
 </template>
@@ -168,6 +186,19 @@ async function handleSubmit() {
       await store.createEvent(form.value)
       ElMessage.success('已添加')
     }
+    store.closeForm()
+  } catch {
+    // 错误在拦截器中已处理
+  } finally {
+    submitting.value = false
+  }
+}
+
+async function handleDelete() {
+  submitting.value = true
+  try {
+    await store.deleteEvent(store.editingEvent.id)
+    ElMessage.success('已删除')
     store.closeForm()
   } catch {
     // 错误在拦截器中已处理
