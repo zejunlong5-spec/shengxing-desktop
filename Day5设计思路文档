@@ -1,0 +1,96 @@
+"""
+天气初步规划（Day5）。
+
+边界 / 设计：
+- 数据源选 Open-Meteo：免 API key、无反爬、直接返回 JSON、含中国城市经纬度，
+  与 travel.py / train_query.py 的"容错 + best-effort + 兜底"哲学一致
+  （不爬中国天气网 / 和风，避免 key 管理与 HTML 解析）。
+- 任何网络异常 / 城市不在表 → 返回 None，绝不抛错（局部失败、整体可用）。
+- planning_hints / collect_weather 的建议生成是纯函数，可脱离网络单测。
+"""
+
+import json
+import urllib.request
+from typing import Optional, Dict, Any, List
+
+# 城市 → 经纬度。可与 travel.STATION_MAP 的城市集合对齐；这里按需内置常用城市。
+CITY_GEO: Dict[str, tuple] = {
+    "北京": (39.90, 116.40), "上海": (31.23, 121.47), "广州": (23.13, 113.26),
+    "深圳": (22.54, 114.06), "杭州": (30.27, 120.16), "南京": (32.06, 118.80),
+    "苏州": (31.30, 120.62), "成都": (30.57, 104.07), "重庆": (29.56, 106.55),
+    "武汉": (30.59, 114.31), "长沙": (28.23, 112.94), "西安": (34.34, 108.94),
+    "天津": (39.13, 117.20), "郑州": (34.75, 113.62), "济南": (36.65, 117.12),
+    "青岛": (36.07, 120.38), "合肥": (31.82, 117.23), "厦门": (24.48, 118.09),
+    "福州": (26.07, 119.30), "南昌": (28.68, 115.86),
+}
+
+# WMO weather code → 中文（节选；查不到的码归为"未知"）
+_WMO = {0: "晴", 1: "晴间多云", 2: "多云", 3: "阴", 45: "雾", 48: "雾凇",
+        51: "小毛雨", 61: "小雨", 63: "中雨", 65: "大雨", 71: "小雪",
+        73: "中雪", 75: "大雪", 80: "阵雨", 95: "雷阵雨"}
+
+
+def fetch_weather(city: str, date: str, *, timeout: int = 8) -> Optional[Dict[str, Any]]:
+    """取某城某天天气。失败 / 未知城市 → None（不抛错）。date: 'YYYY-MM-DD'。"""
+    if city not in CITY_GEO:
+        return None
+    lat, lon = CITY_GEO[city]
+    url = (
+        "https://api.open-meteo.com/v1/forecast"
+        f"?latitude={lat}&longitude={lon}"
+        "&daily=weather_code,temperature_2m_max,temperature_2m_min,precipitation_probability_max"
+        f"&timezone=Asia%2FShanghai&start_date={date}&end_date={date}"
+    )
+    try:
+        with urllib.request.urlopen(url, timeout=timeout) as r:
+            d = json.load(r).get("daily", {})
+        if not d.get("time"):
+            return None
+        code = (d.get("weather_code") or [None])[0]
+        return {
+            "city": city,
+            "date": date,
+            "high": (d.get("temperature_2m_max") or [None])[0],
+            "low": (d.get("temperature_2m_min") or [None])[0],
+            "precip_prob": (d.get("precipitation_probability_max") or [None])[0],
+            "condition": _WMO.get(code, "未知"),
+        }
+    except Exception:
+        return None   # 兜底：天气拿不到不影响其余段
+
+
+def planning_hints(w: Optional[Dict[str, Any]]) -> List[str]:
+    """把单条天气翻成可执行建议（纯函数，可单测）。"""
+    if not w:
+        return []
+    tips: List[str] = []
+    pp, low, high = w.get("precip_prob"), w.get("low"), w.get("high")
+    if isinstance(pp, (int, float)) and pp >= 50:
+        tips.append(f'{w["city"]} {w["date"]} 降水概率 {int(pp)}%，记得带伞')
+    if isinstance(low, (int, float)) and low <= 5:
+        tips.append(f'{w["city"]} {w["date"]} 气温较低（最低 {round(low)}℃），注意保暖')
+    if isinstance(high, (int, float)) and high >= 32:
+        tips.append(f'{w["city"]} {w["date"]} 高温（最高 {round(high)}℃），注意防暑补水')
+    return tips
+
+
+def collect_weather(city_dates: List[tuple]) -> Dict[str, Any]:
+    """
+    city_dates: [(city, 'YYYY-MM-DD'), ...]，通常是 [home_city + 各目的城市] × 对应出行日。
+    返回 { by_city: {city: weather|None}, hints: [...], source, method }
+    """
+    by_city: Dict[str, Optional[Dict[str, Any]]] = {}
+    hints: List[str] = []
+    any_live = False
+    for city, date in city_dates:
+        w = fetch_weather(city, date)
+        by_city[city] = w
+        if w:
+            any_live = True
+            hints.extend(planning_hints(w))
+    return {
+        "by_city": by_city,
+        "hints": hints,
+        "source": "open-meteo",
+        "method": "live" if any_live else "unavailable",
+    }
