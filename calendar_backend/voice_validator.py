@@ -4,11 +4,9 @@ from typing import Optional
 from pydub import AudioSegment
 from pydub.silence import detect_silence
 from loguru import logger
+from config import MIN_DURATION_MS, MAX_DURATION_MS, SILENCE_THRESH_DB, MIN_NONSILENT_MS, MIN_SILENCE_LEN
 
-MIN_DURATION_MS  = 300
-MAX_DURATION_MS  = 60_000
-SILENCE_THRESH   = -50      # dBFS
-MIN_NONSILENT_MS = 250
+SILENCE_THRESH = SILENCE_THRESH_DB  # 本地别名，保持现有代码风格兼容
 
 _FORMAT_MAP = {
     "audio/webm":  "webm",
@@ -52,8 +50,7 @@ def validate_audio(
     三步预检：格式解析 → 时长 → 静音。
 
     ffmpeg 未安装时，pydub 抛 FileNotFoundError；此时跳过全部预检，
-    直通 Whisper（Whisper 内置 ffmpeg-python / soundfile，自行解码）。
-    其他解析异常同样放行，但以 WARNING 级别记录，便于排查。
+    直通云 ASR 自行处理。其他解析异常同样放行，但以 WARNING 级别记录，便于排查。
     """
     fmt = _resolve_format(content_type, filename)
 
@@ -62,14 +59,14 @@ def validate_audio(
         seg = AudioSegment.from_file(io.BytesIO(audio_bytes), format=fmt)
 
     except FileNotFoundError:
-        # ffmpeg 可执行文件不在 PATH —— 跳过预检，Whisper 自行解码
-        logger.warning("ffmpeg 未找到，跳过音频预校验，直通 Whisper")
+        # ffmpeg 可执行文件不在 PATH —— 跳过预检，由后端 ASR 自行处理
+        logger.warning("ffmpeg 未找到，跳过音频预校验")
         return AudioValidation(valid=True, duration_ms=None, audio_seg=None)
 
     except Exception as e:
         # 其他解码失败（格式异常、文件截断等）—— 同样放行，
-        # 让 Whisper 再试一次；若 Whisper 也失败，错误会在上层捕获。
-        logger.warning(f"pydub 解析失败，跳过预校验直通 Whisper: {e}")
+        # 让云 ASR 再试一次；若也失败，错误会在上层捕获。
+        logger.warning(f"pydub 解析失败，跳过预校验: {e}")
         return AudioValidation(valid=True, duration_ms=None, audio_seg=None)
 
     duration = len(seg)
@@ -89,7 +86,7 @@ def validate_audio(
         )
 
     # ── 3. 静音检测 ──────────────────────────────────────────────────────────
-    silence_ranges = detect_silence(seg, min_silence_len=100, silence_thresh=SILENCE_THRESH)
+    silence_ranges = detect_silence(seg, min_silence_len=MIN_SILENCE_LEN, silence_thresh=SILENCE_THRESH)
     silent_ms      = sum(end - start for start, end in silence_ranges)
     nonsilent_ms   = duration - silent_ms
 
