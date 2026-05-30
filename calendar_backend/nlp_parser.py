@@ -23,8 +23,8 @@ _SYSTEM = """
   "intent":  "add" | "query" | "delete" | "update",
   "add":     {{ "date":"YYYY-MM-DD"|null, "time":"HH:MM"|null, "title":"string", "description":"string" }},
   "query":   {{ "start_date":"YYYY-MM-DD"|null, "end_date":"YYYY-MM-DD"|null, "keyword":"string"|null }},
-  "delete":  {{ "date":"YYYY-MM-DD"|null, "keyword":"string" }},
-  "update":  {{ "search_date":"YYYY-MM-DD"|null, "keyword":"string", "new_date":"YYYY-MM-DD"|null, "new_time":"HH:MM"|null, "new_title":"string"|null }},
+  "delete":  {{ "date":"YYYY-MM-DD"|null, "search_time":"HH:MM"|null, "keyword":"string" }},
+  "update":  {{ "search_date":"YYYY-MM-DD"|null, "search_time":"HH:MM"|null, "keyword":"string", "new_date":"YYYY-MM-DD"|null, "new_time":"HH:MM"|null, "new_title":"string"|null }},
   "confidence": 0.0,
   "ambiguity": null
 }}

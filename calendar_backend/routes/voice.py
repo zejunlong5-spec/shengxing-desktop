@@ -91,15 +91,16 @@ def _from_parse_result(pr: dict) -> dict:
     # ── delete ────────────────────────────────────────────────────
     elif intent == "delete":
         d = pr.get("delete") or {}
-        date_str = d.get("date")
-        keyword  = d.get("keyword") or ""
-        params   = {"date": date_str, "keyword": keyword}
+        date_str   = d.get("date")
+        keyword    = d.get("keyword") or ""
+        query_time = d.get("search_time")        # LLM 提取的时间（可选）
+        params     = {"date": date_str, "keyword": keyword, "search_time": query_time}
 
         if not date_str:
             action = "need_time"
             speech = "请说明要取消哪一天的安排"
         else:
-            candidates = fuzzy_search_events(date_str, keyword)
+            candidates = fuzzy_search_events(date_str, keyword, query_time=query_time)
             day_label  = humanize_date(date_str, today)
             if not candidates:
                 action = "not_found"
@@ -118,12 +119,14 @@ def _from_parse_result(pr: dict) -> dict:
         u = pr.get("update") or {}
         search_date = u.get("search_date")
         keyword     = u.get("keyword") or ""
+        query_time  = u.get("search_time")       # LLM 提取的原事件时间（可选）
         new_date    = u.get("new_date")
         new_time    = u.get("new_time")
         new_title   = u.get("new_title")
         params = {
             "search_date": search_date,
             "keyword":     keyword,
+            "search_time": query_time,
             "new_date":    new_date,
             "new_time":    new_time,
             "new_title":   new_title,
@@ -133,7 +136,7 @@ def _from_parse_result(pr: dict) -> dict:
             action = "need_time"
             speech = "请说明要修改哪一天的哪件事"
         else:
-            candidates = fuzzy_search_events(search_date, keyword)
+            candidates = fuzzy_search_events(search_date, keyword, query_time=query_time)
             day_label  = humanize_date(search_date, today)
             if not candidates:
                 action = "not_found"

@@ -311,7 +311,7 @@ def handle_command(
     # 删除：模糊匹配 → 单条确认 / 多条消歧 / 未找到
     # ════════════════════════════════════════════════════════════════════════
     if intent == "delete":
-        date_str, _, _ = parse_time(text)
+        date_str, time_str, _ = parse_time(text)
         title = extract_title(text, "delete")
 
         if not date_str:
@@ -323,7 +323,7 @@ def handle_command(
             }
 
         events  = fetch(date_str)
-        matches = match_events(events, title)     # [(event, score), ...]
+        matches = match_events(events, title, query_time=time_str)     # [(event, score), ...]
         day_label = humanize_date(date_str, today)
 
         # 未找到
@@ -367,7 +367,7 @@ def handle_command(
     if intent == "update":
         before, after, kw = split_update(text)
         # 从"原事件侧"解析日期与标题
-        orig_date, _, _ = parse_time(before)
+        orig_date, time_str, _ = parse_time(before)
         title = extract_title(before, "update")
 
         if not orig_date:
@@ -379,7 +379,7 @@ def handle_command(
             }
 
         events  = fetch(orig_date)
-        matches = match_events(events, title)
+        matches = match_events(events, title, query_time=time_str)
         day_label = humanize_date(orig_date, today)
 
         if not matches:
