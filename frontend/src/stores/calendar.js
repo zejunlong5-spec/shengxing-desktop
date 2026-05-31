@@ -2,6 +2,7 @@ import { defineStore } from 'pinia'
 import dayjs from 'dayjs'
 import { calendarDB } from '@/db'
 import { syncFromBackend } from '@/db/sync'
+import { useBackend } from '@/composables/useBackend'
 import {
   createEvent as apiCreateEvent,
   updateEvent as apiUpdateEvent,
@@ -12,6 +13,27 @@ import {
   getTrainCities,
   getStationsByCity,
 } from '@/api'
+
+// ── 本地事件工厂：统一补齐三个口子字段 ──────────────────────
+function nowISO() { return new Date().toISOString() }
+function makeLocalEvent(data) {
+  const ts = nowISO()
+  return {
+    id:          (typeof crypto !== 'undefined' && crypto.randomUUID)
+                   ? crypto.randomUUID()
+                   : `local-${Date.now()}-${Math.random().toString(36).slice(2)}`,
+    user_id:     'local',                       // 口子①
+    title:       data.title ?? '',
+    description: data.description ?? '',
+    event_date:  data.event_date,
+    event_time:  data.event_time ?? '09:00',
+    category:    data.category ?? 'default',
+    reminder:    data.reminder ?? true,
+    reminded:    false,
+    created_at:  ts,
+    updated_at:  ts,                            // 口子③
+  }
+}
 
 export const useCalendarStore = defineStore('calendar', {
   state: () => ({
@@ -35,6 +57,7 @@ export const useCalendarStore = defineStore('calendar', {
     // ---- 同步状态 ----
     synced: false,
     syncError: null,
+    pendingSync: [],   // 后端离线时积压的写操作 [{op, payload}]
 
     // ---- 搜索状态 ----
     isSearching: false,       // 是否处于搜索模式
@@ -104,14 +127,21 @@ export const useCalendarStore = defineStore('calendar', {
   actions: {
     // ─── 数据库同步 ──────────────────────────────────────────
 
-    /** 从后端全量同步到本地 IndexedDB */
+    /** 启动同步：后端在线则合并拉取，离线则直接用本地 */
     async syncDatabase() {
       this.synced = false
       this.syncError = null
-      const result = await syncFromBackend()
+      const backend = useBackend()
+      await backend.probe()                       // 探活
+      if (!backend.online.value) {
+        // 离线：直接加载本地，照常用
+        await this.fetchDayEvents(this.selectedDate)
+        await this.fetchMonthEvents()
+        return { success: false, offline: true, count: await calendarDB.count() }
+      }
+      const result = await syncFromBackend()      // 在线：按 updated_at 合并
       if (result.success) {
         this.synced = true
-        // 同步后刷新当前视图
         this.fetchDayEvents(this.selectedDate)
         this.fetchMonthEvents()
         this.fetchEnrichment()
@@ -148,8 +178,10 @@ export const useCalendarStore = defineStore('calendar', {
       }
     },
 
-    /** 获取当月日历富化数据（农历、节气、节假日），带缓存 */
+    /** 获取当月日历富化数据（农历、节气、节假日），带缓存。后端离线则跳过。 */
     async fetchEnrichment() {
+      const backend = useBackend()
+      if (!backend.online.value) { this.enrichment = {}; return }
       const key = `${this.viewYear}-${this.viewMonth}`
       if (this.enrichmentKey === key) return // 已缓存
       try {
@@ -224,45 +256,62 @@ export const useCalendarStore = defineStore('calendar', {
       this.fetchDayEvents(this.selectedDate)
     },
 
-    // ─── 事件变更（API + 本地 DB 双写） ─────────────────────
+    // ─── 事件变更（本地为真相，后端尽力同步）─────────────────
 
-    /** 创建事件：先写后端，成功后同步到本地 DB 并刷新视图 */
+    /** 创建：先写本地（立即可见），再尽力推后端 */
     async createEvent(data) {
-      const res = await apiCreateEvent(data)
-      const newEvent = res.data
-      if (newEvent) {
-        // 写入本地数据库
-        await calendarDB.putEvent(newEvent)
-        // 刷新视图
-        this.fetchDayEvents(this.selectedDate)
-        this.fetchMonthEvents()
-      }
-      return res
+      const event = makeLocalEvent(data)          // 前端生成 id + 三个口子
+      await calendarDB.putEvent(event)            // ① 本地为真相
+      this.fetchDayEvents(this.selectedDate)      // ② 立即刷新视图
+      this.fetchMonthEvents()
+
+      // ③ 尽力推后端（在线才推；失败不影响本地，入待同步队列）
+      this._pushToBackend('create', event)
+      return { data: event }                      // 保持原返回结构（res.data）
     },
 
-    /** 更新事件：先写后端，成功后同步到本地 DB 并刷新视图 */
+    /** 更新：先改本地，再尽力推后端 */
     async updateEvent(id, data) {
-      const res = await apiUpdateEvent(id, data)
-      const updatedEvent = res.data
-      if (updatedEvent) {
-        // 写入本地数据库
-        await calendarDB.putEvent(updatedEvent)
-        // 刷新视图
-        this.fetchDayEvents(this.selectedDate)
-        this.fetchMonthEvents()
+      const cur = await calendarDB.getEventById(id)
+      if (!cur) return { data: null }
+      const event = { ...cur, ...data, updated_at: nowISO() }  // 刷新 updated_at
+      // 改了日期/时间 → 重置 reminded（与后端 Day1 行为一致）
+      if (data.event_date !== undefined || data.event_time !== undefined) {
+        event.reminded = false
       }
-      return res
-    },
-
-    /** 删除事件：先删后端，成功后删本地 DB 并刷新视图 */
-    async deleteEvent(id) {
-      const res = await apiDeleteEvent(id)
-      // 从本地数据库删除
-      await calendarDB.removeEvent(id)
-      // 刷新视图
+      await calendarDB.putEvent(event)
       this.fetchDayEvents(this.selectedDate)
       this.fetchMonthEvents()
-      return res
+      this._pushToBackend('update', event)
+      return { data: event }
+    },
+
+    /** 删除：先删本地，再尽力推后端 */
+    async deleteEvent(id) {
+      await calendarDB.removeEvent(id)
+      this.fetchDayEvents(this.selectedDate)
+      this.fetchMonthEvents()
+      this._pushToBackend('delete', { id })
+      return { data: { id } }
+    },
+
+    /** 内部：尽力把写操作推后端；后端离线则入待同步队列，吞掉错误 */
+    async _pushToBackend(op, payload) {
+      const backend = useBackend()
+      if (!backend.online.value) {
+        this.pendingSync.push({ op, payload })
+        this.synced = false
+        return
+      }
+      try {
+        if (op === 'create') await apiCreateEvent(payload)
+        else if (op === 'update') await apiUpdateEvent(payload.id, payload)
+        else if (op === 'delete') await apiDeleteEvent(payload.id)
+        this.synced = true
+      } catch (err) {
+        this.pendingSync.push({ op, payload })   // 推失败也不影响本地
+        this.synced = false
+      }
     },
 
     // ─── 视图导航 ────────────────────────────────────────────
@@ -351,7 +400,7 @@ export const useCalendarStore = defineStore('calendar', {
       this.pendingRecognition = null
     },
 
-    /** [Day3] 收到 SSE 提醒时记入历史（去重靠 id+时间，简单封顶 20 条） */
+    /** 记入提醒历史（封顶 20 条）。reminded 由本地扫描置位，见 useReminder */
     pushReminder(ev) {
       this.reminders.unshift({ ...ev, shownAt: Date.now() })
       if (this.reminders.length > 20) this.reminders.length = 20
@@ -423,8 +472,10 @@ export const useCalendarStore = defineStore('calendar', {
     openAgenda() { this.agendaVisible = true },
     closeAgenda() { this.agendaVisible = false },
 
-    /** 拉取一份报告；范围由调用方（面板）算好传入，缺省时后端按未来7天兜底 */
+    /** 拉取一份报告；范围由调用方（面板）算好传入。后端离线则静默跳过。 */
     async runAgenda({ start_date, end_date } = {}) {
+      const backend = useBackend()
+      if (!backend.online.value) { this.agendaReport = null; return }
       this.agendaLoading = true
       try {
         const res = await analyzeAgenda({ start_date, end_date, home_city: this.homeCity })
@@ -438,8 +489,10 @@ export const useCalendarStore = defineStore('calendar', {
 
     // ─── [Day4 增强] 火车票查询 ───────────────────────────────
 
-    /** 加载有火车站的城市列表（打开面板时调用一次） */
+    /** 加载有火车站的城市列表（打开面板时调用一次）。后端离线则跳过。 */
     async fetchTrainCities() {
+      const backend = useBackend()
+      if (!backend.online.value) return
       if (this.trainCities.length) return  // 已加载
       try {
         const res = await getTrainCities()
@@ -447,8 +500,10 @@ export const useCalendarStore = defineStore('calendar', {
       } catch { /* 拦截器已 toast */ }
     },
 
-    /** 加载某城市的火车站列表（选城市时调用，带缓存） */
+    /** 加载某城市的火车站列表（选城市时调用，带缓存）。后端离线则返回空。 */
     async fetchStationsForCity(city) {
+      const backend = useBackend()
+      if (!backend.online.value) return []
       if (!city) return []
       if (this.trainStationsCache[city]) return this.trainStationsCache[city]
       try {
@@ -476,7 +531,8 @@ export const useCalendarStore = defineStore('calendar', {
     },
 
     async runTrainQuery({ from_station, to_station, start_date, end_date } = {}) {
-      if (!from_station || !to_station) return
+      const backend = useBackend()
+      if (!backend.online.value || !from_station || !to_station) return
       this.trainQueryLoading = true
       this.setTrainStations(from_station, to_station)
       try {

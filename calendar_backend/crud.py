@@ -434,3 +434,23 @@ def seed_stations():
         )
     logger.info(f"stations seeded: {len(stations_to_insert)} total ({len(rail)} from 12306)")
     return len(stations_to_insert)
+
+
+def purge_expired() -> int:
+    """
+    删除 event_date < 今天 的过期事件，避免死行累积拖慢全表扫描。
+
+    只按日期判断，不按 reminded 过滤——reminded=0 但日期已过说明那天服务没跑，
+    事件已过期，留着只会让 get_remindable_events() 每次都白捞。
+    今天的事件不删（可能还没到时间）。
+    返回删除行数。
+    """
+    today = datetime.now().strftime("%Y-%m-%d")
+    with get_db() as conn:
+        cursor = conn.execute(
+            "DELETE FROM events WHERE event_date < ?", (today,)
+        )
+        deleted = cursor.rowcount
+        if deleted:
+            logger.info(f"purge_expired: {deleted} 条过期事件已清理（{today} 之前）")
+        return deleted

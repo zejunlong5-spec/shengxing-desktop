@@ -61,7 +61,7 @@
       <template v-if="report">
  
         <!-- ① 数据分析 -->
-        <section v-if="report.data_analysis" class="agenda-section">
+        <section v-if="a.total_events != null || report?.data_analysis" class="agenda-section">
           <h3> 数据分析</h3>
           <div class="stat-row">
             <div class="stat"><span class="num">{{ a.total_events }}</span><span>事件</span></div>
@@ -170,6 +170,9 @@
                 <div class="leg-actions">
                   <el-button type="primary" size="small" @click="go(legDeeplink(trip.outbound, trip))">去 12306 预订</el-button>
                   <el-button v-if="trip.outbound.manual_hint" size="small" link @click="copyHint(trip.outbound)">复制检索说明</el-button>
+                  <el-button v-if="trip.source === 'manual'" size="small" type="danger" plain @click="removeFromPlan(ti)">
+                    删除
+                  </el-button>
                 </div>
               </div>
  
@@ -226,7 +229,7 @@
                 <span class="train-time">{{ trainDepart(tr) }} → {{ trainArrive(tr) }}</span>
                 <span class="train-dur">{{ tr.duration }}</span>
                 <el-button size="small" type="primary" plain
-                           :loading="addingTrainKeys.has(day.date + '|' + tr.train_no)"
+                           :loading="addingKey === day.date + '|' + tr.train_no"
                            @click="addToPlan(day, tr)" style="margin-left:auto;flex-shrink:0">
                   加入计划
                 </el-button>
@@ -306,8 +309,26 @@ const fromStation = ref(store.trainFromStation || '')
 const toStation = ref(store.trainToStation || '')
 const fromStations = ref([])
 const toStations = ref([])
-const addingTrainKeys = ref(new Set())
-const manualTrips = ref([])
+const MANUAL_TRIPS_KEY = 'manualTrips'
+
+function loadManualTrips() {
+  try {
+    const raw = localStorage.getItem(MANUAL_TRIPS_KEY)
+    return raw ? JSON.parse(raw) : []
+  } catch { return [] }
+}
+
+function saveManualTrips(trips) {
+  try { localStorage.setItem(MANUAL_TRIPS_KEY, JSON.stringify(trips)) } catch {}
+}
+
+function cleanExpiredTrips(trips) {
+  const today = dayjs().format('YYYY-MM-DD')
+  return trips.filter(t => (t.outbound?.suggest_depart_date || '') >= today)
+}
+
+const addingKey = ref('')    // 按钮 loading 的临时 key
+const manualTrips = ref(cleanExpiredTrips(loadManualTrips()))
 
 // 出发城市变更 → 加载该城市车站列表
 async function onFromCityChange(city) {
@@ -363,9 +384,16 @@ async function doQuery() {
 }
 
 function addToPlan(day, train) {
-  const key = day.date + '|' + train.train_no
-  if (addingTrainKeys.value.has(key)) return
-  addingTrainKeys.value.add(key)
+  // 防重复：同一日期 + 同一路线 只能有一个行程
+  const dup = manualTrips.value.find(t =>
+    t.outbound?.suggest_depart_date === day.date &&
+    t.outbound?.from_station === fromStation.value &&
+    t.outbound?.to_station === toStation.value
+  )
+  if (dup) {
+    ElMessage.warning('该日期已有相同路线行程，勿重复添加')
+    return
+  }
   const trip = {
     from_city: fromCity.value,
     to_city: toCity.value,
@@ -378,8 +406,22 @@ function addToPlan(day, train) {
     },
   }
   manualTrips.value.push(trip)
+  saveManualTrips(manualTrips.value)
+  addingKey.value = day.date + '|' + train.train_no
   ElMessage.success('已添加到订票计划')
-  setTimeout(() => addingTrainKeys.value.delete(key), 600)
+  setTimeout(() => { addingKey.value = '' }, 400)
+}
+
+function removeFromPlan(mergedIndex) {
+  // trips = [...backend, ...manualTrips]，需折算 manualTrips 内的真实索引
+  const bp = report.value?.booking_plan || {}
+  const backendLen = (bp.trips_v2 || bp.trips || []).length
+  const manualIdx = mergedIndex - backendLen
+  if (manualIdx >= 0 && manualIdx < manualTrips.value.length) {
+    manualTrips.value.splice(manualIdx, 1)
+    saveManualTrips(manualTrips.value)
+    ElMessage.success('已从订票计划中移除')
+  }
 }
 
 /* ---------- 移动端 ---------- */
@@ -396,8 +438,37 @@ onUnmounted(() => { if (resizeHandler) window.removeEventListener('resize', resi
  
 /* ---------- 报告派生 ---------- */
 const report = computed(() => store.agendaReport)
-const a = computed(() => report.value?.data_analysis || {})
 const brief = computed(() => report.value?.daily_briefing || { briefs: [], method: 'fallback' })
+
+// 数据分析：优先后端 data_analysis，回退到本地 monthlyEvents + briefs 推导
+const a = computed(() => {
+  if (report.value?.data_analysis) return report.value.data_analysis
+  // 从每日简报 + 本地事件推导基础统计（后端离线也能用）
+  const briefs = brief.value.briefs || []
+  const events = store.monthEvents || []
+  if (!briefs.length && !events.length) return {}
+  // 取简报覆盖的日期范围，过滤出对应事件
+  const briefDates = new Set(briefs.map(b => b.date))
+  const rangeEvents = briefDates.size > 0
+    ? events.filter(e => briefDates.has(e.event_date))
+    : events
+  // 按日期分组
+  const byDate = {}
+  const byCat = {}
+  for (const e of rangeEvents) {
+    byDate[e.event_date] = (byDate[e.event_date] || 0) + 1
+    byCat[e.category || 'default'] = (byCat[e.category || 'default'] || 0) + 1
+  }
+  const dateCounts = Object.entries(byDate)
+  const busiest = dateCounts.sort((a, b) => b[1] - a[1])[0]
+  return {
+    total_events: rangeEvents.length,
+    days_with_events: briefDates.size || dateCounts.length,
+    busiest_day: busiest ? { date: busiest[0], count: busiest[1] } : null,
+    reminders_on: rangeEvents.filter(e => e.reminder).length,
+    by_category: byCat,
+  }
+})
  
 // 订票计划：纯展示后端 trips（兼容 trips / trips_v2）
 const trips = computed(() => {
@@ -500,6 +571,12 @@ function onDrawerClose() { store.closeAgenda() }
 /* ---------- 打开抽屉初始化 ---------- */
 watch(() => store.agendaVisible, async (v) => {
   if (!v) return
+  // 自动清理已过期的暂存行程
+  const cleaned = cleanExpiredTrips(manualTrips.value)
+  if (cleaned.length !== manualTrips.value.length) {
+    manualTrips.value = cleaned
+    saveManualTrips(cleaned)
+  }
   store.fetchTrainCities()
   // 恢复已持久化的城市 → 加载对应车站列表（v-model 不会触发 @change）
   // 同时把旧的 station_code 值修正为 station_name，保证可以匹配
