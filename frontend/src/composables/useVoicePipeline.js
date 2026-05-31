@@ -65,6 +65,16 @@ export function useVoicePipeline() {
         handleBatchConfirmUpdate(candidates, speech)
         break
 
+      // ── 行程安排：自动打开行程面板 + 预填起止站 + 自动查车次 ──
+      case 'plan_trip':
+        handlePlanTrip(params, speech)
+        break
+
+      // ── 缺行程信息：打开面板让用户手动补全 ──────────────
+      case 'need_trip_info':
+        handleNeedTripInfo(params, speech)
+        break
+
       // ── 缺时间 / 未找到 ───────────────────────────────
       case 'need_time':
         ElMessage.warning(speech || '请说明具体日期')
@@ -233,6 +243,71 @@ export function useVoicePipeline() {
       store.viewMonth = parseInt(m)
       store.fetchMonthEvents()
     }
+  }
+
+  // ── plan_trip：预填车次查询参数 + 打开行程面板 + 自动查车次 ──
+  async function handlePlanTrip(params, speech) {
+    if (!params) return
+
+    // 预填起止站和城市
+    if (params.from_station || params.to_station) {
+      store.setTrainStations(
+        params.from_station || '',
+        params.to_station || ''
+      )
+    }
+    if (params.from_city || params.to_city) {
+      store.setTrainCities(
+        params.from_city || '',
+        params.to_city || ''
+      )
+    }
+
+    // 打开行程安排面板
+    store.openAgenda()
+
+    // 有完整参数（起止站+日期）→ 自动触发车次查询
+    if (params.from_station && params.to_station && params.date) {
+      // 延迟一点等面板打开
+      setTimeout(async () => {
+        try {
+          await store.runTrainQuery({
+            from_station: params.from_station,
+            to_station: params.to_station,
+            start_date: params.date,
+            end_date: params.date,
+          })
+        } catch {
+          // 查询失败不阻塞，用户可手动查
+        }
+      }, 500)
+    }
+
+    if (speech) ElMessage.info(speech)
+  }
+
+  // ── need_trip_info：部分参数预填 + 打开面板让用户补全 ──
+  function handleNeedTripInfo(params, speech) {
+    if (params) {
+      // 有多少填多少
+      if (params.from_station || params.to_station) {
+        store.setTrainStations(
+          params.from_station || '',
+          params.to_station || ''
+        )
+      }
+      if (params.from_city || params.to_city) {
+        store.setTrainCities(
+          params.from_city || '',
+          params.to_city || ''
+        )
+      }
+    }
+
+    // 打开行程面板让用户手动补全
+    store.openAgenda()
+
+    ElMessage.warning(speech || '请补充出发地、目的地和日期信息')
   }
 
   return { handleStructuredResult }

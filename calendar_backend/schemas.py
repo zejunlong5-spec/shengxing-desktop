@@ -199,3 +199,30 @@ class CandidateTrain(BaseModel):
     conflict_titles: List[str] = []   # 冲突事件标题
     available:       bool = False     # 是否满足"空闲"条件
     deeplink:        str = ""         # 12306 跳转链接
+
+
+# ════════════════════════════════════════════════════════════════════
+# ── Day5 新增：行程规划 + 车次选定模型 ─────────────────────────────
+# ════════════════════════════════════════════════════════════════════
+
+class PlanTripRequest(BaseModel):
+    """POST /api/agenda/plan-trip 请求体
+    支持两模式：
+      - manual: 传 from_station + to_station（站名，前端手动填的）
+      - auto:   传 from_city + to_city（城市名，日历探测的）
+    """
+    mode:            str  = Field("manual", pattern=r"^(manual|auto)$")
+    from_station:    Optional[str] = Field(None, max_length=30)
+    to_station:      Optional[str] = Field(None, max_length=30)
+    from_city:       Optional[str] = Field(None, max_length=20)
+    to_city:         Optional[str] = Field(None, max_length=20)
+    dates:           List[str] = Field(default_factory=list, max_length=4)
+    period:          str = Field("any", pattern=r"^(am|pm|any)$")
+    anchor_event_id: Optional[int] = None
+
+
+class SelectTrainRequest(BaseModel):
+    """POST /api/agenda/select-train 请求体"""
+    trip:            Dict                # Trip 对象
+    train:           Dict                # 选中的车次
+    anchor_event_id: Optional[int] = None

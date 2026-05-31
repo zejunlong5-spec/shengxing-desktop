@@ -13,7 +13,7 @@
 
 from datetime import datetime, timedelta
 from urllib.parse import quote
-from typing import List, Dict, Any
+from typing import List, Dict, Any, Optional, Tuple
 
 # 城市/车站名 → (车站名, 12306 电报码)。示例集，按需扩展。
 # 权威清单来自 12306 的 station_name.js，可定期抓取并缓存到本地表，
@@ -53,6 +53,7 @@ STATION_MAP: Dict[str, tuple] = {
 CITY_NAMES = list(STATION_MAP.keys())
 
 TRANSIT_BUFFER_MIN = 60   # 到站 → 会场缓冲（默认 1 小时）
+DEFAULT_HOME_CITY = "北京"  # 与 orchestrator.DEFAULT_HOME_CITY 保持一致；语音缺失 from 时兜底
 _DT = "%Y-%m-%d %H:%M"
 
 
@@ -115,6 +116,243 @@ def _station_of(city: str) -> tuple:
         pass
 
     return (f"{city}（请在 12306 选择车站）", "")
+
+
+# ── Day5 §12.2：站 → 城 反查（供手动 trip 推算出发城，喂天气）──────────────
+_STATION_TO_CITY: Optional[Dict[str, str]] = None
+
+
+def station_to_city(station_name: str) -> Optional[str]:
+    """
+    '上海虹桥' → '上海'。用于手动 trip：从出发站反推出发城，再查该城天气（§11）。
+    反查不到 → None（天气将退化为中性 60，不影响筛选，见 §11.3）。
+    """
+    global _STATION_TO_CITY
+    if _STATION_TO_CITY is None:
+        _STATION_TO_CITY = {}
+        # 仅用城市级条目建反向索引（key 不以"站"结尾）
+        # 例："上海": ("上海虹桥","AOH") → _STATION_TO_CITY["上海虹桥"] = "上海"
+        for city, (sta, code) in STATION_MAP.items():
+            if not city.endswith("站"):
+                _STATION_TO_CITY[sta] = city
+    # 精确命中
+    if station_name in _STATION_TO_CITY:
+        return _STATION_TO_CITY[station_name]
+    # 模糊：去掉方位后缀（虹桥/北/东/南/西）再试
+    for sta, city in _STATION_TO_CITY.items():
+        if station_name and (station_name in sta or sta in station_name):
+            return city
+    return None
+
+
+# ── Day5 语音增强：站名/城市名统一解析 ───────────────────────────────
+def resolve_station(name: str) -> Tuple[str, str, str]:
+    """
+    将城市名或站名统一解析为 (站名, 城市名, 电报码)。
+
+    解析顺序：
+      1. STATION_MAP key 精确匹配（"上海"/"南京南站"）
+      2. STATION_MAP value 匹配（"上海虹桥" 出现在 value 中）
+      3. _station_of() DB 兜底
+      4. 未知 → (name, name, "")
+
+    示例：
+        "上海"     → ("上海虹桥", "上海", "AOH")
+        "上海虹桥"  → ("上海虹桥", "上海", "AOH")
+        "南京南站"  → ("南京南", "南京", "NKH")
+        "火星站"    → ("火星站", "火星站", "")
+    """
+    if not name:
+        return ("", "", "")
+
+    # 1. 精确 key 匹配（城市名 或 带"站"后缀的具体站名）
+    if name in STATION_MAP:
+        sta, code = STATION_MAP[name]
+        # key 以"站"结尾 → 具体站名，推导城市名
+        #   例："北京西站"→"北京"、"南京南站"→"南京"、"上海站"→"上海"
+        if name.endswith("站"):
+            base = name[:-1]  # 去"站"
+            # 去方位后缀（南/北/东/西）
+            for d in ("南", "北", "东", "西"):
+                if base.endswith(d) and len(base) > len(d):
+                    city = base[:-len(d)]
+                    break
+            else:
+                city = base
+        else:
+            city = name
+        return (sta, city, code)
+
+    # 2. name 匹配 STATION_MAP 的 value（站名出现在 value 中）
+    for city_key, (sta, code) in STATION_MAP.items():
+        if sta == name:
+            city = city_key if not city_key.endswith("站") else city_key[:-1]
+            return (name, city, code)
+
+    # 3. DB 兜底（_station_of 覆盖 STATION_MAP 之外的站）
+    sta, code = _station_of(name)
+    if code:
+        city = station_to_city(sta) or name
+        return (sta, city, code)
+
+    # 4. 完全未知
+    return (name, name, "")
+
+
+# ── Day5 §12.4：路线枚举（直达 + 中转）──────────────────────────────────
+def enumerate_routes(from_city: str, to_city: str, date: str,
+                     source=None) -> List[Dict[str, Any]]:
+    """
+    枚举 from_city → to_city 在指定日期的路线（直达 + 中转）。
+
+    参数：
+        from_city : 出发城市名
+        to_city   : 目的城市名
+        date      : 出发日期 "YYYY-MM-DD"
+        source    : TrainQuerySource（预留，当前未使用）
+
+    返回：
+        [
+          {
+            "type": "direct" | "transfer",
+            "transfers": ["中转站名", ...],
+            "legs": [
+              {
+                "from": str, "to": str,
+                "trains": [train_dict, ...]
+              },
+              ...
+            ]
+          },
+          ...
+        ]
+    """
+    from_station, from_code = _station_of(from_city)
+    to_station, to_code = _station_of(to_city)
+
+    routes: List[Dict[str, Any]] = []
+
+    # ── 直达路线 ──
+    try:
+        from agenda.train_query import query_trains
+        result = query_trains(
+            from_station=from_city,
+            to_station=to_city,
+            start_date=date,
+            end_date=date,
+        )
+        direct_trains: List[Dict[str, Any]] = []
+        for day in result.get("days", []):
+            for t in day.get("trains", []):
+                direct_trains.append({
+                    "train_no": t.get("train_no", ""),
+                    "depart": t.get("depart_time", ""),
+                    "arrive": t.get("arrive_time", ""),
+                    "duration": t.get("duration", ""),
+                    "seats": t.get("seats", {}),
+                    "deeplink": t.get("deeplink", ""),
+                    "available": t.get("available", True),
+                })
+        if direct_trains:
+            routes.append({
+                "type": "direct",
+                "transfers": [],
+                "legs": [{
+                    "from": from_station,
+                    "to": to_station,
+                    "trains": direct_trains,
+                }],
+            })
+    except Exception:
+        # 查询失败 → 直达为空，继续尝试中转
+        pass
+
+    # ── 中转路线（常见枢纽：武汉/郑州/南京/长沙/济南）──
+    # 仅在直达为空或直达车次很少时尝试
+    if len(routes) == 0 or (routes[0]["legs"] and len(routes[0]["legs"][0].get("trains", [])) < 2):
+        hubs = ["武汉", "郑州", "南京", "长沙", "济南", "合肥", "杭州"]
+        for hub in hubs:
+            if hub in (from_city, to_city):
+                continue
+            try:
+                from agenda.train_query import query_trains as qt
+                leg1 = qt(from_station=from_city, to_station=hub,
+                          start_date=date, end_date=date)
+                leg1_trains: List[Dict[str, Any]] = []
+                for day in leg1.get("days", []):
+                    for t in day.get("trains", []):
+                        if t.get("available"):
+                            leg1_trains.append({
+                                "train_no": t.get("train_no", ""),
+                                "depart": t.get("depart_time", ""),
+                                "arrive": t.get("arrive_time", ""),
+                                "duration": t.get("duration", ""),
+                                "seats": t.get("seats", {}),
+                                "deeplink": t.get("deeplink", ""),
+                            })
+                if not leg1_trains:
+                    continue
+
+                leg2 = qt(from_station=hub, to_station=to_city,
+                          start_date=date, end_date=date)
+                leg2_trains: List[Dict[str, Any]] = []
+                for day in leg2.get("days", []):
+                    for t in day.get("trains", []):
+                        if t.get("available"):
+                            leg2_trains.append({
+                                "train_no": t.get("train_no", ""),
+                                "depart": t.get("depart_time", ""),
+                                "arrive": t.get("arrive_time", ""),
+                                "duration": t.get("duration", ""),
+                                "seats": t.get("seats", {}),
+                                "deeplink": t.get("deeplink", ""),
+                            })
+                if not leg2_trains:
+                    continue
+
+                hub_station = _station_of(hub)
+                routes.append({
+                    "type": "transfer",
+                    "transfers": [hub],
+                    "legs": [
+                        {
+                            "from": from_station,
+                            "to": hub_station[0],
+                            "trains": leg1_trains[:5],  # 每段最多5趟
+                        },
+                        {
+                            "from": hub_station[0],
+                            "to": to_station,
+                            "trains": leg2_trains[:5],
+                        },
+                    ],
+                })
+                break  # 找到一个可用的中转站即停止
+            except Exception:
+                continue
+
+    # ── 完全无结果时返回降级提示 ──
+    if not routes:
+        routes.append({
+            "type": "direct",
+            "transfers": [],
+            "legs": [{
+                "from": from_station,
+                "to": to_station,
+                "trains": [{
+                    "train_no": "请在12306查询",
+                    "depart": "--:--",
+                    "arrive": "--:--",
+                    "duration": "--",
+                    "seats": {},
+                    "deeplink": leftticket_url(from_station, from_code,
+                                                to_station, to_code, date),
+                    "available": True,
+                }],
+            }],
+        })
+
+    return routes
 
 
 def build_booking_plan(events: List[Dict[str, Any]], home_city: str,
