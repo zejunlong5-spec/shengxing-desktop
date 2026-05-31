@@ -65,6 +65,90 @@ def _parse_time_from_text(text: str) -> Optional[str]:
         return None
 
 
+def _parse_date_from_text(text: str) -> Optional[str]:
+    """从原始语音文本解析日期字符串（同 _parse_time_from_text 但取 date 字段）。"""
+    if not text:
+        return None
+    try:
+        from time_parser import parse_time
+        date_str, _, _ = parse_time(text)
+        if date_str:
+            return date_str
+    except Exception:
+        pass
+    try:
+        from voice_command import _default_parse_time
+        date_str, _, _ = _default_parse_time(text)
+        return date_str
+    except Exception:
+        return None
+
+
+def _parse_relative_date(text: str, today: datetime) -> Optional[str]:
+    """
+    纯内联相对日期解析——不依赖 time_parser / dateparser，最稳健的兜底。
+    处理：今天/明天/后天/大后天/周X/下周X/数字月日（如5月31日/5.31/5-31）
+    """
+    import re
+    from datetime import timedelta
+
+    if not text:
+        return None
+
+    # ── 相对日期词（按长度降序，长词优先匹配，避免"后天"截胡"大后天"）──
+    day_map = [
+        ("大后天", 3), ("大前天", -2),
+        ("明天", 1), ("明日", 1),
+        ("后天", 2), ("前天", -2),
+        ("今天", 0), ("今日", 0),
+        ("昨天", -1),
+    ]
+    for word, offset in day_map:
+        if word in text:
+            return (today + timedelta(days=offset)).strftime("%Y-%m-%d")
+
+    # ── 周X / 下周X ──
+    wk = {"一": 0, "二": 1, "三": 2, "四": 3, "五": 4, "六": 5, "日": 6, "天": 6}
+    m = re.search(r"(下周|这周|本周|周|星期)([一二三四五六日天])", text)
+    if m:
+        is_next = (m.group(1) == "下周")
+        target_wd = wk.get(m.group(2), 0)
+        delta = (target_wd - today.weekday()) % 7
+        if delta == 0 and not is_next:
+            delta = 0  # 这周/本周 → 就是今天或未来
+        if delta == 0 and is_next:
+            delta = 7
+        if delta == 0:
+            delta = 0  # 当天
+        return (today + timedelta(days=delta)).strftime("%Y-%m-%d")
+
+    # ── 数字月日：5月31日 / 5.31 / 5-31 ──
+    m = re.search(r"(\d{1,2})\s*月\s*(\d{1,2})\s*[日号]?", text)
+    if m:
+        month, day = int(m.group(1)), int(m.group(2))
+        year = today.year
+        # 如果月份比当前月小很多（跨年），年份+1
+        if month < today.month - 1:
+            year += 1
+        try:
+            return datetime(year, month, day).strftime("%Y-%m-%d")
+        except ValueError:
+            pass
+
+    m = re.search(r"(\d{1,2})[.\-](\d{1,2})", text)
+    if m:
+        month, day = int(m.group(1)), int(m.group(2))
+        year = today.year
+        if month < today.month - 1:
+            year += 1
+        try:
+            return datetime(year, month, day).strftime("%Y-%m-%d")
+        except ValueError:
+            pass
+
+    return None
+
+
 # ── 从 LLM ParseResult 提取统一格式 ──────────────────────────────
 def _from_parse_result(pr: dict, raw_text: str = "") -> dict:
     """
@@ -83,8 +167,88 @@ def _from_parse_result(pr: dict, raw_text: str = "") -> dict:
     speech     = ""
     today      = datetime.now()
 
+    # ── trip（Day5 新增：出行行程安排）────────────────────────────
+    if intent == "trip":
+        t = pr.get("trip") or {}
+        from_station_raw = t.get("from_station")
+        to_station_raw   = t.get("to_station")
+        date_str         = t.get("date")
+        time_str         = t.get("time")
+        period           = t.get("period", "any")
+
+        # ── 站名统一解析（城市名 → 默认站）──
+        from_city = to_city = None
+        try:
+            from agenda.travel import resolve_station, DEFAULT_HOME_CITY
+            if from_station_raw:
+                from_station, from_city, _ = resolve_station(from_station_raw)
+            else:
+                from_station = None
+            if to_station_raw:
+                to_station, to_city, _ = resolve_station(to_station_raw)
+            else:
+                to_station = None
+        except Exception:
+            from_station = from_station_raw
+            to_station   = to_station_raw
+
+        # LLM 的 from_city/to_city 作为 fallback
+        if not from_city:
+            from_city = t.get("from_city")
+        if not to_city:
+            to_city = t.get("to_city")
+
+        # ── 缺失 from_station：默认 home_city ──
+        if not from_station and to_station:
+            try:
+                from agenda.travel import resolve_station, DEFAULT_HOME_CITY
+                from_station, from_city, _ = resolve_station(DEFAULT_HOME_CITY)
+            except Exception:
+                pass
+
+        # 最终 fallback：确保 city 不为空
+        if not from_city and from_station:
+            from_city = from_station
+        if not to_city and to_station:
+            to_city = to_station
+
+        # ── 缺日期 → 从原始语音文本补充 ──
+        if not date_str:
+            date_str = _parse_date_from_text(raw_text)
+
+        # ── 动作判定 ──
+        if not date_str and not to_station:
+            action = "need_trip_info"
+            speech = "请说明出发地、目的地和日期，比如'明天从上海到北京的高铁'"
+        elif not to_station:
+            action = "need_trip_info"
+            d_label = DateTimeHumanizer.date(date_str, today) if date_str else ""
+            speech  = f"想查{d_label}去哪里的车票呢？请说一下目的地"
+        elif not date_str:
+            date_str = today.strftime("%Y-%m-%d")
+            action   = "plan_trip"
+            from_label = from_city or from_station or "出发地"
+            to_label   = to_city or to_station or "目的地"
+            speech     = f"正在查询从{from_label}到{to_label}的车次，将自动添加到出行计划"
+        else:
+            action = "plan_trip"
+            d_label    = DateTimeHumanizer.date(date_str, today)
+            from_label = from_city or from_station or "出发地"
+            to_label   = to_city or to_station or "目的地"
+            speech     = f"正在查询{d_label}从{from_label}到{to_label}的车次，将自动添加到出行计划"
+
+        params = {
+            "from_station": from_station,
+            "to_station":   to_station,
+            "from_city":    from_city,
+            "to_city":      to_city,
+            "date":         date_str,
+            "time":         time_str,
+            "period":       period or "any",
+        }
+
     # ── add ──────────────────────────────────────────────────────
-    if intent == "add":
+    elif intent == "add":
         add = pr.get("add") or {}
         params = {
             "date":        add.get("date"),
@@ -199,6 +363,16 @@ def _extract_vc_params(vc: dict) -> dict:
     voice_command 各 action 的附带字段不统一，这里做归一化。
     """
     intent = vc.get("intent")
+    if intent == "trip":
+        return {
+            "from_station": vc.get("from_station"),
+            "to_station":   vc.get("to_station"),
+            "from_city":    vc.get("from_city"),
+            "to_city":      vc.get("to_city"),
+            "date":         vc.get("date"),
+            "time":         vc.get("time"),
+            "period":       vc.get("period", "any"),
+        }
     if intent == "add":
         return {
             "date":        vc.get("date"),
@@ -319,6 +493,187 @@ async def voice_recognize(file: UploadFile = File(...)):
         "confidence": asr.confidence,
         **structured,
     }, message="识别成功")
+
+
+# ════════════════════════════════════════════════════════════════════
+#  Day5 行程语音：专用端点（与主语音识别类分开 + 返回扁平格式）
+# ════════════════════════════════════════════════════════════════════
+
+def _from_trip_result(pr: dict, raw_text: str = "") -> dict:
+    """
+    从 LLM/规则结果中提取扁平 trip 格式。
+    与 _from_parse_result 不同：返回字段直接在顶层，无 intent/candidates/ambiguity。
+
+    返回：{ action, from_station, to_station, from_city, to_city,
+             date, time, period, speech, method }
+    """
+    today = datetime.now()
+
+    t = pr.get("trip") or {}
+    from_station_raw = t.get("from_station")
+    to_station_raw   = t.get("to_station")
+    date_str         = t.get("date")
+    time_str         = t.get("time")
+    period           = t.get("period", "any")
+    method           = pr.get("method", "llm")
+
+    # ── 站名统一解析 ──
+    from_station = from_city = None
+    to_station   = to_city   = None
+    try:
+        from agenda.travel import resolve_station, DEFAULT_HOME_CITY
+        if from_station_raw:
+            from_station, from_city, _ = resolve_station(from_station_raw)
+        if to_station_raw:
+            to_station, to_city, _ = resolve_station(to_station_raw)
+    except Exception:
+        from_station = from_station_raw
+        to_station   = to_station_raw
+
+    # LLM 的 from_city/to_city 作为 fallback
+    if not from_city:
+        from_city = t.get("from_city")
+    if not to_city:
+        to_city = t.get("to_city")
+
+    # ── 缺失 from_station：默认 home_city ──
+    if not from_station and to_station:
+        try:
+            from agenda.travel import resolve_station, DEFAULT_HOME_CITY
+            from_station, from_city, _ = resolve_station(DEFAULT_HOME_CITY)
+        except Exception:
+            pass
+
+    # 最终 fallback
+    if not from_city and from_station:
+        from_city = from_station
+    if not to_city and to_station:
+        to_city = to_station
+
+    # ── 日期：优先从原始语音文本解析（相对日期词如"明天"比 LLM 更可靠）──
+    if raw_text:
+        parsed = _parse_relative_date(raw_text, today) or _parse_date_from_text(raw_text)
+        if parsed:
+            date_str = parsed  # 文本中的相对日期覆盖 LLM 返回值
+    if not date_str:
+        date_str = today.strftime("%Y-%m-%d")
+
+    # ── 动作判定 ──
+    if not to_station:
+        action = "need_trip_info"
+        from_label = from_city or from_station or "出发地"
+        speech = f"想查去哪里的车票呢？请说一下目的地（当前出发地：{from_label}）"
+    else:
+        action = "plan_trip"
+        d_label    = DateTimeHumanizer.date(date_str, today)
+        from_label = from_city or from_station or "出发地"
+        to_label   = to_city or to_station or "目的地"
+        speech = f"正在查询{d_label}从{from_label}到{to_label}的车次，将自动添加到出行计划"
+
+    return {
+        "action":        action,
+        "from_station":  from_station,
+        "to_station":    to_station,
+        "from_city":     from_city,
+        "to_city":       to_city,
+        "date":          date_str,
+        "time":          time_str,
+        "period":        period or "any",
+        "speech":        speech,
+        "method":        method,
+    }
+
+
+@router.post("/recognize-trip")
+async def voice_recognize_trip(file: UploadFile = File(...)):
+    """
+    行程语音专用端点 —— 与主语音 /recognize 使用不同的识别类 + 返回扁平格式。
+
+    管道：
+      音频 → 阿里云 ISI → 中文文本
+           → Trip-only LLM (nlp_parser.parse_trip_with_llm)
+           → 规则兜底 (voice_command.handle_command 仅取 trip 分支)
+           → _from_trip_result 扁平化
+           → 返回前端直接可用的 trip 字段
+
+    返回格式（扁平，无 intent/candidates/ambiguity）：
+    {
+      "status": "ok",
+      "data": {
+        "text":        "明天从上海到北京",
+        "confidence":  0.95,
+        "action":      "plan_trip",
+        "from_station":"上海虹桥", "to_station":"北京南",
+        "from_city":   "上海",     "to_city":   "北京",
+        "date":        "2026-06-01","time": null, "period":"any",
+        "speech":      "正在查询...",
+        "method":      "llm"
+      }
+    }
+    """
+    # ── Step 1：ASR ──
+    audio_bytes = await file.read()
+    try:
+        asr = recognize_audio(audio_bytes)
+    except Exception as e:
+        logger.error(f"Trip ASR 失败: {e}")
+        return _fail(f"语音识别失败：{e}")
+
+    text = (asr.text or "").strip()
+    logger.info(f"Trip ASR 识别: {text!r}  conf={asr.confidence:.2f}")
+
+    if not text:
+        return _fail("未识别到内容，请重新录音")
+
+    # ── Step 2：Trip-only LLM 解析（主路径）──
+    result = None
+    try:
+        from nlp_parser import parse_trip_with_llm
+        pr = parse_trip_with_llm(text)
+        result = _from_trip_result(pr, raw_text=text)
+        logger.info(f"Trip LLM 解析: action={result['action']}  "
+                    f"from={result.get('from_station')} to={result.get('to_station')}")
+    except Exception as e:
+        logger.warning(f"Trip LLM 解析失败，切换规则兜底: {e}")
+
+    # ── Step 3：规则兜底 ──
+    if result is None:
+        try:
+            from time_parser import parse_time
+        except ImportError:
+            parse_time = None
+
+        vc_result = handle_command(text, parse_time=parse_time)
+        # 仅取 trip 意图；非 trip 时也按 trip 处理（因为这是行程专用端点）
+        result = _from_trip_result(
+            {"trip": {
+                "from_station": vc_result.get("from_station"),
+                "to_station":   vc_result.get("to_station"),
+                "from_city":    vc_result.get("from_city"),
+                "to_city":      vc_result.get("to_city"),
+                "date":         vc_result.get("date"),
+                "time":         vc_result.get("time"),
+                "period":       vc_result.get("period", "any"),
+            }, "method": "rule"},
+            raw_text=text,
+        )
+        logger.info(f"Trip 规则兜底: action={result['action']}")
+
+    # ── Step 4：组装扁平响应 ──
+    return _ok({
+        "text":          text,
+        "confidence":    asr.confidence,
+        "action":        result["action"],
+        "from_station":  result.get("from_station"),
+        "to_station":    result.get("to_station"),
+        "from_city":     result.get("from_city"),
+        "to_city":       result.get("to_city"),
+        "date":          result.get("date"),
+        "time":          result.get("time"),
+        "period":        result.get("period", "any"),
+        "speech":        result["speech"],
+        "method":        result["method"],
+    }, message="出行识别成功")
 
 
 # ════════════════════════════════════════════════════════════════════

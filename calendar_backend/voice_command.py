@@ -21,9 +21,11 @@
         return result   # 直接返回给前端
 
 返回值 action 字段含义（前端据此展示不同 UI）：
-    prefill_create       → 打开预填创建表单
-    show_date            → 展示查询结果
-    confirm_delete       → 弹单条事件删除确认框
+    plan_trip             → 跳转行程安排（含起始/终止/日期参数）
+    need_trip_info        → 提示用户补充行程信息
+    prefill_create        → 打开预填创建表单
+    show_date             → 展示查询结果
+    confirm_delete        → 弹单条事件删除确认框
     batch_confirm_delete → 多条事件逐个弹窗确认删除（只给时间不给标题时）
     disambiguate_delete  → 展示多候选，让用户选择要删哪个
     confirm_update       → 弹修改确认框（含新日期/时间预览）
@@ -42,6 +44,7 @@ import re
 from intent import (
     detect_intent,
     extract_title,
+    extract_trip_params,
     split_update,
     parse_relative_delta,
 )
@@ -143,20 +146,23 @@ def handle_command(
     返回值（前端据 action 展示不同 UI）：
     ─────────────────────────────────────────────────────────────────────────
     {
-      "intent": "add|query|delete|update",
-      "action": "prefill_create|show_date|confirm_delete|
+      "intent": "trip|add|query|delete|update",
+      "action": "plan_trip|need_trip_info|
+                  prefill_create|show_date|confirm_delete|
                   disambiguate_delete|confirm_update|
                   disambiguate_update|need_time|not_found",
       "speech": "<可播报/toast 文案>",
       # 各 action 附带字段：
-      # prefill_create : title, date, time, method
-      # show_date      : date, events
-      # confirm_delete : date, event            ← 单条匹配
+      # plan_trip       : from_station, to_station, from_city, to_city, date, time
+      # need_trip_info  : from_station, to_station, date (部分缺失)
+      # prefill_create  : title, date, time, method
+      # show_date       : date, events
+      # confirm_delete  : date, event            ← 单条匹配
       # disambiguate_delete : date, candidates  ← 多条匹配
-      # confirm_update : event, new_date, new_time
+      # confirm_update  : event, new_date, new_time
       # disambiguate_update : date, candidates（每条含 new_date/new_time）
-      # need_time      : title（部分提取）
-      # not_found      : date, title
+      # need_time       : title（部分提取）
+      # not_found       : date, title
     }
     """
     # ── 初始化 ──────────────────────────────────────────────────────────────
@@ -179,6 +185,84 @@ def handle_command(
 
     intent = detect_intent(text)
     logger.info(f"voice_command: intent={intent!r}  text={text!r}")
+
+    # ════════════════════════════════════════════════════════════════════════
+    # 行程安排（Day5 新增）：提取起始地址+终止地址+时间 → 跳转行程规划
+    # ════════════════════════════════════════════════════════════════════════
+    if intent == "trip":
+        date_str, time_str, method = parse_time(text)
+        if not date_str:
+            date_str, time_str, _ = _default_parse_time(text)
+
+        # extract_trip_params 内部已调用 resolve_station 做站名解析 + period提取
+        trip_params = extract_trip_params(text, date_str=date_str, time_str=time_str)
+        from_station = trip_params.get("from_station")
+        to_station   = trip_params.get("to_station")
+        from_city    = trip_params.get("from_city")
+        to_city      = trip_params.get("to_city")
+        period       = trip_params.get("period", "any")
+
+        # ── 缺失 from_station：默认 home_city ──
+        if not from_station and to_station:
+            try:
+                from agenda.travel import resolve_station, DEFAULT_HOME_CITY
+                from_station, from_city, _ = resolve_station(DEFAULT_HOME_CITY)
+            except Exception:
+                pass
+
+        # ── 缺参数：引导用户补充 ──
+        if not date_str and not to_station:
+            return {
+                "intent": "trip",
+                "action": "need_trip_info",
+                "from_station": from_station,
+                "to_station":   to_station,
+                "from_city":    from_city,
+                "to_city":      to_city,
+                "date":         date_str,
+                "time":         time_str,
+                "period":       period,
+                "speech": "请说明出发地、目的地和日期，比如'明天从上海到北京的高铁'",
+            }
+
+        # ── 有日期但缺目的地 ──
+        if not to_station:
+            day_label = DateTimeHumanizer.date(date_str, today) if date_str else ""
+            return {
+                "intent": "trip",
+                "action": "need_trip_info",
+                "from_station": from_station,
+                "to_station":   to_station,
+                "from_city":    from_city,
+                "to_city":      to_city,
+                "date":         date_str,
+                "time":         time_str,
+                "period":       period,
+                "speech": f"想查{day_label}去哪里的车票呢？请说一下目的地",
+            }
+
+        # ── 缺日期（有目的地）→ 默认今天 ──
+        if not date_str:
+            date_str = today.strftime("%Y-%m-%d")
+
+        day_label   = DateTimeHumanizer.date(date_str, today)
+        from_label  = from_city or from_station or "出发地"
+        to_label    = to_city or to_station or "目的地"
+
+        return {
+            "intent":       "trip",
+            "action":       "plan_trip",
+            "from_station": from_station,
+            "to_station":   to_station,
+            "from_city":    from_city,
+            "to_city":      to_city,
+            "date":         date_str,
+            "time":         time_str,
+            "period":       period,
+            "method":       method,
+            "speech":       f"正在查询{day_label}从{from_label}到{to_label}的车次，"
+                            f"将自动添加到出行计划",
+        }
 
     # ════════════════════════════════════════════════════════════════════════
     # 查询：只读，直接播报

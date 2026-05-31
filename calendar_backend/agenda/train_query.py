@@ -182,9 +182,13 @@ def _count_available(train: Dict[str, Any]) -> int:
     return cnt
 
 
+import threading
+
+_SESSION_LOCK = threading.Lock()
+
 def _init_session() -> Optional[str]:
     """
-    自动从 12306 公开页面获取基础会话 Cookie。
+    自动从 12306 公开页面获取基础会话 Cookie（带重试与线程锁）。
 
     访问 leftTicket/init 页面，从响应的 Set-Cookie 头提取 JSESSIONID
     和 BIGipServerotn。这是公开可访问的，无需登录。
@@ -197,40 +201,52 @@ def _init_session() -> Optional[str]:
     if _CACHE_SESSION["cookie"] and time.time() < _CACHE_SESSION["expires_at"]:
         return _CACHE_SESSION["cookie"]
 
-    try:
-        import urllib.request
-        import ssl
-        from http.cookiejar import CookieJar
+    with _SESSION_LOCK:
+        # 双重检查：拿到锁后再看一次缓存，避免重复请求
+        if _CACHE_SESSION["cookie"] and time.time() < _CACHE_SESSION["expires_at"]:
+            return _CACHE_SESSION["cookie"]
 
-        ctx = ssl.create_default_context()
-        cj = CookieJar()
-        opener = urllib.request.build_opener(
-            urllib.request.HTTPSHandler(context=ctx),
-            urllib.request.HTTPCookieProcessor(cj),
-        )
+        last_error = None
+        for attempt in range(3):
+            try:
+                import urllib.request
+                import ssl
+                from http.cookiejar import CookieJar
 
-        req = urllib.request.Request(_12306_INIT_URL, headers={
-            "User-Agent": (
-                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
-                "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
-            ),
-        })
-        with opener.open(req, timeout=10) as resp:
-            resp.read()  # 消耗响应体，让 CookieJar 保存 Set-Cookie
+                ctx = ssl.create_default_context()
+                cj = CookieJar()
+                opener = urllib.request.build_opener(
+                    urllib.request.HTTPSHandler(context=ctx),
+                    urllib.request.HTTPCookieProcessor(cj),
+                )
 
-        # 从 CookieJar 提取关键 cookie
-        cookies = []
-        for c in cj:
-            cookies.append(f"{c.name}={c.value}")
-        cookie_str = "; ".join(cookies) if cookies else None
+                req = urllib.request.Request(_12306_INIT_URL, headers={
+                    "User-Agent": (
+                        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+                        "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
+                    ),
+                })
+                with opener.open(req, timeout=10) as resp:
+                    resp.read()
 
-        if cookie_str:
-            _CACHE_SESSION["cookie"] = cookie_str
-            _CACHE_SESSION["expires_at"] = time.time() + 600  # 缓存 10 分钟
-            logger.info(f"自动获取 12306 会话 Cookie 成功 ({len(cookies)} 项)")
-        return cookie_str
-    except Exception as e:
-        logger.warning(f"自动获取 12306 会话 Cookie 失败: {e}")
+                cookies = []
+                for c in cj:
+                    cookies.append(f"{c.name}={c.value}")
+                cookie_str = "; ".join(cookies) if cookies else None
+
+                if cookie_str:
+                    _CACHE_SESSION["cookie"] = cookie_str
+                    _CACHE_SESSION["expires_at"] = time.time() + 600
+                    logger.info(f"自动获取 12306 会话 Cookie 成功 ({len(cookies)} 项)"
+                                f"{' (retry #'+str(attempt+1)+')' if attempt > 0 else ''}")
+                return cookie_str
+            except Exception as e:
+                last_error = e
+                if attempt < 2:
+                    time.sleep(1 + attempt)
+                    logger.info(f"12306 Cookie 获取重试 {attempt + 2}/3 ...")
+
+        logger.warning(f"自动获取 12306 会话 Cookie 失败 (重试3次): {last_error}")
         return None
 
 
@@ -247,6 +263,18 @@ def _get_cookie() -> Optional[str]:
     # 默认自动获取公开会话
     return _init_session()
 
+
+def warmup_rail_cookie():
+    """服务启动时预热 12306 Cookie（后台线程，不阻塞启动）。"""
+    def _warm():
+        cookie = _init_session()
+        if cookie:
+            logger.info("12306 Cookie 预热成功，车次查询就绪")
+        else:
+            logger.warning("12306 Cookie 预热失败，首次查询可能降级")
+    t = threading.Thread(target=_warm, daemon=True)
+    t.start()
+    return t
 
 def _fetch_day(from_code: str, to_code: str, date_str: str) -> Optional[List[Dict[str, Any]]]:
     """

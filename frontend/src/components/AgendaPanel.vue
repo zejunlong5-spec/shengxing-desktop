@@ -6,10 +6,23 @@
 <template>
   <el-drawer
     :model-value="store.agendaVisible"
-    title="行程安排 ·  日程分析"
     :size="isMobile ? '100%' : '520px'"
     @close="onDrawerClose"
   >
+    <template #title>
+      <div class="drawer-title-row">
+        <span>行程安排 · 日程分析</span>
+        <el-button size="default" circle
+                   :type="tripVoiceState === 'recording' ? 'danger' : 'default'"
+                   :loading="tripVoiceState === 'processing'"
+                   @click="onTripVoiceClick"
+                   title="语音输入行程信息"
+                   class="trip-voice-btn">
+          <span v-if="tripVoiceState === 'idle'" class="mic-icon-large">🎤</span>
+          <span v-else-if="tripVoiceState === 'recording'" class="mic-icon-large pulse">🔴</span>
+        </el-button>
+      </div>
+    </template>
     <!-- ===== 顶部：日期区间（触发报告刷新） ===== -->
     <div class="agenda-toolbar">
       <div class="date-strip">
@@ -61,7 +74,7 @@
       <template v-if="report">
  
         <!-- ① 数据分析 -->
-        <section v-if="a.total_events != null || report?.data_analysis" class="agenda-section">
+        <section v-if="report.data_analysis" class="agenda-section">
           <h3> 数据分析</h3>
           <div class="stat-row">
             <div class="stat"><span class="num">{{ a.total_events }}</span><span>事件</span></div>
@@ -170,9 +183,6 @@
                 <div class="leg-actions">
                   <el-button type="primary" size="small" @click="go(legDeeplink(trip.outbound, trip))">去 12306 预订</el-button>
                   <el-button v-if="trip.outbound.manual_hint" size="small" link @click="copyHint(trip.outbound)">复制检索说明</el-button>
-                  <el-button v-if="trip.source === 'manual'" size="small" type="danger" plain @click="removeFromPlan(ti)">
-                    删除
-                  </el-button>
                 </div>
               </div>
  
@@ -229,7 +239,7 @@
                 <span class="train-time">{{ trainDepart(tr) }} → {{ trainArrive(tr) }}</span>
                 <span class="train-dur">{{ tr.duration }}</span>
                 <el-button size="small" type="primary" plain
-                           :loading="addingKey === day.date + '|' + tr.train_no"
+                           :loading="addingTrainKeys.has(day.date + '|' + tr.train_no)"
                            @click="addToPlan(day, tr)" style="margin-left:auto;flex-shrink:0">
                   加入计划
                 </el-button>
@@ -252,6 +262,7 @@ import dayjs from 'dayjs'
 import { ElMessage } from 'element-plus'
 import { useCalendarStore } from '@/stores/calendar'
 import { useSpeech } from '@/composables/useSpeech'
+import { recognizeTripVoice } from '@/api'
  
 const store = useCalendarStore()
 const { speak } = useSpeech()
@@ -309,26 +320,8 @@ const fromStation = ref(store.trainFromStation || '')
 const toStation = ref(store.trainToStation || '')
 const fromStations = ref([])
 const toStations = ref([])
-const MANUAL_TRIPS_KEY = 'manualTrips'
-
-function loadManualTrips() {
-  try {
-    const raw = localStorage.getItem(MANUAL_TRIPS_KEY)
-    return raw ? JSON.parse(raw) : []
-  } catch { return [] }
-}
-
-function saveManualTrips(trips) {
-  try { localStorage.setItem(MANUAL_TRIPS_KEY, JSON.stringify(trips)) } catch {}
-}
-
-function cleanExpiredTrips(trips) {
-  const today = dayjs().format('YYYY-MM-DD')
-  return trips.filter(t => (t.outbound?.suggest_depart_date || '') >= today)
-}
-
-const addingKey = ref('')    // 按钮 loading 的临时 key
-const manualTrips = ref(cleanExpiredTrips(loadManualTrips()))
+const addingTrainKeys = ref(new Set())
+const manualTrips = ref([])
 
 // 出发城市变更 → 加载该城市车站列表
 async function onFromCityChange(city) {
@@ -383,17 +376,153 @@ async function doQuery() {
   })
 }
 
-function addToPlan(day, train) {
-  // 防重复：同一日期 + 同一路线 只能有一个行程
-  const dup = manualTrips.value.find(t =>
-    t.outbound?.suggest_depart_date === day.date &&
-    t.outbound?.from_station === fromStation.value &&
-    t.outbound?.to_station === toStation.value
-  )
-  if (dup) {
-    ElMessage.warning('该日期已有相同路线行程，勿重复添加')
-    return
+/* ---------- 行程语音（Day5）：独立于主语音 VoiceButton）---------- */
+const tripVoiceState = ref('idle')  // idle | recording | processing
+let tripMediaRecorder = null
+let tripAudioChunks = []
+
+async function onTripVoiceClick() {
+  if (tripVoiceState.value === 'idle') {
+    await startTripRecording()
+  } else if (tripVoiceState.value === 'recording') {
+    await stopTripRecording()
   }
+}
+
+async function startTripRecording() {
+  try {
+    const stream = await navigator.mediaDevices.getUserMedia({
+      audio: { sampleRate: 16000, channelCount: 1, echoCancellation: true, noiseSuppression: true }
+    })
+    tripAudioChunks = []
+    const mimeType = MediaRecorder.isTypeSupported('audio/webm;codecs=opus')
+      ? 'audio/webm;codecs=opus' : 'audio/webm'
+    tripMediaRecorder = new MediaRecorder(stream, { mimeType })
+    tripMediaRecorder.ondataavailable = (e) => { if (e.data.size > 0) tripAudioChunks.push(e.data) }
+    tripMediaRecorder.onerror = () => { tripVoiceState.value = 'idle'; ElMessage.error('录音失败') }
+    tripMediaRecorder.start()
+    tripVoiceState.value = 'recording'
+    // 清空日期，语音返回值将作为唯一日期来源
+    selStart.value = ''
+    selEnd.value = ''
+    ElMessage.info('正在录音，请说出行程信息（如"明天从上海到北京的高铁"），再次点击停止')
+  } catch (e) {
+    ElMessage.error('无法访问麦克风：' + (e.message || '请检查权限'))
+    tripVoiceState.value = 'idle'
+  }
+}
+
+async function stopTripRecording() {
+  if (!tripMediaRecorder || tripVoiceState.value !== 'recording') return
+  return new Promise((resolve) => {
+    tripMediaRecorder.onstop = async () => {
+      // 释放麦克风
+      tripMediaRecorder.stream.getTracks().forEach(t => t.stop())
+      if (tripAudioChunks.length === 0) {
+        tripVoiceState.value = 'idle'
+        ElMessage.warning('录音太短，请重试')
+        resolve()
+        return
+      }
+      tripVoiceState.value = 'processing'
+
+      // 构建 WAV blob
+      const blob = new Blob(tripAudioChunks, { type: 'audio/webm' })
+      let wavBlob
+      try {
+        wavBlob = await _webmToWav(blob)
+      } catch {
+        wavBlob = blob  // fallback: send raw webm
+      }
+
+      // 调用行程语音 API
+      try {
+        const res = await recognizeTripVoice(wavBlob)
+        const data = res.data || res
+        handleTripVoiceResult(data)
+      } catch (e) {
+        const msg = e?.response?.data?.message || e?.message || '识别失败'
+        ElMessage.error('行程语音识别失败：' + msg)
+      } finally {
+        tripVoiceState.value = 'idle'
+      }
+      resolve()
+    }
+    tripMediaRecorder.stop()
+  })
+}
+
+/** 简易 WebM → WAV 转换（单声道 16kHz 16-bit PCM） */
+async function _webmToWav(blob) {
+  const audioCtx = new (window.AudioContext || window.webkitAudioContext)({ sampleRate: 16000 })
+  const arrayBuffer = await blob.arrayBuffer()
+  const audioBuffer = await audioCtx.decodeAudioData(arrayBuffer)
+  const pcm = audioBuffer.getChannelData(0)
+  const int16 = new Int16Array(pcm.length)
+  for (let i = 0; i < pcm.length; i++) {
+    int16[i] = Math.max(-32768, Math.min(32767, Math.round(pcm[i] * 32767)))
+  }
+  const wavBuffer = new ArrayBuffer(44 + int16.length * 2)
+  const view = new DataView(wavBuffer)
+  const writeStr = (off, s) => { for (let i = 0; i < s.length; i++) view.setUint8(off + i, s.charCodeAt(i)) }
+  writeStr(0, 'RIFF'); view.setUint32(4, 36 + int16.length * 2, true); writeStr(8, 'WAVE')
+  writeStr(12, 'fmt '); view.setUint32(16, 16, true); view.setUint16(20, 1, true)
+  view.setUint16(22, 1, true); view.setUint32(24, 16000, true)
+  view.setUint32(28, 32000, true); view.setUint16(32, 2, true); view.setUint16(34, 16, true)
+  writeStr(36, 'data'); view.setUint32(40, int16.length * 2, true)
+  const int8 = new Uint8Array(wavBuffer)
+  int8.set(new Uint8Array(int16.buffer), 44)
+  audioCtx.close()
+  return new Blob([wavBuffer], { type: 'audio/wav' })
+}
+
+/** 将语音识别的行程参数填入表单（plan_trip 和 need_trip_info 共用） */
+function _applyTripParams(data) {
+  if (data.from_station) {
+    fromStation.value = data.from_station
+    store.setTrainStations(data.from_station, data.to_station || '')
+  }
+  if (data.to_station) toStation.value = data.to_station
+  if (data.from_city) fromCity.value = data.from_city
+  if (data.to_city) toCity.value = data.to_city
+  if (data.from_city || data.to_city) {
+    store.setTrainCities(data.from_city || fromStation.value, data.to_city || toStation.value)
+  }
+  // 语音日期优先覆盖
+  if (data.date) {
+    selStart.value = data.date
+    selEnd.value = ''
+  }
+}
+
+/** 处理行程语音识别结果（扁平 trip 格式） */
+function handleTripVoiceResult(data) {
+  if (!data) return
+
+  const { action, date, speech } = data
+
+  _applyTripParams(data)
+
+  if (action === 'plan_trip') {
+    const qDate = date || dayjs().format('YYYY-MM-DD')
+    if (fromStation.value && toStation.value) {
+      store.runTrainQuery({
+        from_station: fromStation.value,
+        to_station: toStation.value,
+        start_date: qDate,
+        end_date: qDate,
+      })
+    }
+    if (speech) ElMessage.success(speech)
+  } else {
+    ElMessage.warning(speech || '请补充出发地、目的地和日期信息')
+  }
+}
+
+function addToPlan(day, train) {
+  const key = day.date + '|' + train.train_no
+  if (addingTrainKeys.value.has(key)) return
+  addingTrainKeys.value.add(key)
   const trip = {
     from_city: fromCity.value,
     to_city: toCity.value,
@@ -406,22 +535,8 @@ function addToPlan(day, train) {
     },
   }
   manualTrips.value.push(trip)
-  saveManualTrips(manualTrips.value)
-  addingKey.value = day.date + '|' + train.train_no
   ElMessage.success('已添加到订票计划')
-  setTimeout(() => { addingKey.value = '' }, 400)
-}
-
-function removeFromPlan(mergedIndex) {
-  // trips = [...backend, ...manualTrips]，需折算 manualTrips 内的真实索引
-  const bp = report.value?.booking_plan || {}
-  const backendLen = (bp.trips_v2 || bp.trips || []).length
-  const manualIdx = mergedIndex - backendLen
-  if (manualIdx >= 0 && manualIdx < manualTrips.value.length) {
-    manualTrips.value.splice(manualIdx, 1)
-    saveManualTrips(manualTrips.value)
-    ElMessage.success('已从订票计划中移除')
-  }
+  setTimeout(() => addingTrainKeys.value.delete(key), 600)
 }
 
 /* ---------- 移动端 ---------- */
@@ -438,37 +553,8 @@ onUnmounted(() => { if (resizeHandler) window.removeEventListener('resize', resi
  
 /* ---------- 报告派生 ---------- */
 const report = computed(() => store.agendaReport)
+const a = computed(() => report.value?.data_analysis || {})
 const brief = computed(() => report.value?.daily_briefing || { briefs: [], method: 'fallback' })
-
-// 数据分析：优先后端 data_analysis，回退到本地 monthlyEvents + briefs 推导
-const a = computed(() => {
-  if (report.value?.data_analysis) return report.value.data_analysis
-  // 从每日简报 + 本地事件推导基础统计（后端离线也能用）
-  const briefs = brief.value.briefs || []
-  const events = store.monthEvents || []
-  if (!briefs.length && !events.length) return {}
-  // 取简报覆盖的日期范围，过滤出对应事件
-  const briefDates = new Set(briefs.map(b => b.date))
-  const rangeEvents = briefDates.size > 0
-    ? events.filter(e => briefDates.has(e.event_date))
-    : events
-  // 按日期分组
-  const byDate = {}
-  const byCat = {}
-  for (const e of rangeEvents) {
-    byDate[e.event_date] = (byDate[e.event_date] || 0) + 1
-    byCat[e.category || 'default'] = (byCat[e.category || 'default'] || 0) + 1
-  }
-  const dateCounts = Object.entries(byDate)
-  const busiest = dateCounts.sort((a, b) => b[1] - a[1])[0]
-  return {
-    total_events: rangeEvents.length,
-    days_with_events: briefDates.size || dateCounts.length,
-    busiest_day: busiest ? { date: busiest[0], count: busiest[1] } : null,
-    reminders_on: rangeEvents.filter(e => e.reminder).length,
-    by_category: byCat,
-  }
-})
  
 // 订票计划：纯展示后端 trips（兼容 trips / trips_v2）
 const trips = computed(() => {
@@ -571,12 +657,6 @@ function onDrawerClose() { store.closeAgenda() }
 /* ---------- 打开抽屉初始化 ---------- */
 watch(() => store.agendaVisible, async (v) => {
   if (!v) return
-  // 自动清理已过期的暂存行程
-  const cleaned = cleanExpiredTrips(manualTrips.value)
-  if (cleaned.length !== manualTrips.value.length) {
-    manualTrips.value = cleaned
-    saveManualTrips(cleaned)
-  }
   store.fetchTrainCities()
   // 恢复已持久化的城市 → 加载对应车站列表（v-model 不会触发 @change）
   // 同时把旧的 station_code 值修正为 station_name，保证可以匹配
@@ -695,6 +775,16 @@ watch(() => store.agendaVisible, async (v) => {
   .w-card { min-width: 80px; }
 }
 @media (max-width: 480px) { .stat-row { grid-template-columns: 1fr; } .query-row > * { flex: 1 1 100% !important; min-width: 100% !important; } .query-arrow { display: none; } }
+
+/* ---- 抽屉标题行（含语音按钮）---- */
+.drawer-title-row { display: flex; align-items: center; justify-content: space-between; width: 100%; }
+.trip-voice-btn { width: 44px; height: 44px; font-size: 22px; flex-shrink: 0; }
+.mic-icon-large { line-height: 1; }
+.mic-icon-large.pulse { animation: mic-pulse 1.2s ease-in-out infinite; }
+@keyframes mic-pulse {
+  0%, 100% { opacity: 1; transform: scale(1); }
+  50% { opacity: 0.5; transform: scale(1.15); }
+}
 
 /* ---- 独立车次查询 ---- */
 .query-row { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; padding: 6px 0 2px; }
