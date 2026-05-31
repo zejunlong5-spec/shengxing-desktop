@@ -1,9 +1,10 @@
+import os
 import sqlite3
 from contextlib import contextmanager
 from pathlib import Path
 from loguru import logger
 
-DB_PATH = Path(__file__).parent / "calendar.db"
+DB_PATH = Path(os.getenv("DB_PATH", Path(__file__).parent / "calendar.db"))
 
 _DDL = """
 CREATE TABLE IF NOT EXISTS events (
