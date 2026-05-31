@@ -81,7 +81,8 @@ def _find_station_code(name: str) -> Tuple[str, str]:
     """
     根据城市名或站名查找电报码。
     先精确匹配 STATION_MAP 的 key → 站名，
-    再模糊匹配（包含关系）。
+    再模糊匹配（包含关系），
+    最后回退到数据库查找（覆盖 STATION_MAP 之外的车站）。
     """
     if not name:
         return ("", "")
@@ -92,6 +93,10 @@ def _find_station_code(name: str) -> Tuple[str, str]:
     for city, (sname, scode) in STATION_MAP.items():
         if name in sname or sname in name or name in city or city in name:
             return (sname, scode)
+    # 数据库回退（_station_of 有完整的 内置 → DB 链路）
+    db_result = _station_of(name)
+    if db_result[1]:
+        return db_result
     # 未知
     return (f"{name}（请在 12306 选择车站）", "")
 
@@ -231,21 +236,16 @@ def _init_session() -> Optional[str]:
 
 def _get_cookie() -> Optional[str]:
     """
-    获取 12306 Cookie，优先级：
-      1. 环境变量 RAIL_COOKIE（用户手动配置的已登录 Cookie，最可靠）
-      2. 环境变量 RAIL_COOKIE_AUTO=1 → 自动从公开页面获取基础会话 Cookie
-      3. 都没有 → 返回 None，走降级
+    始终从 12306 公开页面自动获取基础会话 Cookie。
+    设置 RAIL_COOKIE 环境变量可覆盖为已登录 Cookie（获取更完整数据，可选）。
     """
-    # 优先使用用户手动配置的 Cookie
+    # 手动覆盖（可选，已登录 Cookie 数据更完整）
     manual = os.environ.get("RAIL_COOKIE", "").strip()
     if manual:
         return manual
 
-    # 自动获取
-    if os.environ.get("RAIL_COOKIE_AUTO", "").strip() == "1":
-        return _init_session()
-
-    return None
+    # 默认自动获取公开会话
+    return _init_session()
 
 
 def _fetch_day(from_code: str, to_code: str, date_str: str) -> Optional[List[Dict[str, Any]]]:

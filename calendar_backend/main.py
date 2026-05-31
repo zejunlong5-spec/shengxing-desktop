@@ -1,14 +1,16 @@
 from dotenv import load_dotenv
 load_dotenv()
 
+import os
 import asyncio
 from contextlib import asynccontextmanager
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.staticfiles import StaticFiles
 from loguru import logger
 
 from db import init_db
-from crud import seed_stations
+from crud import seed_stations, purge_expired
 from reminder import start_reminder_loop, set_broadcast, stop_reminder_loop
 from routes.events   import router as events_router
 from routes.voice    import router as voice_router
@@ -23,6 +25,7 @@ from config import CORS_ORIGINS, REMINDER_SCAN_INTERVAL
 async def lifespan(app: FastAPI):
     # ── 启动 ────────────────────────────────────────────────────
     init_db()
+    purge_expired()                         # 清理过期事件，避免死行累积
     seed_stations()                         # Day4：初始化车站表（幂等）
     bind_loop(asyncio.get_running_loop())   # Day3：让后台线程能跨线程推 SSE
     set_broadcast(broadcast)                # Day1：注入广播，解除循环依赖
@@ -48,3 +51,8 @@ app.include_router(voice_router)
 app.include_router(sse_router)
 app.include_router(agenda_router)                     # Day4 新增
 app.include_router(stations_router)                   # Day4 车站数据
+
+# 部署模式：提供前端静态文件（API 路由未命中时回退到 SPA）
+_FRONTEND_DIR = os.path.join(os.path.dirname(__file__), "frontend_dist")
+if os.path.isdir(_FRONTEND_DIR):
+    app.mount("/", StaticFiles(directory=_FRONTEND_DIR, html=True), name="frontend")

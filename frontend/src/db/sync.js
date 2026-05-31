@@ -1,41 +1,39 @@
-/**
- * 数据库同步服务
- *
- * 负责将后端 SQLite 数据库同步到前端 IndexedDB。
- * - 全量同步：拉取后端全部事件 → 写入本地 IndexedDB
- * - 增量同步（预留）：按 updated_at 字段增量拉取
- *
- * 使用方式：
- *   import { syncFromBackend } from '@/db/sync'
- *   await syncFromBackend()
- */
-
 import { getAllEvents } from '@/api'
 import { calendarDB } from './index'
 
-/** 全量同步：从后端拉取全部事件写入本地数据库 */
+/** 在线合并同步：后端数据按 updated_at 合并入本地，本地较新的不被覆盖 */
 export async function syncFromBackend() {
   try {
     const res = await getAllEvents()
-    const events = res.data || []
+    const remote = (res.data || []).map(normalizeRemote)   // 0/1→bool、补 user_id
+    const localCount = await calendarDB.count()
 
-    // 先清空再全量写入（全量同步策略）
-    await calendarDB.clearAll()
-    if (events.length > 0) {
-      await calendarDB.bulkUpsert(events)
+    if (localCount === 0) {
+      // 首次种子：本地空，直接灌入
+      if (remote.length) await calendarDB.bulkUpsert(remote)
+      return { success: true, count: remote.length, mode: 'seed' }
     }
-
-    console.log(
-      `[sync] 同步完成：${events.length} 条事件已写入本地 IndexedDB`
-    )
-    return { success: true, count: events.length }
+    // 已有本地数据：逐条按 updated_at 合并
+    await calendarDB.bulkMerge(remote)
+    return { success: true, count: remote.length, mode: 'merge' }
   } catch (err) {
     console.error('[sync] 同步失败：', err)
     return { success: false, count: 0, error: err }
   }
 }
 
-/** 获取本地数据库状态 */
+/** 后端字段 → 前端模型：0/1 转 boolean，补 user_id */
+function normalizeRemote(e) {
+  return {
+    ...e,
+    id: String(e.id),                       // 兼容：后端整数 id 转字符串
+    user_id: e.user_id || 'local',
+    reminder: !!e.reminder,
+    reminded: !!e.reminded,
+    updated_at: e.updated_at || e.created_at || new Date(0).toISOString(),
+  }
+}
+
 export async function getDbStatus() {
   const count = await calendarDB.count()
   return { count, dbName: 'CalendarDB' }
