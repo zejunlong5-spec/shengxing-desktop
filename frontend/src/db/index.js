@@ -122,19 +122,6 @@ class CalendarDatabase extends Dexie {
     return this.events.delete(id)
   }
 
-  /** 按 updated_at 合并：仅当远端更新时间更晚才覆盖本地 */
-  async bulkMerge(remoteEvents) {
-    if (!remoteEvents?.length) return
-    await this.transaction('rw', this.events, async () => {
-      for (const r of remoteEvents) {
-        const local = await this.events.get(r.id)
-        if (!local || (r.updated_at || '') > (local.updated_at || '')) {
-          await this.events.put(r)
-        }
-      }
-    })
-  }
-
   /** 清空事件表 */
   async clearAll() {
     return this.events.clear()
