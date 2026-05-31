@@ -79,7 +79,7 @@ export const useCalendarStore = defineStore('calendar', {
 
   getters: {
     /**
-     * 计算每个日期有几个事件，用于日历格子上标圆点。
+     * 计算每个日期有几个事件。
      * 返回: { "2026-06-01": 2, "2026-06-14": 1, ... }
      */
     eventCountMap(state) {
