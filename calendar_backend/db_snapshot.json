@@ -1,0 +1,64 @@
+{
+  "events": [
+    {
+      "id": 1,
+      "title": "周会",
+      "description": "团队周会",
+      "event_date": "2026-06-01",
+      "event_time": "10:30",
+      "category": "工作",
+      "reminder": 1,
+      "reminded": 0,
+      "created_at": "2026-05-29 20:32:43",
+      "updated_at": "2026-05-29 20:32:44"
+    },
+    {
+      "id": 2,
+      "title": "看牙医",
+      "description": "",
+      "event_date": "2026-06-01",
+      "event_time": "16:00",
+      "category": "default",
+      "reminder": 1,
+      "reminded": 1,
+      "created_at": "2026-05-29 20:32:43",
+      "updated_at": "2026-05-29 20:32:44"
+    },
+    {
+      "id": 4,
+      "title": "买菜",
+      "description": "",
+      "event_date": "2026-06-03",
+      "event_time": "08:00",
+      "category": "default",
+      "reminder": 0,
+      "reminded": 0,
+      "created_at": "2026-05-29 20:32:43",
+      "updated_at": "2026-05-29 20:32:43"
+    },
+    {
+      "id": 3,
+      "title": "打羽毛球",
+      "description": "",
+      "event_date": "2026-06-05",
+      "event_time": "19:00",
+      "category": "运动",
+      "reminder": 1,
+      "reminded": 0,
+      "created_at": "2026-05-29 20:32:43",
+      "updated_at": "2026-05-29 20:32:44"
+    }
+  ],
+  "stats": {
+    "total": 4,
+    "reminder_on": 3,
+    "reminder_off": 1,
+    "reminded": 1,
+    "not_reminded": 3,
+    "categories": {
+      "工作": 1,
+      "default": 2,
+      "运动": 1
+    }
+  }
+}
