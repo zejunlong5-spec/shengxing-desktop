@@ -7,7 +7,7 @@
 <template>
   <el-drawer
     :model-value="store.agendaVisible"
-    title="行程安排 · AI 日程分析"
+    title="行程安排 · 日程分析"
     size="520px"
     @close="onDrawerClose"
     :custom-class="isMobile ? 'agenda-drawer-mobile' : ''"
