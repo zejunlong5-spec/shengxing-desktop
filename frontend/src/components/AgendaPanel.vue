@@ -253,7 +253,6 @@ const today = dayjs()
  
 const SEAT_LABELS = ['二等座', '一等座', '商务座']
  
-/* ---------- 日期区间选择（触发报告刷新） ---------- */
 const WEEK = ['日', '一', '二', '三', '四', '五', '六']
 const selStart = ref('')
 const selEnd = ref('')
@@ -364,7 +363,6 @@ function addToPlan(day, train) {
   const key = day.date + '|' + train.train_no
   if (addingTrainKeys.value.has(key)) return
   addingTrainKeys.value.add(key)
-  // 复刻为 trip 卡片加入订票计划
   const trip = {
     from_city: fromCity.value,
     to_city: toCity.value,
