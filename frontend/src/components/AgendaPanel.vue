@@ -213,6 +213,9 @@
       <!-- ⑤ 独立车次查询结果（与订票计划分离） -->
       <section v-if="store.trainQueryResults" class="agenda-section">
         <h3>🔍 车次查询结果</h3>
+        <el-alert v-if="store.trainQueryResults.method === 'fallback'" type="warning" :closable="false" show-icon
+                  title="12306 查询失败，当前显示占位数据。请检查网络连接。"
+                  style="margin-bottom:8px;font-size:12px" />
         <div v-for="(day, di) in store.trainQueryResults.days" :key="di" class="day-group">
           <div class="day-label">{{ mmdd(day.date) }} {{ weekdayOf(day.date) }}</div>
           <div v-if="!day.trains || !day.trains.length" class="muted small" style="padding:4px 0">当日无车次</div>

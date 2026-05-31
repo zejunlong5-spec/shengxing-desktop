@@ -1,10 +1,12 @@
 from dotenv import load_dotenv
 load_dotenv()
 
+import os
 import asyncio
 from contextlib import asynccontextmanager
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.staticfiles import StaticFiles
 from loguru import logger
 
 from db import init_db
@@ -48,3 +50,8 @@ app.include_router(voice_router)
 app.include_router(sse_router)
 app.include_router(agenda_router)                     # Day4 新增
 app.include_router(stations_router)                   # Day4 车站数据
+
+# 部署模式：提供前端静态文件（API 路由未命中时回退到 SPA）
+_FRONTEND_DIR = os.path.join(os.path.dirname(__file__), "frontend_dist")
+if os.path.isdir(_FRONTEND_DIR):
+    app.mount("/", StaticFiles(directory=_FRONTEND_DIR, html=True), name="frontend")

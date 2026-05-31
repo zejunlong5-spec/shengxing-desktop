@@ -1,3 +1,4 @@
+import os
 from datetime import datetime, timedelta
 from typing import Optional, List, Dict, Any
 from db import get_db
@@ -263,20 +264,66 @@ def get_cities(station_type: Optional[str] = None) -> List[str]:
         return [r["city"] for r in rows]
 
 
+_STATIONS_SNAPSHOT = os.path.join(os.path.dirname(__file__), "stations_snapshot.json")
+
+def _parse_station_entries(raw_text: str) -> List[tuple]:
+    """解析 12306 station_name.js 的原始文本，返回 [(city, name, code, priority), ...]"""
+    import re
+
+    _CITY_PREFIX = [
+        "北京", "上海", "广州", "深圳", "杭州", "南京", "成都", "重庆",
+        "武汉", "长沙", "西安", "天津", "郑州", "济南", "青岛", "合肥",
+        "厦门", "福州", "南昌", "苏州", "昆明", "贵阳", "南宁", "太原",
+        "沈阳", "大连", "哈尔滨", "长春", "兰州", "银川", "西宁", "拉萨",
+        "乌鲁木齐", "石家庄", "呼和浩特", "海口",
+    ]
+    _MAJOR = {c: 95 - i for i, c in enumerate(_CITY_PREFIX[:15])}
+
+    entries = raw_text.split("@")
+    logger.info(f"12306 raw entries: {len(entries)}")
+
+    results = []
+    seen = set()
+    for entry in entries:
+        parts = entry.split("|")
+        if len(parts) < 3:
+            continue
+        name = parts[1].strip()
+        code = parts[2].strip()
+        if not name or not code or code in seen:
+            continue
+        seen.add(code)
+
+        city = name.rstrip("站南北西东")
+        for cn in _CITY_PREFIX:
+            if name.startswith(cn):
+                city = cn
+                break
+        if len(city) > 10:
+            city = city[:8]
+
+        priority = _MAJOR.get(city, 0)
+        results.append((city, name, code, priority))
+
+    return results
+
+
 def _fetch_12306_stations() -> List[tuple]:
     """
-    从 12306 官方 station_name.js 拉取全量火车站数据。
+    获取全量火车站数据。优先级：
+      1. 实时抓取 12306 station_name.js（最新）
+      2. 本地快照 stations_snapshot.json（离线兜底，提交在仓库里）
 
-    官方源: https://kyfw.12306.cn/otn/resources/js/framework/station_name.js
-    格式: @bjb|北京北|VAP|beijingbei|bjb|0
-
-    返回: [(city, station_name, station_code, priority), ...]
+    实时抓取成功时自动更新快照文件。
     """
     import re
     import urllib.request
     import ssl
+    import json as _json
 
     url = "https://kyfw.12306.cn/otn/resources/js/framework/station_name.js?station_version=1.9042"
+
+    # ── 尝试实时抓取 ──
     try:
         ctx = ssl.create_default_context()
         req = urllib.request.Request(url, headers={
@@ -288,49 +335,34 @@ def _fetch_12306_stations() -> List[tuple]:
         match = re.search(r"station_names\s*=\s*'([^']+)'", text)
         if not match:
             logger.warning("12306 station_name.js format changed, cannot parse")
-            return []
-
-        raw = match.group(1)
-        entries = raw.split("@")
-        logger.info(f"12306 raw entries: {len(entries)}")
-
-        _CITY_PREFIX = [
-            "北京", "上海", "广州", "深圳", "杭州", "南京", "成都", "重庆",
-            "武汉", "长沙", "西安", "天津", "郑州", "济南", "青岛", "合肥",
-            "厦门", "福州", "南昌", "苏州", "昆明", "贵阳", "南宁", "太原",
-            "沈阳", "大连", "哈尔滨", "长春", "兰州", "银川", "西宁", "拉萨",
-            "乌鲁木齐", "石家庄", "呼和浩特", "海口",
-        ]
-        _MAJOR = {c: 95 - i for i, c in enumerate(_CITY_PREFIX[:15])}
-
-        results = []
-        seen = set()
-        for entry in entries:
-            parts = entry.split("|")
-            if len(parts) < 3:
-                continue
-            name = parts[1].strip()
-            code = parts[2].strip()
-            if not name or not code or code in seen:
-                continue
-            seen.add(code)
-
-            city = name.rstrip("站南北西东")
-            for cn in _CITY_PREFIX:
-                if name.startswith(cn):
-                    city = cn
-                    break
-            if len(city) > 10:
-                city = city[:8]
-
-            priority = _MAJOR.get(city, 0)
-            results.append((city, name, code, priority))
-
-        logger.info(f"Parsed {len(results)} railway stations from 12306")
-        return results
+        else:
+            results = _parse_station_entries(match.group(1))
+            logger.info(f"Parsed {len(results)} railway stations from 12306 (live)")
+            # 更新本地快照（静默，失败不影响主流程）
+            if results:
+                try:
+                    with open(_STATIONS_SNAPSHOT, "w", encoding="utf-8") as f:
+                        _json.dump(results, f, ensure_ascii=False)
+                    logger.info(f"stations snapshot updated: {len(results)} entries")
+                except Exception as e:
+                    logger.warning(f"Failed to save stations snapshot: {e}")
+            return results
     except Exception as e:
-        logger.warning(f"Failed to fetch 12306 station list: {e}, using built-in data")
-        return []
+        logger.warning(f"Failed to fetch 12306 station list: {e}")
+
+    # ── 离线回退：从本地快照加载 ──
+    try:
+        if os.path.exists(_STATIONS_SNAPSHOT):
+            with open(_STATIONS_SNAPSHOT, "r", encoding="utf-8") as f:
+                data = _json.load(f)
+            # 兼容旧格式（list of tuples）和新格式（list of lists）
+            results = [tuple(item) for item in data]
+            logger.info(f"Loaded {len(results)} stations from snapshot ({_STATIONS_SNAPSHOT})")
+            return results
+    except Exception as e:
+        logger.warning(f"Failed to load stations snapshot: {e}")
+
+    return []
 
 
 def seed_stations():
