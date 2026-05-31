@@ -41,7 +41,7 @@ _SYSTEM = """
 输出严格遵循以下格式（纯 JSON，不含注释和 markdown）：
 {{
   "intent":  "trip" | "add" | "query" | "delete" | "update",
-  "trip":    {{ "from_station":"string"|null, "to_station":"string"|null, "from_city":"string"|null, "to_city":"string"|null, "date":"YYYY-MM-DD"|null, "time":"HH:MM"|null, "period":"am"|"pm"|"any"|null }},
+  "trip":    {{ "from_station":"string"|null, "to_station":"string"|null, "from_city":"string"|null, "to_city":"string"|null, "date":"YYYY-MM-DD"|null, "dates":["YYYY-MM-DD"]|[], "time":"HH:MM"|null, "period":"am"|"pm"|"any"|null }},
   "add":     {{ "date":"YYYY-MM-DD"|null, "time":"HH:MM"|null, "title":"string", "description":"string" }},
   "query":   {{ "start_date":"YYYY-MM-DD"|null, "end_date":"YYYY-MM-DD"|null, "keyword":"string"|null }},
   "delete":  {{ "date":"YYYY-MM-DD"|null, "search_time":"HH:MM"|null, "keyword":"string" }},
@@ -58,6 +58,8 @@ _SYSTEM = """
   period：用户提到"上午/早上/上午的"→"am"；"下午/晚上"→"pm"；未说明→"any"。
   time：用户明确说了具体时间（如"8点"）才填"HH:MM"，否则填 null。
 - 日期基于今日计算；time 和 period 未说明时返回 null，不要猜
+- **多天行程**：当用户提到"明后两天"、"今明两天"、"三天"、"未来N天"等多天表达时，
+  将 dates 数组填入所有日期（如"明后两天"→dates:["<明天>","<后天>"]），date 字段填第一天
 - 同一字段有歧义时（如"3号"不确定月份），在 ambiguity 中说明
 - intent 不明确时默认 add
 
@@ -123,6 +125,7 @@ _TRIP_ONLY_SYSTEM = """
     "from_city":    "string"|null,
     "to_city":      "string"|null,
     "date":         "YYYY-MM-DD"|null,
+    "dates":        ["YYYY-MM-DD"]|[],
     "time":         "HH:MM"|null,
     "period":       "am"|"pm"|"any"|null
   }},
@@ -141,6 +144,8 @@ _TRIP_ONLY_SYSTEM = """
 - period：用户提到"上午/早上/早晨"→"am"；"下午/晚上/傍晚"→"pm"；未说明→"any"
 - time：用户明确说了具体时间（如"8点"、"三点"）才填"HH:MM"，否则填 null
 - 日期基于今日计算；未说明时填 null
+- **多天行程**：当用户提到"明后两天"、"今明两天"、"三天"、"未来N天"等多天表达时，
+  将 dates 数组填入所有日期（如"明后两天"→dates:["<明天>","<后天>"]），date 字段填第一天
 - 同一字段有歧义时在 ambiguity 中说明
 
 已知车站映射（用户提到这些名称时按此规则填写）：

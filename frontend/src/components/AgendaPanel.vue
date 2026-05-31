@@ -488,8 +488,12 @@ function _applyTripParams(data) {
   if (data.from_city || data.to_city) {
     store.setTrainCities(data.from_city || fromStation.value, data.to_city || toStation.value)
   }
-  // 语音日期优先覆盖
-  if (data.date) {
+  // 语音日期：支持多天范围（dates 数组）和单日（date）
+  const dates = data.dates || []
+  if (dates.length >= 2) {
+    selStart.value = dates[0]
+    selEnd.value = dates[dates.length - 1]
+  } else if (data.date) {
     selStart.value = data.date
     selEnd.value = ''
   }
@@ -499,18 +503,20 @@ function _applyTripParams(data) {
 function handleTripVoiceResult(data) {
   if (!data) return
 
-  const { action, date, speech } = data
+  const { action, date, speech, dates } = data
 
   _applyTripParams(data)
 
   if (action === 'plan_trip') {
-    const qDate = date || dayjs().format('YYYY-MM-DD')
+    const dList = (dates && dates.length) ? dates : [date || dayjs().format('YYYY-MM-DD')]
+    const qStart = dList[0]
+    const qEnd   = dList[dList.length - 1]
     if (fromStation.value && toStation.value) {
       store.runTrainQuery({
         from_station: fromStation.value,
         to_station: toStation.value,
-        start_date: qDate,
-        end_date: qDate,
+        start_date: qStart,
+        end_date: qEnd,
       })
     }
     if (speech) ElMessage.success(speech)

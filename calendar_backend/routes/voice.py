@@ -149,6 +149,70 @@ def _parse_relative_date(text: str, today: datetime) -> Optional[str]:
     return None
 
 
+def _parse_date_range(text: str, today: datetime) -> list:
+    """
+    解析多天表达，返回日期列表。
+    支持："明后两天"、"今明两天"、"三天"、"未来N天"、"这两天" 等。
+    若无法识别多天表达，返回空列表。
+    """
+    import re
+    from datetime import timedelta
+
+    if not text:
+        return []
+
+    # ── 中文数字映射 ──
+    _CN_NUM = {
+        "一": 1, "二": 2, "两": 2, "三": 3, "四": 4,
+        "五": 5, "六": 6, "七": 7, "八": 8, "九": 9, "十": 10,
+    }
+
+    # ── "明后两天" / "明后天" → 明天+后天 ──
+    if re.search(r"明后", text):
+        n = 2
+        return [(today + timedelta(days=i+1)).strftime("%Y-%m-%d") for i in range(n)]
+
+    # ── "今明两天" → 今天+明天 ──
+    if re.search(r"今明", text):
+        n = 2
+        return [(today + timedelta(days=i)).strftime("%Y-%m-%d") for i in range(n)]
+
+    # ── "这两天" → 今天+明天（语境一般是最近两天）──
+    if re.search(r"这两天", text):
+        return [
+            today.strftime("%Y-%m-%d"),
+            (today + timedelta(days=1)).strftime("%Y-%m-%d"),
+        ]
+
+    # ── "后天和大后天" / "后天大后天" → 后天+大后天 ──
+    if re.search(r"后天.*大后天|大后天.*后天", text):
+        return [
+            (today + timedelta(days=2)).strftime("%Y-%m-%d"),
+            (today + timedelta(days=3)).strftime("%Y-%m-%d"),
+        ]
+
+    # ── "接下来N天" / "未来N天" / "这N天" / "N天" ──
+    m = re.search(
+        r"(接下来|未来|这|最近|往后|后面)?\s*([\d一二两三四五六七八九十]+)\s*天",
+        text
+    )
+    if m:
+        raw_n = m.group(2)
+        if raw_n.isdigit():
+            n = min(int(raw_n), 7)
+        else:
+            n = min(_CN_NUM.get(raw_n, 1), 7)
+        if n >= 2:
+            return [(today + timedelta(days=i)).strftime("%Y-%m-%d") for i in range(n)]
+
+    # ── "几天" → 默认3天 ──
+    if re.search(r"这几天|几天", text):
+        n = 3
+        return [(today + timedelta(days=i)).strftime("%Y-%m-%d") for i in range(n)]
+
+    return []
+
+
 # ── 从 LLM ParseResult 提取统一格式 ──────────────────────────────
 def _from_parse_result(pr: dict, raw_text: str = "") -> dict:
     """
@@ -212,6 +276,11 @@ def _from_parse_result(pr: dict, raw_text: str = "") -> dict:
         if not to_city and to_station:
             to_city = to_station
 
+        # ── 多天：优先取 LLM 的 dates，其次规则解析 ──
+        dates = list(t.get("dates") or [])
+        if not dates and raw_text:
+            dates = _parse_date_range(raw_text, today)[:4]
+
         # ── 缺日期 → 从原始语音文本补充 ──
         if not date_str:
             date_str = _parse_date_from_text(raw_text)
@@ -232,10 +301,17 @@ def _from_parse_result(pr: dict, raw_text: str = "") -> dict:
             speech     = f"正在查询从{from_label}到{to_label}的车次，将自动添加到出行计划"
         else:
             action = "plan_trip"
-            d_label    = DateTimeHumanizer.date(date_str, today)
             from_label = from_city or from_station or "出发地"
             to_label   = to_city or to_station or "目的地"
+            if len(dates) >= 2:
+                d_label = f"{DateTimeHumanizer.date(dates[0], today)}至{DateTimeHumanizer.date(dates[-1], today)}共{len(dates)}天"
+            else:
+                d_label = DateTimeHumanizer.date(date_str, today)
             speech     = f"正在查询{d_label}从{from_label}到{to_label}的车次，将自动添加到出行计划"
+
+        # ── dates fallback ──
+        if not dates:
+            dates = [date_str]
 
         params = {
             "from_station": from_station,
@@ -243,6 +319,7 @@ def _from_parse_result(pr: dict, raw_text: str = "") -> dict:
             "from_city":    from_city,
             "to_city":      to_city,
             "date":         date_str,
+            "dates":        dates,
             "time":         time_str,
             "period":       period or "any",
         }
@@ -370,6 +447,7 @@ def _extract_vc_params(vc: dict) -> dict:
             "from_city":    vc.get("from_city"),
             "to_city":      vc.get("to_city"),
             "date":         vc.get("date"),
+            "dates":        vc.get("dates", []),
             "time":         vc.get("time"),
             "period":       vc.get("period", "any"),
         }
@@ -550,6 +628,11 @@ def _from_trip_result(pr: dict, raw_text: str = "") -> dict:
     if not to_city and to_station:
         to_city = to_station
 
+    # ── 多天：优先取 LLM 的 dates 数组，其次规则解析 ──
+    dates = list(t.get("dates") or [])  # LLM 可能输出 dates 数组
+    if not dates and raw_text:
+        dates = _parse_date_range(raw_text, today)[:4]  # 最多 4 天
+
     # ── 日期：优先从原始语音文本解析（相对日期词如"明天"比 LLM 更可靠）──
     if raw_text:
         parsed = _parse_relative_date(raw_text, today) or _parse_date_from_text(raw_text)
@@ -558,6 +641,10 @@ def _from_trip_result(pr: dict, raw_text: str = "") -> dict:
     if not date_str:
         date_str = today.strftime("%Y-%m-%d")
 
+    # ── 多天 fallback：dates 为空但 date 不为空时，dates = [date] ──
+    if not dates:
+        dates = [date_str]
+
     # ── 动作判定 ──
     if not to_station:
         action = "need_trip_info"
@@ -565,9 +652,12 @@ def _from_trip_result(pr: dict, raw_text: str = "") -> dict:
         speech = f"想查去哪里的车票呢？请说一下目的地（当前出发地：{from_label}）"
     else:
         action = "plan_trip"
-        d_label    = DateTimeHumanizer.date(date_str, today)
         from_label = from_city or from_station or "出发地"
         to_label   = to_city or to_station or "目的地"
+        if len(dates) >= 2:
+            d_label = f"{DateTimeHumanizer.date(dates[0], today)}至{DateTimeHumanizer.date(dates[-1], today)}共{len(dates)}天"
+        else:
+            d_label = DateTimeHumanizer.date(date_str, today)
         speech = f"正在查询{d_label}从{from_label}到{to_label}的车次，将自动添加到出行计划"
 
     return {
@@ -577,6 +667,7 @@ def _from_trip_result(pr: dict, raw_text: str = "") -> dict:
         "from_city":     from_city,
         "to_city":       to_city,
         "date":          date_str,
+        "dates":         dates,
         "time":          time_str,
         "period":        period or "any",
         "speech":        speech,
@@ -669,6 +760,7 @@ async def voice_recognize_trip(file: UploadFile = File(...)):
         "from_city":     result.get("from_city"),
         "to_city":       result.get("to_city"),
         "date":          result.get("date"),
+        "dates":         result.get("dates", []),
         "time":          result.get("time"),
         "period":        result.get("period", "any"),
         "speech":        result["speech"],

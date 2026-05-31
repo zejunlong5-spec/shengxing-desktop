@@ -121,6 +121,37 @@ def _default_parse_time(text: str, today: Optional[datetime] = None):
     return date_str, time_str, method
 
 
+# ── 多天日期解析（供 trip 意图使用）───────────────────────────────────────
+_CN_NUM_MAP = {"一": 1, "二": 2, "两": 2, "三": 3, "四": 4, "五": 5, "六": 6, "七": 7}
+
+
+def _parse_multi_day(text: str, today: datetime) -> list:
+    """解析多天表达，返回日期列表；无匹配时返回空列表。"""
+    import re
+
+    if re.search(r"明后", text):
+        return [(today + timedelta(days=i+1)).strftime("%Y-%m-%d") for i in range(2)]
+    if re.search(r"今明", text):
+        return [(today + timedelta(days=i)).strftime("%Y-%m-%d") for i in range(2)]
+    if re.search(r"这两天", text):
+        return [today.strftime("%Y-%m-%d"), (today + timedelta(days=1)).strftime("%Y-%m-%d")]
+    if re.search(r"后天.*大后天|大后天.*后天", text):
+        return [(today + timedelta(days=2)).strftime("%Y-%m-%d"),
+                (today + timedelta(days=3)).strftime("%Y-%m-%d")]
+
+    m = re.search(r"(接下来|未来|这|最近|往后|后面)?\s*([\d一二两三四五六七八九十]+)\s*天", text)
+    if m:
+        raw_n = m.group(2)
+        n = min(int(raw_n) if raw_n.isdigit() else _CN_NUM_MAP.get(raw_n, 1), 7)
+        if n >= 2:
+            return [(today + timedelta(days=i)).strftime("%Y-%m-%d") for i in range(n)]
+
+    if re.search(r"这几天|几天", text):
+        return [(today + timedelta(days=i)).strftime("%Y-%m-%d") for i in range(3)]
+
+    return []
+
+
 # ────────────────────────────────────────────────────────────────────────────
 # 主入口：handle_command
 # ────────────────────────────────────────────────────────────────────────────
@@ -245,7 +276,13 @@ def handle_command(
         if not date_str:
             date_str = today.strftime("%Y-%m-%d")
 
-        day_label   = DateTimeHumanizer.date(date_str, today)
+        # ── 多天解析 ──
+        dates = _parse_multi_day(text, today) or [date_str]
+
+        if len(dates) >= 2:
+            day_label = f"{DateTimeHumanizer.date(dates[0], today)}至{DateTimeHumanizer.date(dates[-1], today)}共{len(dates)}天"
+        else:
+            day_label = DateTimeHumanizer.date(date_str, today)
         from_label  = from_city or from_station or "出发地"
         to_label    = to_city or to_station or "目的地"
 
@@ -257,6 +294,7 @@ def handle_command(
             "from_city":    from_city,
             "to_city":      to_city,
             "date":         date_str,
+            "dates":        dates,
             "time":         time_str,
             "period":       period,
             "method":       method,
