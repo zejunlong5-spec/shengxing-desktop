@@ -23,6 +23,8 @@ async def lifespan(app: FastAPI):
     bind_loop(asyncio.get_running_loop())   # Day3：让后台线程能跨线程推 SSE
     set_broadcast(broadcast)                # Day1：注入广播，解除循环依赖
     start_reminder_loop(interval=REMINDER_SCAN_INTERVAL)   # Day3：select_due 版提醒轮询
+    from agenda.train_query import warmup_rail_cookie
+    warmup_rail_cookie()                        # 预热 12306 Cookie，避免首次查询降级
     logger.info("语音日历服务启动")
     yield
     # ── 关闭 ────────────────────────────────────────────────────

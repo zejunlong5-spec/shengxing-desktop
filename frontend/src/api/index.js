@@ -104,3 +104,40 @@ export const recognizeVoice = (audioBlob) => {
     timeout: 30000,
   })
 }
+
+/**
+ * 行程语音专用识别（Day5）。
+ * 使用独立的 /recognize-trip 端点，返回扁平 trip 格式。
+ * 响应 data：{ action, from_station, to_station, from_city, to_city, date, time, period, speech, method }
+ */
+export const recognizeTripVoice = (audioBlob) => {
+  const form = new FormData()
+  form.append('file', audioBlob, 'recording.wav')
+  return http.post('/voice/recognize-trip', form, {
+    timeout: 30000,
+  })
+}
+
+// ---- 行程分析接口（Day4） ----
+
+/**
+ * 一键 AI 日程分析。
+ * payload: { start_date?, end_date?, home_city?, sections? }
+ * 响应 data = AgendaReport（见后端 schemas）。
+ * 超时放宽到 60s：简报走 LLM，跨多天可能较慢；纯离线（无 key）会走模板，很快。
+ */
+export const analyzeAgenda = (payload = {}) =>
+  http.post('/agenda/analyze', payload, { timeout: 60000 })
+
+/** 火车票实时查询（Day4 增强） */
+/** 火车票查询（慢接口：后端需请求 12306，单天 ~4s，多天并发） */
+export const queryTrains = (payload = {}) =>
+  http.post('/agenda/query-trains', payload, { timeout: 60000 })
+
+/** 获取有火车站的城市列表（供前端下拉框） */
+export const getTrainCities = () =>
+  http.get('/stations/cities', { params: { type: 'train' } })
+
+/** 获取某城市的所有火车站（供车站下拉框） */
+export const getStationsByCity = (city) =>
+  http.get(`/stations/by-city/${encodeURIComponent(city)}`, { params: { type: 'train' } })

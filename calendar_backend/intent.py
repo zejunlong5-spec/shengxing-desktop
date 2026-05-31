@@ -1,25 +1,34 @@
 """
-意图识别 + 文本要素抽取（Day3 增强，向后兼容 Day1/Day2）。
+意图识别 + 文本要素抽取（Day5 增强，向后兼容 Day1-Day4）。
 
-只依赖标准库（re / difflib），可脱离 Whisper/LLM/数据库单测。
+只依赖标准库（re），可脱离 Whisper/LLM/数据库单测。
 
 对外接口：
-    detect_intent(text)          -> "add" | "query" | "delete" | "update"
+    detect_intent(text)          -> "trip" | "update" | "delete" | "query" | "add"
     extract_title(text, intent)  -> str         # 事件标题
+    extract_trip_params(text)    -> dict        # 行程参数（起始/终止/日期）
     split_update(text)           -> (before, after, kw)  # 拆修改指令
     parse_relative_delta(text)   -> int | None  # 推迟/提前的分钟数
-    match_events(events, title)  -> list[(event, score)]  # 模糊匹配候选
+
+模糊匹配算法已提取到 utils/match_utils.py 的 FuzzyEventMatcher 类。
+中文数字解析已提取到 utils/text_utils.py 的 ChineseNumberParser 类。
 
 优先级修正说明
 --------------
 Day1 原版：delete > update > query > add
 Day3 修正：update > delete > query > add
 原因："把取消的会改到后天" 含 "取消" 也含 "改到"，应判 update 而非 delete。
+Day5 修正：trip > update > delete > query > add
+原因："从上海到北京的高铁" 含 "到" 但不含 update 关键词，是一类独立的出行意图；
+      "从X到Y" 格式高度特异，误判率极低，放在最高优先级。
 """
 
 import re
-import difflib
-from typing import Optional, Tuple, List, Dict, Any
+from datetime import datetime, timedelta
+from typing import Optional, Tuple, List, Dict
+
+from utils.text_utils import ChineseNumberParser
+from utils.match_utils import FuzzyEventMatcher
 
 try:
     from loguru import logger
@@ -27,8 +36,13 @@ except ImportError:
     import logging
     logger = logging.getLogger(__name__)
 
-# ── 1. 意图优先级（update > delete > query > add）────────────────────────────
+# ── 1. 意图优先级（trip > update > delete > query > add）────────────────────
 INTENT_PATTERNS: List[Tuple[str, str]] = [
+    # Day5 新增：出行/trip 意图——高特异性出行关键词，优先级最高
+    ("trip",   r"(从.+[去到].+的?(?:火车|高铁|动车|票|车次)|"
+               r"去.+的(?:火车|高铁|动车)|"
+               r"订.*(?:火车票|高铁票|动车票)|买.*(?:火车票|高铁票|动车票)|"
+               r"查(?:一下)?(?:火车|高铁|动车|车次))"),
     ("update", r"(改到|改成|改为|换到|换成|挪到|推迟|提前|延期|顺延|调整到|调到)"),
     ("delete", r"(取消|删除|删掉|去掉|不要了|不用了|不去了|移除|清除)"),
     ("query",  r"(有什么|有啥|什么事|啥事|查一下|查查|看看|有没有|几个事|几件事|安排了什么|日程|什么安排|行程)"),
@@ -66,20 +80,12 @@ _TRIM       = re.compile(r"^(的|了|把|在|去|要|来|吧|呢)+|(的|了|吧|
 # 修改关键词（split_update 用）
 _UPDATE_KW  = re.compile(r"(改到|改成|改为|换到|换成|挪到|推迟|提前|延期|顺延|调整到|调到)")
 
-# 中文数字映射（parse_relative_delta 用）
-_CN_NUM = {
-    "零": 0, "一": 1, "两": 2, "二": 2,
-    "三": 3, "四": 4, "五": 5, "六": 6,
-    "七": 7, "八": 8, "九": 9, "十": 10,
-}
-
-
 # ────────────────────────────────────────────────────────────────────────────
 # 基础意图识别
 # ────────────────────────────────────────────────────────────────────────────
 def detect_intent(text: str) -> str:
     """
-    按优先级（update > delete > query > add）匹配意图。
+    按优先级（trip > update > delete > query > add）匹配意图。
     全不命中时默认返回 "add"。
     """
     for intent, pattern in INTENT_PATTERNS:
@@ -140,21 +146,6 @@ def split_update(text: str) -> Tuple[str, str, Optional[str]]:
 # ────────────────────────────────────────────────────────────────────────────
 # parse_relative_delta：相对时间差（分钟数，恒正）
 # ────────────────────────────────────────────────────────────────────────────
-def _cn_to_int(token: str) -> Optional[int]:
-    """把 '一''两''十五' 等中文数字转 int（支持到 99）。"""
-    if not token:
-        return None
-    if token.isdigit():
-        return int(token)
-    if token == "十":
-        return 10
-    if "十" in token:
-        left, _, right = token.partition("十")
-        tens = _CN_NUM.get(left, 1) if left else 1
-        ones = _CN_NUM.get(right, 0) if right else 0
-        return tens * 10 + ones
-    return _CN_NUM.get(token)
-
 
 def parse_relative_delta(text: str) -> Optional[int]:
     """
@@ -169,13 +160,14 @@ def parse_relative_delta(text: str) -> Optional[int]:
         一天=1440、两天=2880
         组合：一小时三十分=90
     """
+    cn = ChineseNumberParser.parse
     minutes = 0
     matched = False
 
     # 整数或分数小时（"一个半小时" / "一小时" / "两小时"）
     m_hour = re.search(r"([一二两三四五六七八九十\d]+)\s*个?\s*半?\s*(?:小时|钟头)", text)
     if m_hour:
-        minutes += (_cn_to_int(m_hour.group(1)) or 0) * 60
+        minutes += (cn(m_hour.group(1)) or 0) * 60
         if "半" in m_hour.group(0):
             minutes += 30
         matched = True
@@ -186,7 +178,7 @@ def parse_relative_delta(text: str) -> Optional[int]:
     # 分钟
     m_min = re.search(r"([一二两三四五六七八九十\d]+)\s*分钟?", text)
     if m_min:
-        val = _cn_to_int(m_min.group(1))
+        val = cn(m_min.group(1))
         if val:
             minutes += val
             matched = True
@@ -195,98 +187,150 @@ def parse_relative_delta(text: str) -> Optional[int]:
     if not matched:
         m_day = re.search(r"([一二两三四五六七八九十\d]+)?\s*天", text)
         if m_day:
-            val = _cn_to_int(m_day.group(1) or "一") or 1
+            val = cn(m_day.group(1) or "一") or 1
             return val * 24 * 60
 
     return minutes if matched else None
 
 
-# ────────────────────────────────────────────────────────────────────────────
-# match_events：标题 + 时间联合模糊匹配
-# ────────────────────────────────────────────────────────────────────────────
-def _title_score(query: str, title: str) -> float:
-    """
-    计算 query 与 title 的相似度（0~1）。
-    子串包含关系直接给满分 1.0；否则用编辑距离比。
-    """
-    if not query:
-        return 0.0
-    q, t = query.strip(), title.strip()
-    # 完全包含
-    if q in t or t in q:
-        return 1.0
-    # SequenceMatcher 编辑距离
-    return difflib.SequenceMatcher(None, q, t).ratio()
+# ── 6. 行程参数提取（Day5 新增）────────────────────────────────────────────
+# 城市/车站名后缀清理
+_STATION_SUFFIX = re.compile(r"[东南西北]?站$")
 
-
-def _time_proximity_score(event_time: Optional[str], query_time: Optional[str]) -> float:
-    """
-    计算时间邻近度（0~1）。
-
-    - diff = 0 分钟 → 1.0（精确匹配）
-    - 每 30 分钟衰减 ~0.17，3 小时（180 分钟）后衰减到 0
-    - query_time 为 None → 返回 0（不影响纯标题匹配）
-
-    公式：max(0, 1.0 - diff_min / 180)
-    """
-    if not query_time or not event_time:
-        return 0.0
+# 从 STATION_MAP 构建已知城市+站名集合（用于匹配语音中的地名）
+def _build_known_places() -> List[str]:
+    """从 travel.STATION_MAP 构建已知地名列表，按长度降序（优先长匹配）。"""
     try:
-        eh, em = map(int, event_time.split(":"))
-        qh, qm = map(int, query_time.split(":"))
-        diff_min = abs((eh * 60 + em) - (qh * 60 + qm))
-        return max(0.0, 1.0 - diff_min / 180.0)
-    except (ValueError, TypeError):
-        return 0.0
+        from agenda.travel import STATION_MAP
+        places = set()
+        for key in STATION_MAP:
+            places.add(key)
+            sta_name = STATION_MAP[key][0]
+            if sta_name:
+                places.add(sta_name)
+        return sorted(places, key=len, reverse=True)
+    except Exception:
+        # 若无法导入，返回常见城市列表作为 fallback
+        return sorted([
+            "上海虹桥", "北京南", "广州南", "深圳北", "杭州东", "南京南",
+            "苏州北", "成都东", "重庆北", "武汉", "长沙南", "西安北",
+            "天津", "郑州东", "济南西", "青岛", "合肥南", "厦门北",
+            "福州", "南昌西", "南京站", "北京西站", "北京站",
+            "上海", "北京", "广州", "深圳", "杭州", "南京", "苏州",
+            "成都", "重庆", "武汉", "长沙", "西安", "天津", "郑州",
+            "济南", "青岛", "合肥", "厦门", "福州", "南昌",
+        ], key=len, reverse=True)
 
 
-def match_events(
-    events: List[Dict[str, Any]],
-    title: str,
-    query_time: Optional[str] = None,
-    threshold: float = 0.4,
-) -> List[Tuple[Dict[str, Any], float]]:
+def extract_trip_params(text: str,
+                         date_str: Optional[str] = None,
+                         time_str: Optional[str] = None) -> Dict[str, Optional[str]]:
     """
-    在候选事件列表中按标题+时间联合相似度排序，返回 [(event, score), ...]。
+    从语音文本中提取行程参数：起始地址、终止地址、日期、时间。
 
-    参数：
-        events     : 候选事件列表（通常是某天的所有事件）
-        title      : 从语音中抽取的事件标题关键词
-        query_time : 语音中提到的时间 "HH:MM"（可选，用于时间邻近加分）
-        threshold  : 低于此相似度的结果被过滤掉（默认 0.4）
+    示例：
+        "明天从上海到北京的高铁" → {from_station:"上海", to_station:"北京", date:"...", time:None}
+        "从南京南到上海虹桥的火车" → {from_station:"南京南", to_station:"上海虹桥", date:None, time:None}
+        "查一下后天去深圳的高铁" → {from_station:None, to_station:"深圳", date:"...", time:None}
+        "订一张从北京去广州的票" → {from_station:"北京", to_station:"广州", date:None, time:None}
+        "帮我查火车票" → {from_station:None, to_station:None, date:None, time:None}
+                        ↑ 只有意图无参数，前端弹出表单让用户手动填
 
-    评分公式：
-        combined = 0.6 × title_score + 0.4 × time_score
-        - 标题为主（60%），时间为辅（40%）
-        - query_time 为 None 时退化为纯标题匹配
-
-    返回：
-        - title 为空 → 按时间邻近排序（有 query_time）或全返回
-        - 否则 → 相似度 >= threshold 的事件，按分数从高到低排列
-
-    示例（模糊场景）：
-        存储事件: "部门开会" @ 09:00
-        语音识别: "开会" @ 09:00
-        title_score=1.0, time_score=1.0 → combined=1.0 → 命中
+    返回 dict 含 from_station, to_station, date, time (均为 Optional[str])
     """
-    if not title:
-        # 无标题时：有 query_time 则按时间邻近排序，否则全部返回
-        if query_time:
-            scored = [
-                (ev, _time_proximity_score(ev.get("event_time"), query_time))
-                for ev in events
-            ]
-            scored.sort(key=lambda p: p[1], reverse=True)
-            return scored
-        return [(e, 0.0) for e in events]
+    from_station = None
+    to_station = None
 
-    # 标题 + 时间联合评分
-    scored = []
-    for ev in events:
-        ts = _title_score(title, ev.get("title", ""))
-        tps = _time_proximity_score(ev.get("event_time"), query_time)
-        combined = 0.6 * ts + 0.4 * tps
-        scored.append((ev, combined))
-    filtered = [(ev, s) for ev, s in scored if s >= threshold]
-    filtered.sort(key=lambda p: p[1], reverse=True)
-    return filtered
+    # ── 模式1："从X到Y"（最精确）──
+    m = re.search(r"从(\S{2,10}?)到(\S{2,10}?)(?:的|。|，|、|$|\s)", text)
+    if m:
+        from_station = _STATION_SUFFIX.sub("", m.group(1))
+        to_station = _STATION_SUFFIX.sub("", m.group(2))
+
+    # ── 模式2："去X的火车/高铁/动车"（只有目的地，出发地默认 home_city）──
+    if not to_station:
+        m = re.search(r"去(\S{2,10}?)的[火车高铁动车]", text)
+        if m:
+            to_station = _STATION_SUFFIX.sub("", m.group(1))
+
+    # ── 模式3："X到Y的票/火车"（省略"从"）──
+    if not from_station and not to_station:
+        m = re.search(r"(\S{2,10}?)到(\S{2,10}?)(?:的|。|，|、|$|\s)", text)
+        if m:
+            from_station = _STATION_SUFFIX.sub("", m.group(1))
+            to_station = _STATION_SUFFIX.sub("", m.group(2))
+
+    # ── 模式4：用已知地名列表匹配文本中的城市/站名（兜底）──
+    if not from_station and not to_station:
+        places = _build_known_places()
+        found = []
+        for place in places:
+            if place in text:
+                found.append(place)
+                if len(found) >= 2:
+                    break
+        if len(found) >= 2:
+            from_station = found[0]
+            to_station = found[1]
+        elif len(found) == 1:
+            # 只有一个地名 → 优先当目的地（"去X" 语义）
+            to_station = found[0]
+            # 检查是否有"出发/离开"语义的 from 位置
+            m = re.search(r"(?:从|在|出发地?[：:]\s*)(\S{2,10})", text)
+            if m:
+                from_station = _STATION_SUFFIX.sub("", m.group(1))
+
+    # 清理站名后缀
+    if from_station:
+        from_station = _STATION_SUFFIX.sub("", from_station)
+    if to_station:
+        to_station = _STATION_SUFFIX.sub("", to_station)
+
+    # ── 站名解析：调用 resolve_station 统一校验 ──
+    resolved_from_city = None
+    resolved_to_city = None
+    try:
+        from agenda.travel import resolve_station
+        if from_station:
+            from_station, resolved_from_city, _ = resolve_station(from_station)
+        if to_station:
+            to_station, resolved_to_city, _ = resolve_station(to_station)
+    except Exception:
+        pass
+
+    # ── 时段提取 ──
+    period = "any"
+    if re.search(r"上午|早上|早晨|上午的", text):
+        period = "am"
+    elif re.search(r"下午|晚上|傍晚|下午的|晚上的", text):
+        period = "pm"
+
+    # ── 相对日期兜底（调用方未传入 date_str 时）──
+    if not date_str:
+        today = datetime.now()
+        if "明天" in text or "明日" in text:
+            date_str = (today + timedelta(days=1)).strftime("%Y-%m-%d")
+        elif "后天" in text:
+            date_str = (today + timedelta(days=2)).strftime("%Y-%m-%d")
+        elif "大后天" in text:
+            date_str = (today + timedelta(days=3)).strftime("%Y-%m-%d")
+        elif "今天" in text or "今日" in text:
+            date_str = today.strftime("%Y-%m-%d")
+
+    return {
+        "from_station": from_station,
+        "to_station":   to_station,
+        "from_city":    resolved_from_city or from_station,
+        "to_city":      resolved_to_city or to_station,
+        "date":         date_str,
+        "time":         time_str,
+        "period":       period,
+    }
+
+
+# ── 向后兼容别名 ─────────────────────────────────────────────────────────
+# 以下函数已提取到 utils 包，保留模块级别名方便已依赖 intent.py 的调用方平滑迁移
+
+from utils.match_utils import FuzzyEventMatcher
+
+match_events = FuzzyEventMatcher.match
