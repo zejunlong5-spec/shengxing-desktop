@@ -1,0 +1,15 @@
+node_modules
+__pycache__
+*.pyc
+.venv
+venv
+.env
+*.db
+*.db.bak
+*.db-shm
+*.db-wal
+.git
+.vscode
+*.md
+dist
+logs

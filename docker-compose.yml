@@ -1,0 +1,25 @@
+version: '3.8'
+
+services:
+  app:
+    build: .
+    ports:
+      - "${PORT:-8000}:8000"
+    volumes:
+      # SQLite 数据持久化（重启不丢数据）
+      - ./data:/app/data
+    environment:
+      # 12306 查询：自动获取公开会话（零配置可用）
+      #   可选：设置 RAIL_COOKIE=你的Cookie 获取更完整数据
+      - RAIL_COOKIE=${RAIL_COOKIE:-}
+      # CORS（部署时改为你的域名）
+      - CORS_ORIGINS=${CORS_ORIGINS:-*}
+      # 数据库路径
+      - DB_PATH=/app/data/calendar.db
+      # LLM（可选，AI 分析功能需要）
+      - ANTHROPIC_API_KEY=${ANTHROPIC_API_KEY:-}
+      # 语音识别（可选，阿里云 NLS）
+      - ALI_NLS_APP_KEY=${ALI_NLS_APP_KEY:-}
+      - ALIBABA_ACCESS_KEY_ID=${ALIBABA_ACCESS_KEY_ID:-}
+      - ALIBABA_ACCESS_KEY_SECRET=${ALIBABA_ACCESS_KEY_SECRET:-}
+    restart: unless-stopped
