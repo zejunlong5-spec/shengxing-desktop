@@ -142,3 +142,8 @@ export const getTrainCities = () =>
 export const getStationsByCity = (city) =>
   http.get(`/stations/by-city/${encodeURIComponent(city)}`, { params: { type: 'train' } })
 
+// ---- 参赛成果统计 ----
+
+/** 作品介绍页实时指标（日程、语音、系统规模） */
+export const getStatsOverview = () => http.get('/stats/overview')
+

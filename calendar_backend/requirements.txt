@@ -5,11 +5,13 @@ pydantic==2.*
 python-multipart
 sse-starlette
 
-# 语音识别
-openai-whisper
-pydub                  # 音频预校验
-numpy                  # 置信度计算
+# 语音识别（默认本地离线，无需云服务）
+vosk
+pydub                  # 音频预校验/转码
 # 系统依赖（需单独安装）：ffmpeg
+# 可选：阿里云在线识别，需额外执行
+#   pip install alibabacloud-nls-python-sdk aliyun-python-sdk-core
+# 并在 .env 中设置 ASR_BACKEND=aliyun 及对应密钥
 
 # NLP 解析
 anthropic              # LLM 主路径（需 ANTHROPIC_API_KEY 环境变量）

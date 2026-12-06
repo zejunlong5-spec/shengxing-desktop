@@ -28,6 +28,14 @@ LLM_MODEL      = os.getenv("LLM_MODEL", "claude-sonnet-4-20250514")
 LLM_TIMEOUT    = float(os.getenv("LLM_TIMEOUT", "30.0"))
 LLM_MAX_TOKENS = int(os.getenv("LLM_MAX_TOKENS", "512"))
 
+# ── 语音识别 ──────────────────────────────────────────────────────
+# vosk：本地离线识别（默认，无需云服务）；aliyun：阿里云在线识别
+ASR_BACKEND = os.getenv("ASR_BACKEND", "vosk")
+VOSK_MODEL_PATH = os.getenv(
+    "VOSK_MODEL_PATH",
+    os.path.join(os.path.dirname(__file__), "models", "vosk-model-small-cn-0.22"),
+)
+
 # ── TTS ───────────────────────────────────────────────────────────
 TTS_RATE = int(os.getenv("TTS_RATE", "150"))
 DASHSCOPE_API_KEY = os.getenv("DASHSCOPE_API_KEY", "sk-14d7d08875664813ac9316db03740724")

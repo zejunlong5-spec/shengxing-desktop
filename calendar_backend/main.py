@@ -17,6 +17,7 @@ from routes.voice    import router as voice_router
 from routes.sse      import router as sse_router
 from routes.agenda   import router as agenda_router     # Day4 新增
 from routes.stations import router as stations_router   # Day4 车站数据
+from routes.stats    import router as stats_router      # 参赛成果统计
 from routes.sse      import broadcast, bind_loop
 from config import CORS_ORIGINS, REMINDER_SCAN_INTERVAL
 
@@ -53,6 +54,7 @@ app.include_router(voice_router)
 app.include_router(sse_router)
 app.include_router(agenda_router)                     # Day4 新增
 app.include_router(stations_router)                   # Day4 车站数据
+app.include_router(stats_router)                      # 参赛成果统计
 
 # 部署模式：提供前端静态文件（API 路由未命中时回退到 SPA）
 _FRONTEND_DIR = os.path.join(os.path.dirname(__file__), "frontend_dist")

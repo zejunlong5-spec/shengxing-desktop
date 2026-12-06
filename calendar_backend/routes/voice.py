@@ -10,6 +10,7 @@
 前端只需一个接口、一次请求，按 action 字段展示不同 UI 即可。
 """
 
+import time
 from datetime import datetime
 from typing import Optional
 
@@ -18,13 +19,14 @@ from fastapi.responses import Response
 from pydantic import BaseModel, Field
 from loguru import logger
 
-from cloud_asr import recognize_audio
+from asr_service import recognize_audio
 from crud import fuzzy_search_events, get_events_by_date
 from voice_command import handle_command
 from utils.text_utils import DateTimeHumanizer
 from match_resolver import resolve_matches, build_speech
 from tts import synthesize, VOICES
 from config import TTS_FORMAT
+from metrics import record_voice_metric
 
 router = APIRouter(prefix="/api/voice", tags=["语音"])
 
@@ -521,17 +523,22 @@ async def voice_recognize(file: UploadFile = File(...)):
     }
     """
     # ── Step 1：ASR ───────────────────────────────────────────────
+    started = time.perf_counter()
     audio_bytes = await file.read()
     try:
         asr = recognize_audio(audio_bytes)
     except Exception as e:
         logger.error(f"ASR 失败: {e}")
+        record_voice_metric("recognize", success=False,
+                            latency_ms=(time.perf_counter() - started) * 1000)
         return _fail(f"语音识别失败：{e}")
 
     text = (asr.text or "").strip()
     logger.info(f"ASR 识别: {text!r}  conf={asr.confidence:.2f}")
 
     if not text:
+        record_voice_metric("recognize", success=False,
+                            latency_ms=(time.perf_counter() - started) * 1000)
         return _fail("未识别到内容，请重新录音")
 
     # ── Step 2：NLP 解析（LLM 主路径）────────────────────────────
@@ -566,6 +573,15 @@ async def voice_recognize(file: UploadFile = File(...)):
                     f"action={structured['action']}")
 
     # ── Step 4：组装最终响应 ──────────────────────────────────────
+    record_voice_metric(
+        "recognize",
+        intent=structured.get("intent"),
+        action=structured.get("action"),
+        method=structured.get("method"),
+        confidence=asr.confidence,
+        latency_ms=(time.perf_counter() - started) * 1000,
+        success=True,
+    )
     return _ok({
         "text":       text,
         "confidence": asr.confidence,
@@ -703,17 +719,22 @@ async def voice_recognize_trip(file: UploadFile = File(...)):
     }
     """
     # ── Step 1：ASR ──
+    started = time.perf_counter()
     audio_bytes = await file.read()
     try:
         asr = recognize_audio(audio_bytes)
     except Exception as e:
         logger.error(f"Trip ASR 失败: {e}")
+        record_voice_metric("trip", success=False,
+                            latency_ms=(time.perf_counter() - started) * 1000)
         return _fail(f"语音识别失败：{e}")
 
     text = (asr.text or "").strip()
     logger.info(f"Trip ASR 识别: {text!r}  conf={asr.confidence:.2f}")
 
     if not text:
+        record_voice_metric("trip", success=False,
+                            latency_ms=(time.perf_counter() - started) * 1000)
         return _fail("未识别到内容，请重新录音")
 
     # ── Step 2：Trip-only LLM 解析（主路径）──
@@ -751,6 +772,15 @@ async def voice_recognize_trip(file: UploadFile = File(...)):
         logger.info(f"Trip 规则兜底: action={result['action']}")
 
     # ── Step 4：组装扁平响应 ──
+    record_voice_metric(
+        "trip",
+        intent="trip",
+        action=result.get("action"),
+        method=result.get("method"),
+        confidence=asr.confidence,
+        latency_ms=(time.perf_counter() - started) * 1000,
+        success=True,
+    )
     return _ok({
         "text":          text,
         "confidence":    asr.confidence,

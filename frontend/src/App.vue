@@ -1,23 +1,37 @@
 <template>
   <div class="app-container">
     <header class="app-header">
-      <h1 class="app-title">📅 语音日历</h1>
+      <div class="title-wrap">
+        <h1 class="app-title">📅 语音日历</h1>
+        <div class="app-subtitle">{{ projectInfo.competition }} · {{ projectInfo.category }}</div>
+      </div>
       <div class="header-actions">
-        <!-- [Day4] 行程安排按钮：忙碌或分析中禁用 -->
+        <!-- 作品介绍 / 答辩页 -->
         <el-button
-          type="primary" plain
-          :disabled="store.isBusy || store.agendaLoading"
-          :loading="store.agendaLoading"
-          @click="store.openAgenda"
+          :type="view === 'intro' ? 'primary' : 'default'"
+          :plain="view === 'intro'"
+          @click="toggleView"
           style="margin-right: 8px"
         >
-          行程安排
+          {{ view === 'intro' ? '返回日历' : '作品介绍' }}
         </el-button>
-        <VoiceButton />
+        <template v-if="view === 'calendar'">
+          <!-- [Day4] 行程安排按钮：忙碌或分析中禁用 -->
+          <el-button
+            type="primary" plain
+            :disabled="store.isBusy || store.agendaLoading"
+            :loading="store.agendaLoading"
+            @click="store.openAgenda"
+            style="margin-right: 8px"
+          >
+            行程安排
+          </el-button>
+          <VoiceButton />
+        </template>
       </div>
     </header>
 
-    <main class="app-main">
+    <main v-if="view === 'calendar'" class="app-main">
       <section class="calendar-section">
         <CalendarGrid />
       </section>
@@ -27,12 +41,22 @@
       </section>
     </main>
 
+    <main v-else class="intro-main">
+      <ProjectIntro />
+    </main>
+
     <EventForm />
     <RecognitionConfirm />
     <BatchConfirmDialog />
 
     <!-- [Day4] 行程分析抽屉 -->
     <AgendaPanel />
+
+    <footer class="app-footer">
+      <span>{{ projectInfo.competition }} · {{ projectInfo.stage }} · {{ projectInfo.category }}</span>
+      <span>{{ projectInfo.name }}</span>
+      <span>团队成员：{{ projectInfo.team }} ｜ 指导教师：{{ projectInfo.advisors }}</span>
+    </footer>
   </div>
 </template>
 
@@ -47,9 +71,16 @@ import RecognitionConfirm from '@/components/RecognitionConfirm.vue'
 import BatchConfirmDialog from '@/components/BatchConfirmDialog.vue'
 import VoiceButton from '@/components/VoiceButton.vue'
 import AgendaPanel from '@/components/AgendaPanel.vue'        // Day4
+import ProjectIntro from '@/components/ProjectIntro.vue'      // 参赛作品介绍页
+import projectInfo from '@/config/project'
 
 const store = useCalendarStore()
 const syncStatus = ref('syncing') // syncing | ready | error
+const view = ref('calendar')      // calendar | intro
+
+function toggleView() {
+  view.value = view.value === 'calendar' ? 'intro' : 'calendar'
+}
 
 onMounted(async () => {
   // 先从后端同步数据库到本地 IndexedDB
@@ -105,12 +136,35 @@ body {
   font-size: 22px;
   margin: 0;
 }
+.app-subtitle {
+  margin-top: 4px;
+  font-size: 11px;
+  color: #8a94a6;
+  letter-spacing: 0.2px;
+}
 
 .app-main {
   display: grid;
   grid-template-columns: 1fr 1fr;
   gap: 24px;
   align-items: start;
+}
+
+.intro-main {
+  margin-bottom: 8px;
+}
+
+.app-footer {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  margin-top: 28px;
+  padding: 16px 4px 8px;
+  border-top: 1px solid #e8edf3;
+  font-size: 11.5px;
+  line-height: 1.7;
+  color: #9aa4b2;
+  text-align: center;
 }
 
 .calendar-section,

@@ -9,6 +9,8 @@ __pycache__/
 *.pyd
 .Python
 venv/
+.venv/
+.venv_broken_backup/
 env/
 
 # Environment variables
@@ -35,3 +37,6 @@ Thumbs.db
 
 # Snapshot files
 db_snapshot.json
+
+# Local ASR model (download separately)
+calendar_backend/models/

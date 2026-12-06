@@ -40,6 +40,21 @@ CREATE INDEX IF NOT EXISTS idx_station_city
     ON stations(city, station_type);
 CREATE INDEX IF NOT EXISTS idx_station_code
     ON stations(station_code);
+
+-- 参赛成果量化：语音请求指标（每次识别写入一条）
+CREATE TABLE IF NOT EXISTS voice_metrics (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    created_at  TEXT    DEFAULT (datetime('now','localtime')),
+    kind        TEXT    DEFAULT 'recognize',   -- recognize | trip
+    intent      TEXT,                          -- add/query/delete/update/trip
+    action      TEXT,                          -- 前端动作类型
+    method      TEXT,                          -- llm | rule
+    confidence  REAL,
+    latency_ms  INTEGER DEFAULT 0,
+    success     INTEGER DEFAULT 1
+);
+CREATE INDEX IF NOT EXISTS idx_voice_metrics_time
+    ON voice_metrics(created_at);
 """
 
 def init_db():

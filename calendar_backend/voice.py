@@ -4,7 +4,7 @@ from loguru import logger
 from fastapi import UploadFile
 
 from voice_validator import validate_audio
-from cloud_asr import recognize_audio, AsrResult
+from asr_service import recognize_audio, AsrResult
 
 
 @dataclass
