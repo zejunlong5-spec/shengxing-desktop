@@ -3,6 +3,7 @@ load_dotenv()
 
 import os
 import asyncio
+import threading
 from contextlib import asynccontextmanager
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
@@ -17,9 +18,26 @@ from routes.voice    import router as voice_router
 from routes.sse      import router as sse_router
 from routes.agenda   import router as agenda_router     # Day4 新增
 from routes.stations import router as stations_router   # Day4 车站数据
+from routes.flights  import router as flights_router    # 机票查询
 from routes.stats    import router as stats_router      # 参赛成果统计
+from routes.agent    import router as agent_router      # 智能助手（LLM agent）
+from routes.llm      import router as llm_router        # LLM 供应商状态/切换
 from routes.sse      import broadcast, bind_loop
 from config import CORS_ORIGINS, REMINDER_SCAN_INTERVAL
+
+
+def _refresh_stations_safe():
+    """后台循环刷新车站/机场数据：启动时一次，之后每 24 小时一次。"""
+    import time
+    from crud import _REFRESH_INTERVAL_HOURS
+    while True:
+        try:
+            n = seed_stations()
+            if n:
+                logger.info(f"车站/机场数据刷新完成：{n} 条")
+        except Exception as e:
+            logger.warning(f"车站/机场数据刷新失败：{e}")
+        time.sleep(_REFRESH_INTERVAL_HOURS * 3600)
 
 
 @asynccontextmanager
@@ -27,24 +45,27 @@ async def lifespan(app: FastAPI):
     # ── 启动 ────────────────────────────────────────────────────
     init_db()
     purge_expired()                         # 清理过期事件，避免死行累积
-    seed_stations()                         # Day4：初始化车站表（幂等）
+    # Day4：初始化车站表（幂等）—— 放后台线程，避免阻塞窗口启动
+    threading.Thread(target=_refresh_stations_safe, name="stations-refresh", daemon=True).start()
     bind_loop(asyncio.get_running_loop())   # Day3：让后台线程能跨线程推 SSE
     set_broadcast(broadcast)                # Day1：注入广播，解除循环依赖
     start_reminder_loop(interval=REMINDER_SCAN_INTERVAL)   # Day3：select_due 版提醒轮询
     from agenda.train_query import warmup_rail_cookie
     warmup_rail_cookie()                        # 预热 12306 Cookie，避免首次查询降级
-    logger.info("语音日历服务启动")
+    logger.info("声行服务启动")
     yield
     # ── 关闭 ────────────────────────────────────────────────────
     stop_reminder_loop()                    # Day3：优雅停止后台线程
     logger.info("服务关闭")
 
 
-app = FastAPI(title="语音日历 API", version="1.0.0", lifespan=lifespan)
+app = FastAPI(title="声行 API", version="1.0.0", lifespan=lifespan)
 
 app.add_middleware(
     CORSMiddleware,
     allow_origins=CORS_ORIGINS,
+    # Electron 以 file:// 加载时 Origin 为 null；本地直连 127.0.0.1 也放行
+    allow_origin_regex=r"^(https?://(localhost|127\.0\.0\.1|\[::1\])(:\d+)?|file://.*|null)$",
     allow_methods=["*"],
     allow_headers=["*"],
 )
@@ -54,7 +75,10 @@ app.include_router(voice_router)
 app.include_router(sse_router)
 app.include_router(agenda_router)                     # Day4 新增
 app.include_router(stations_router)                   # Day4 车站数据
+app.include_router(flights_router)                    # 机票查询
 app.include_router(stats_router)                      # 参赛成果统计
+app.include_router(agent_router)                      # 智能助手（LLM agent）
+app.include_router(llm_router)                        # LLM 供应商状态/切换
 
 # 部署模式：提供前端静态文件（API 路由未命中时回退到 SPA）
 _FRONTEND_DIR = os.path.join(os.path.dirname(__file__), "frontend_dist")

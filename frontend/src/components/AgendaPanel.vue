@@ -9,7 +9,7 @@
     :size="isMobile ? '100%' : '520px'"
     @close="onDrawerClose"
   >
-    <template #title>
+    <template #header>
       <div class="drawer-title-row">
         <span>行程安排 · 日程分析</span>
         <el-button size="default" circle
@@ -40,36 +40,13 @@
       <div class="range-hint">
         <span v-if="selStart && selEnd">已选 {{ mmdd(selStart) }} – {{ mmdd(selEnd) }}（{{ rangeDays.length }} 天）</span>
         <span v-else-if="selStart">起点 {{ mmdd(selStart) }}，再点一天选终点（最多 4 天）</span>
-        <span v-else class="muted">点选日期：单日或区间，分析该范围日程与出行</span>
+        <span v-else class="muted">点选日期：单日或区间，分析该范围日程</span>
         <el-button size="small" text :loading="store.agendaLoading"
-                   @click="store.refreshAgenda()" title="强制刷新报告">刷新</el-button>
+                   @click="refreshReport" title="强制刷新报告">刷新</el-button>
       </div>
 
-      <!-- 独立车次查询：起止站二级联动 + 查询按钮 -->
-      <div class="query-row">
-        <el-select v-model="fromCity" placeholder="出发城市" size="small" clearable filterable
-                   @change="onFromCityChange" style="flex:1;min-width:80px">
-          <el-option v-for="c in store.trainCities" :key="c" :label="c" :value="c" />
-        </el-select>
-        <el-select v-model="fromStation" placeholder="出发站" size="small" clearable filterable
-                   @change="onFromStationChange" style="flex:1;min-width:90px">
-          <el-option v-for="s in fromStations" :key="s.station_code" :label="s.station_name" :value="s.station_name" />
-        </el-select>
-        <span class="query-arrow">→</span>
-        <el-select v-model="toCity" placeholder="到达城市" size="small" clearable filterable
-                   @change="onToCityChange" style="flex:1;min-width:80px">
-          <el-option v-for="c in store.trainCities" :key="c" :label="c" :value="c" />
-        </el-select>
-        <el-select v-model="toStation" placeholder="到达站" size="small" clearable filterable
-                   @change="onToStationChange" style="flex:1;min-width:90px">
-          <el-option v-for="s in toStations" :key="s.station_code" :label="s.station_name" :value="s.station_name" />
-        </el-select>
-        <el-button type="primary" size="small" :loading="store.trainQueryLoading" @click="doQuery">
-           查询
-        </el-button>
-      </div>
     </div>
- 
+
     <div v-loading="store.agendaLoading" class="agenda-body">
       <template v-if="report">
  
@@ -88,7 +65,7 @@
           <div v-if="catEntries.length" class="bars">
             <div class="bar-label">分类分布</div>
             <div v-for="[cat, n] in catEntries" :key="cat" class="bar">
-              <span class="bar-name">{{ cat }}</span>
+              <span class="bar-name">{{ catLabel(cat) }}</span>
               <span class="bar-track"><span class="bar-fill" :style="{ width: pct(n) }" /></span>
               <span class="bar-num">{{ n }}</span>
             </div>
@@ -135,101 +112,95 @@
           <p v-for="(h, i) in weatherHints" :key="i" class="w-hint">💡 {{ h }}</p>
         </section>
  
-        <!-- ④ 12306 订票计划 —— 纯展示后端 booking_plan.trips -->
-        <section v-if="report.booking_plan" class="agenda-section">
-          <h3> 12306 订票计划</h3>
- 
-          <el-empty v-if="!trips.length" description="本时段无需出行" :image-size="60" />
- 
-          <template v-else>
-            <div v-for="(trip, ti) in trips" :key="ti" class="trip-card">
- 
-              <!-- 去程 -->
-              <div v-if="trip.outbound" class="leg-block">
-                <div class="leg-head">去程 · {{ legDate(trip.outbound) }}</div>
-                <div class="leg-route">
-                  {{ trip.outbound.from_station }} → {{ trip.outbound.to_station }}
-                  <span v-if="trip.outbound.arrive_by" class="muted small">（{{ hhmm(trip.outbound.arrive_by) }} 前到）</span>
-                </div>
- 
-                <!-- 去程候选车次（后端已带） -->
-                <div v-if="legTrains(trip.outbound).length" class="trains">
-                  <div v-for="(tr, k) in legTrains(trip.outbound)" :key="tr.train_no || k"
-                       class="train-row" :class="{ conflict: tr.has_conflict, best: k === 0 }">
-                    <div class="train-main">
-                      <span v-if="k === 0" class="best-badge">推荐</span>
-                      <span class="train-no">{{ tr.train_no }}</span>
-                      <span class="train-time">{{ trainDepart(tr) }} → {{ trainArrive(tr) }}</span>
-                      <span class="train-dur">{{ tr.duration }}</span>
-                    </div>
-                    <div class="train-seats">
-                      <span v-for="label in SEAT_LABELS" :key="label" class="seat-badge"
-                            :class="seatClass(seatOf(tr, label))">{{ label }} {{ seatText(seatOf(tr, label)) }}</span>
-                    </div>
-                    <div v-if="tr.has_conflict" class="conflict-warn">
-                       与日程冲突{{ tr.conflict_titles && tr.conflict_titles.length ? '：' + tr.conflict_titles.join('、') : '' }}
-                    </div>
-                  </div>
-                </div>
- 
-                <!-- 去程路线（直达不显示路线行；中转才显示，中转站跟在标签后） -->
-                <div v-if="transferRoutes(trip.outbound).length" class="routes">
-                  <div v-for="(r, j) in transferRoutes(trip.outbound)" :key="j" class="route-card transfer">
-                    <el-tag size="small" type="info"> 中转：{{ (r.transfers || []).join('、') }}</el-tag>
-                    <span v-if="routeScoreText(r)" class="muted small">{{ routeScoreText(r) }}</span>
-                  </div>
-                </div>
- 
-                <div class="leg-actions">
-                  <el-button type="primary" size="small" @click="go(legDeeplink(trip.outbound, trip))">去 12306 预订</el-button>
-                  <el-button v-if="trip.outbound.manual_hint" size="small" link @click="copyHint(trip.outbound)">复制检索说明</el-button>
-                </div>
-              </div>
- 
-              <!-- 返程（后端若给了 return 才显示） -->
-              <div v-if="trip.return" class="leg-block">
-                <div class="leg-head">返程 · {{ legDate(trip.return) }}</div>
-                <div class="leg-route">
-                  {{ trip.return.from_station }} → {{ trip.return.to_station }}
-                  <span v-if="trip.return.depart_after" class="muted small">（{{ hhmm(trip.return.depart_after) }} 后走）</span>
-                </div>
-                <div v-if="legTrains(trip.return).length" class="trains">
-                  <div v-for="(tr, k) in legTrains(trip.return)" :key="tr.train_no || k" class="train-row" :class="{ conflict: tr.has_conflict }">
-                    <div class="train-main">
-                      <span class="train-no">{{ tr.train_no }}</span>
-                      <span class="train-time">{{ trainDepart(tr) }} → {{ trainArrive(tr) }}</span>
-                      <span class="train-dur">{{ tr.duration }}</span>
-                    </div>
-                    <div class="train-seats">
-                      <span v-for="label in SEAT_LABELS" :key="label" class="seat-badge"
-                            :class="seatClass(seatOf(tr, label))">{{ label }} {{ seatText(seatOf(tr, label)) }}</span>
-                    </div>
-                  </div>
-                </div>
-                <div class="leg-actions">
-                  <el-button type="primary" size="small" @click="go(legDeeplink(trip.return, trip))">去 12306 预订</el-button>
-                </div>
-              </div>
- 
-              <div v-if="trip.notes" class="trip-note">{{ trip.notes }}</div>
-            </div>
- 
-            <el-alert v-if="bookingDisclaimer" type="info" :closable="false"
-                      :title="bookingDisclaimer" style="margin-top: 10px" />
-          </template>
-        </section>
- 
       </template>
  
       <el-empty v-else-if="!store.agendaLoading" description="选择范围后开始分析" />
 
-      <!-- ⑤ 独立车次查询结果（与订票计划分离） -->
-      <section v-if="store.trainQueryResults" class="agenda-section">
-        <h3>🔍 车次查询结果</h3>
-        <el-alert v-if="store.trainQueryResults.method === 'fallback'" type="warning" :closable="false" show-icon
-                  title="12306 查询失败，当前显示占位数据。请检查网络连接。"
+      <!-- ⑤ 独立火车/机票查询（入口 + 结果，与订票计划分离） -->
+      <section class="agenda-section">
+        <h3>🔍 火车机票查询</h3>
+
+        <!-- 查询入口：火车/机场切换（航班状态已收进「机场」tab 内，不再顶层并列） -->
+        <div class="query-mode">
+          <el-radio-group v-model="transitMode" size="small" @change="onTransitModeChange">
+            <el-radio-button value="train">火车站</el-radio-button>
+            <el-radio-button value="airport">机场</el-radio-button>
+          </el-radio-group>
+        </div>
+
+        <div v-if="transitMode === 'train'" class="trip-query">
+          <div class="trip-row">
+            <span class="trip-label">出发</span>
+            <LetterSelect v-model="fromCountry" placeholder="国家" :options="trainCountryOptions" class="trip-ctrl" @change="onFromCountryChange" />
+            <LetterSelect v-model="fromCity" placeholder="城市" :options="fromTrainCityOptions" class="trip-ctrl" @change="onFromCityChange" />
+            <LetterSelect v-model="fromStation" placeholder="车站" :options="fromStationOptions" class="trip-ctrl" @change="onFromStationChange" />
+            <el-date-picker v-model="trainDate" type="date" size="small" value-format="YYYY-MM-DD" placeholder="出发日期" class="trip-date" />
+          </div>
+          <div class="trip-row">
+            <span class="trip-label">到达</span>
+            <LetterSelect v-model="toCountry" placeholder="国家" :options="trainCountryOptions" class="trip-ctrl" @change="onToCountryChange" />
+            <LetterSelect v-model="toCity" placeholder="城市" :options="toTrainCityOptions" class="trip-ctrl" @change="onToCityChange" />
+            <LetterSelect v-model="toStation" placeholder="车站" :options="toStationOptions" class="trip-ctrl" @change="onToStationChange" />
+            <el-button type="primary" size="small" :loading="store.trainQueryLoading" class="trip-btn" @click="doQuery">查询</el-button>
+          </div>
+        </div>
+
+        <div v-else-if="transitMode === 'airport'" class="trip-query">
+          <!-- 机场内二级切换：查机票 / 查航班状态（航班状态收进机场，不再与火车站/机场顶层并列） -->
+          <div class="query-mode" style="margin-bottom:8px">
+            <el-radio-group v-model="airportSubMode" size="small">
+              <el-radio-button value="flight">查机票</el-radio-button>
+              <el-radio-button value="status">查航班状态</el-radio-button>
+            </el-radio-group>
+          </div>
+
+          <template v-if="airportSubMode === 'flight'">
+            <div class="trip-row">
+              <span class="trip-label">出发</span>
+              <LetterSelect v-model="fromAirportCountry" placeholder="国家" :options="airportCountryOptions" class="trip-ctrl" @change="onFromAirportCountryChange" />
+              <LetterSelect v-model="fromAirportCity" placeholder="城市" :options="fromAirportCityOptions" class="trip-ctrl" @change="onFromAirportCityChange" />
+              <LetterSelect v-model="fromAirport" placeholder="机场" :options="fromAirportOptions" class="trip-ctrl" />
+              <el-date-picker v-model="flightDate" type="date" size="small" value-format="YYYY-MM-DD" placeholder="出发日期" class="trip-date" />
+            </div>
+            <div class="trip-row">
+              <span class="trip-label">到达</span>
+              <LetterSelect v-model="toAirportCountry" placeholder="国家" :options="airportCountryOptions" class="trip-ctrl" @change="onToAirportCountryChange" />
+              <LetterSelect v-model="toAirportCity" placeholder="城市" :options="toAirportCityOptions" class="trip-ctrl" @change="onToAirportCityChange" />
+              <LetterSelect v-model="toAirport" placeholder="机场" :options="toAirportOptions" class="trip-ctrl" />
+              <el-button type="primary" size="small" :loading="store.flightLoading" class="trip-btn" @click="doFlightQuery">查询机票</el-button>
+            </div>
+            <div class="trip-row">
+              <span class="trip-label">携程</span>
+              <div class="trip-ctrl" style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+                <el-button size="small" type="warning" plain
+                           :disabled="!fromAirportCode || !toAirportCode || !flightDate"
+                           @click="openCtrip">
+                  查看携程实时价
+                </el-button>
+                <span class="muted small">默认浏览器打开携程实时航班，可登录比价/下单</span>
+              </div>
+            </div>
+          </template>
+
+          <template v-else>
+            <div class="trip-row">
+              <span class="trip-label">航班</span>
+              <el-input v-model="statusFlightNo" size="small" placeholder="航班号，如 MU5102" class="trip-ctrl" clearable @keyup.enter="doStatusQuery" />
+              <el-date-picker v-model="statusDate" type="date" size="small" value-format="YYYY-MM-DD" placeholder="日期（默认今天）" class="trip-date" />
+              <el-button type="primary" size="small" :loading="store.flightStatusLoading" class="trip-btn" @click="doStatusQuery">查状态</el-button>
+            </div>
+            <div class="trip-row">
+              <span class="trip-label"></span>
+              <span class="muted small">数据源：飞常准 · 实时延误 / 登机口 / 准点率 / 空中位置</span>
+            </div>
+          </template>
+        </div>
+
+        <template v-if="transitMode === 'train'">
+        <el-alert v-if="store.trainQueryResults && store.trainQueryResults.method === 'fallback'" type="warning" :closable="false" show-icon
+                  :title="store.trainQueryResults.hint || '12306 查询失败，当前为占位数据'"
                   style="margin-bottom:8px;font-size:12px" />
-        <div v-for="(day, di) in store.trainQueryResults.days" :key="di" class="day-group">
+        <div v-for="(day, di) in trainQueryDays" :key="di" class="day-group">
           <div class="day-label">{{ mmdd(day.date) }} {{ weekdayOf(day.date) }}</div>
           <div v-if="!day.trains || !day.trains.length" class="muted small" style="padding:4px 0">当日无车次</div>
           <div v-else class="trains">
@@ -246,11 +217,209 @@
               </div>
               <div class="train-seats">
                 <span v-for="label in SEAT_LABELS" :key="label" class="seat-badge"
-                      :class="seatClass(seatOf(tr, label))">{{ label }} {{ seatText(seatOf(tr, label)) }}</span>
+                      :class="seatClass(seatOf(tr, label))">{{ label }} {{ seatText(seatOf(tr, label)) }}<em v-if="seatPrice(tr, label)" class="seat-price">¥{{ seatPrice(tr, label) }}</em></span>
               </div>
             </div>
           </div>
         </div>
+        </template>
+
+        <template v-if="transitMode === 'airport' && airportSubMode === 'flight'">
+        <!-- 机票查询结果（与火车同样的行式布局） -->
+        <div v-if="store.flightQueried" class="day-group">
+          <div class="day-label">{{ mmdd(flightDate) }} {{ weekdayOf(flightDate) }} · 航班</div>
+          <div v-if="store.flightLoading" class="muted small" style="padding:4px 0">正在查询航班…</div>
+          <div v-else-if="store.flightError" class="flight-error">{{ store.flightError }}</div>
+          <div v-else-if="!store.flightResults.length" class="muted small" style="padding:4px 0">当日无航班</div>
+          <div v-else class="trains">
+            <div v-for="(f, k) in store.flightResults" :key="(f.flightno || '') + '|' + (f.depart_time || '') + '|' + k" class="train-row">
+              <div class="train-main">
+                <span class="train-no">{{ f.flightno }}</span>
+                <span class="train-time">{{ f.depart_time }}<em v-if="f.depart_date_add && f.depart_date_add !== '0'">+{{ f.depart_date_add }}</em>
+                  → {{ f.arrive_time }}<em v-if="f.arrive_date_add && f.arrive_date_add !== '0'">+{{ f.arrive_date_add }}</em></span>
+                <span class="train-dur">{{ f.costtime }}</span>
+                <el-button size="small" type="primary" plain
+                           :loading="addingFlightKeys.has(flightDate + '|' + f.flightno + '|' + f.depart_time)"
+                           @click="addFlightToPlan(flightDate, f)" style="margin-left:auto;flex-shrink:0">
+                  加入计划
+                </el-button>
+                <!-- 预订跳转按钮仅在「加入计划」后于计划卡片中显示，与火车票查询结果一致 -->
+              </div>
+              <div class="train-seats">
+                <span class="seat-badge seat-has">{{ f.from_code }} → {{ f.to_code }}</span>
+                <span v-if="f.airline" class="seat-badge">{{ f.airline }}</span>
+                <span v-if="f.stopnum && f.stopnum !== '0'" class="seat-badge seat-wait">经停 {{ f.stopnum }} 次</span>
+                <span v-else class="seat-badge seat-has">直飞</span>
+                <span v-if="f.minprice" class="seat-badge seat-has">参考价 <em class="seat-price">¥{{ f.minprice }}</em></span>
+              </div>
+            </div>
+          </div>
+        </div>
+        </template>
+
+        <template v-if="transitMode === 'airport' && airportSubMode === 'status'">
+          <div v-if="!store.flightStatusQueried" class="muted small" style="padding:8px 0">输入航班号后点击「查状态」，可看实时延误、登机口、准点率与空中位置。</div>
+          <div v-else-if="store.flightStatusLoading" class="muted small" style="padding:8px 0">正在查询航班实时状态…</div>
+          <div v-else-if="store.flightStatusError" class="flight-error">{{ store.flightStatusError }}</div>
+          <div v-else-if="store.flightStatus" class="flight-status-card">
+            <div class="fs-head">
+              <span class="fs-no">{{ store.flightStatus.flight_no }}</span>
+              <span v-if="fsDetail.airline" class="fs-airline">{{ fsDetail.airline }}</span>
+              <el-tag v-if="fsDetail.status" size="small" :type="statusTagType(fsDetail.status)" style="margin-left:auto">{{ fsDetail.status }}</el-tag>
+            </div>
+            <div class="fs-route">
+              <div class="fs-leg">
+                <div class="fs-airport">{{ fsDetail.dep }}<em v-if="fsDetail.dep_terminal" class="fs-term"> {{ fsDetail.dep_terminal }}</em></div>
+                <div class="fs-time">{{ fmtHm(fsDetail.scheduled_dep) }}<em v-if="fsDetail.actual_dep && fsDetail.actual_dep !== fsDetail.scheduled_dep" class="fs-actual"> / 实际 {{ fmtHm(fsDetail.actual_dep) }}</em></div>
+              </div>
+              <div class="fs-arrow">→</div>
+              <div class="fs-leg">
+                <div class="fs-airport">{{ fsDetail.arr }}<em v-if="fsDetail.arr_terminal" class="fs-term"> {{ fsDetail.arr_terminal }}</em></div>
+                <div class="fs-time">{{ fmtHm(fsDetail.scheduled_arr) }}<em v-if="fsDetail.actual_arr && fsDetail.actual_arr !== fsDetail.scheduled_arr" class="fs-actual"> / 实际 {{ fmtHm(fsDetail.actual_arr) }}</em></div>
+              </div>
+            </div>
+            <div v-if="hasFsMeta" class="fs-meta">
+              <span v-if="fsDetail.checkin_counter">值机柜台 {{ fsDetail.checkin_counter }}</span>
+              <span v-if="fsDetail.gate">登机口 {{ fsDetail.gate }}</span>
+              <span v-if="fsDetail.aircraft_type">机型 {{ fsDetail.aircraft_type }}</span>
+              <span v-if="fsDetail.aircraft_number">注册号 {{ fsDetail.aircraft_number }}</span>
+            </div>
+            <div v-if="store.flightStatus.punctuality" class="fs-punct">
+              <span v-if="store.flightStatus.punctuality.on_time_rate">准点率 {{ store.flightStatus.punctuality.on_time_rate }}</span>
+              <span v-if="store.flightStatus.punctuality.seat"> · 座位 {{ store.flightStatus.punctuality.seat }}</span>
+              <span v-if="store.flightStatus.punctuality.meal"> · 餐食 {{ store.flightStatus.punctuality.meal }}</span>
+              <span v-if="store.flightStatus.punctuality.baggage"> · 行李 {{ store.flightStatus.punctuality.baggage }}</span>
+            </div>
+            <div v-if="store.flightStatus.realtime_location" class="fs-loc">
+              📡 实时位置：{{ store.flightStatus.realtime_location.latitude }}, {{ store.flightStatus.realtime_location.longitude }}
+              <span v-if="store.flightStatus.realtime_location.altitude"> · 高度 {{ store.flightStatus.realtime_location.altitude }}</span>
+              <span v-if="store.flightStatus.realtime_location.ground_speed"> · 地速 {{ store.flightStatus.realtime_location.ground_speed }}</span>
+            </div>
+            <div class="fs-foot muted small">数据来源飞常准 · 更新于 {{ store.flightStatus.fetched_at }}<span v-if="store.flightStatus.cached">（缓存）</span></div>
+          </div>
+        </template>
+      </section>
+
+      <!-- ④ 12306 订票计划 —— 纯展示后端 booking_plan.trips -->
+      <section v-if="report && (report.booking_plan || manualFlights.length)" class="agenda-section">
+        <h3> 订票计划</h3>
+ 
+        <el-empty v-if="!trips.length && !visibleManualFlights.length" description="本时段无需出行" :image-size="60" />
+ 
+        <template v-else>
+          <div v-for="(trip, ti) in trips" :key="tripKey(trip)" class="trip-card">
+ 
+            <!-- 去程 -->
+            <div v-if="trip.outbound" class="leg-block">
+              <div class="leg-head">去程 · {{ legDate(trip.outbound) }}</div>
+              <div class="leg-route">
+                {{ trip.outbound.from_station }} → {{ trip.outbound.to_station }}
+                <span v-if="trip.outbound.arrive_by" class="muted small">（{{ hhmm(trip.outbound.arrive_by) }} 前到）</span>
+              </div>
+ 
+              <!-- 去程候选车次（后端已带） -->
+              <div v-if="legTrains(trip.outbound).length" class="trains">
+                <div v-for="(tr, k) in legTrains(trip.outbound)" :key="tr.train_no || k"
+                     class="train-row" :class="{ conflict: tr.has_conflict, best: k === 0 }">
+                  <div class="train-main">
+                    <span v-if="k === 0" class="best-badge">推荐</span>
+                    <span class="train-no">{{ tr.train_no }}</span>
+                    <span class="train-time">{{ trainDepart(tr) }} → {{ trainArrive(tr) }}</span>
+                    <span class="train-dur">{{ tr.duration }}</span>
+                  </div>
+                  <div class="train-seats">
+                    <span v-for="label in SEAT_LABELS" :key="label" class="seat-badge"
+                          :class="seatClass(seatOf(tr, label))">{{ label }} {{ seatText(seatOf(tr, label)) }}<em v-if="seatPrice(tr, label)" class="seat-price">¥{{ seatPrice(tr, label) }}</em></span>
+                  </div>
+                  <div v-if="tr.has_conflict" class="conflict-warn">
+                     与日程冲突{{ tr.conflict_titles && tr.conflict_titles.length ? '：' + tr.conflict_titles.join('、') : '' }}
+                  </div>
+                </div>
+              </div>
+ 
+              <!-- 去程路线（直达不显示路线行；中转才显示，中转站跟在标签后） -->
+              <div v-if="transferRoutes(trip.outbound).length" class="routes">
+                <div v-for="(r, j) in transferRoutes(trip.outbound)" :key="j" class="route-card transfer">
+                  <el-tag size="small" type="info"> 中转：{{ (r.transfers || []).join('、') }}</el-tag>
+                  <span v-if="routeScoreText(r)" class="muted small">{{ routeScoreText(r) }}</span>
+                </div>
+              </div>
+ 
+              <div class="leg-actions">
+                <el-button type="primary" size="small" @click="go(legDeeplink(trip.outbound, trip))">去 12306 预订</el-button>
+                <el-button v-if="trip.outbound.manual_hint" size="small" link @click="copyHint(trip.outbound)">复制检索说明</el-button>
+                <el-button size="small" type="danger" plain @click="cancelTrip(trip)">取消计划</el-button>
+              </div>
+            </div>
+ 
+            <!-- 返程（后端若给了 return 才显示） -->
+            <div v-if="trip.return" class="leg-block">
+              <div class="leg-head">返程 · {{ legDate(trip.return) }}</div>
+              <div class="leg-route">
+                {{ trip.return.from_station }} → {{ trip.return.to_station }}
+                <span v-if="trip.return.depart_after" class="muted small">（{{ hhmm(trip.return.depart_after) }} 后走）</span>
+              </div>
+              <div v-if="legTrains(trip.return).length" class="trains">
+                <div v-for="(tr, k) in legTrains(trip.return)" :key="tr.train_no || k" class="train-row" :class="{ conflict: tr.has_conflict }">
+                  <div class="train-main">
+                    <span class="train-no">{{ tr.train_no }}</span>
+                    <span class="train-time">{{ trainDepart(tr) }} → {{ trainArrive(tr) }}</span>
+                    <span class="train-dur">{{ tr.duration }}</span>
+                  </div>
+                  <div class="train-seats">
+                    <span v-for="label in SEAT_LABELS" :key="label" class="seat-badge"
+                          :class="seatClass(seatOf(tr, label))">{{ label }} {{ seatText(seatOf(tr, label)) }}<em v-if="seatPrice(tr, label)" class="seat-price">¥{{ seatPrice(tr, label) }}</em></span>
+                  </div>
+                </div>
+              </div>
+              <div class="leg-actions">
+                <el-button type="primary" size="small" @click="go(legDeeplink(trip.return, trip))">去 12306 预订</el-button>
+              </div>
+            </div>
+ 
+            <div v-if="trip.notes" class="trip-note">{{ trip.notes }}</div>
+          </div>
+
+          <!-- 手动加入计划的航班 -->
+          <div v-for="(fl, fi) in visibleManualFlights" :key="flightKey(fl)" class="trip-card">
+            <div class="leg-block">
+              <div class="leg-head">航班 · {{ fl.date }}</div>
+              <div class="leg-route">
+                {{ fl.from_code }} → {{ fl.to_code }}
+                <span v-if="fl.airline" class="muted small">{{ fl.airline }}</span>
+              </div>
+              <div class="trains">
+                <div class="train-row">
+                  <div class="train-main">
+                    <span class="train-no">{{ fl.flightno }}</span>
+                    <span class="train-time">{{ fl.depart_time }} → {{ fl.arrive_time }}<em v-if="fl.arrive_date_add && fl.arrive_date_add !== '0'">+{{ fl.arrive_date_add }}</em></span>
+                    <span class="train-dur">{{ fl.costtime }}</span>
+                  </div>
+                  <div class="train-seats">
+                    <span v-if="fl.stopnum && fl.stopnum !== '0'" class="seat-badge seat-wait">经停 {{ fl.stopnum }} 次</span>
+                    <span v-else class="seat-badge seat-has">直飞</span>
+                    <span v-if="fl.price" class="seat-badge seat-has">参考价 <em class="seat-price">¥{{ fl.price }}</em></span>
+                  </div>
+                </div>
+              </div>
+              <div class="leg-actions">
+                <el-button v-if="bookUrl(fl, fl.date)" type="primary" size="small" @click="go(bookUrl(fl, fl.date))">
+                  去 {{ fl.airline || '航司' }}官网预订
+                </el-button>
+                <el-button v-if="ctripUrl(fl, fl.date)" type="warning" size="small" plain @click="go(ctripUrl(fl, fl.date))">
+                  去携程预订
+                </el-button>
+                <el-button size="small" type="danger" plain @click="cancelFlight(fl)">取消计划</el-button>
+              </div>
+            </div>
+          </div>
+ 
+          <!-- 免责提示按交通方式分开：火车计划显示 12306 文案，机票计划显示航司/携程文案，避免串味 -->
+          <el-alert v-if="trips.length" type="info" :closable="false"
+                    :title="bookingDisclaimer" style="margin-top: 10px" />
+          <el-alert v-if="visibleManualFlights.length" type="info" :closable="false"
+                    :title="FLIGHT_DISCLAIMER" style="margin-top: 10px" />
+        </template>
       </section>
     </div>
   </el-drawer>
@@ -263,6 +432,8 @@ import { ElMessage } from 'element-plus'
 import { useCalendarStore } from '@/stores/calendar'
 import { useSpeech } from '@/composables/useSpeech'
 import { recognizeTripVoice } from '@/api'
+import { catLabel } from '@/config/categories'
+import LetterSelect from './LetterSelect.vue'
  
 const store = useCalendarStore()
 const { speak } = useSpeech()
@@ -313,7 +484,19 @@ function onChipClick(date) {
   }
 }
 
-/* ---------- 独立车次查询 ---------- */
+/** 刷新按钮：按当前已选区间重新生成报告 */
+function refreshReport() {
+  const s = selStart.value || today.format('YYYY-MM-DD')
+  const e = selEnd.value || s
+  if (!selStart.value) selStart.value = s
+  if (!selEnd.value) selEnd.value = e
+  store.runAgenda({ start_date: s, end_date: e })
+}
+
+/* ---------- 独立车次查询（国家 → 城市 → 站点 三级联动） ---------- */
+const LS = (k, d = '') => (typeof localStorage !== 'undefined' && localStorage.getItem(k)) || d
+const fromCountry = ref(LS('trainFromCountry', '中国'))
+const toCountry = ref(LS('trainToCountry', '中国'))
 const fromCity = ref(store.trainFromCity || '')
 const toCity = ref(store.trainToCity || '')
 const fromStation = ref(store.trainFromStation || '')
@@ -322,6 +505,182 @@ const fromStations = ref([])
 const toStations = ref([])
 const addingTrainKeys = ref(new Set())
 const manualTrips = ref([])
+const cancelledTripKeys = ref(new Set()) // 已取消的车程/航班计划 key（本地隐藏，重新分析报告后清空）
+
+/* ---------- 机场查询（国家 → 城市 → 机场，与火车站同构） ---------- */
+const transitMode = ref('train')
+// 机场 tab 内二级切换：查机票 / 查航班状态（航班状态不再与火车站/机场顶层并列）
+const airportSubMode = ref('flight')
+const fromAirportCountry = ref('中国')
+const toAirportCountry = ref('中国')
+const fromAirportCity = ref('')
+const toAirportCity = ref('')
+const fromAirport = ref('')
+const toAirport = ref('')
+const fromAirports = ref([])
+const toAirports = ref([])
+
+/* ---------- 带字母索引的下拉选项 ---------- */
+const trainCountryOptions = computed(() =>
+  store.trainCountries.map((c) => ({ label: `${c.name}（${c.count}）`, value: c.name, initial: c.initial }))
+)
+const airportCountryOptions = computed(() =>
+  store.airportCountries.map((c) => ({ label: `${c.name}（${c.count}）`, value: c.name, initial: c.initial }))
+)
+// 出发 / 目的地各自读取所选国家对应的城市缓存，互不干扰（修复国家串数据）
+const fromTrainCityOptions = computed(() =>
+  (store.trainCitiesByCountry[fromCountry.value] || []).map((c) => ({ label: c.name, value: c.name, initial: c.initial }))
+)
+const toTrainCityOptions = computed(() =>
+  (store.trainCitiesByCountry[toCountry.value] || []).map((c) => ({ label: c.name, value: c.name, initial: c.initial }))
+)
+const fromAirportCityOptions = computed(() =>
+  (store.airportCitiesByCountry[fromAirportCountry.value] || []).map((c) => ({ label: c.name, value: c.name, initial: c.initial }))
+)
+const toAirportCityOptions = computed(() =>
+  (store.airportCitiesByCountry[toAirportCountry.value] || []).map((c) => ({ label: c.name, value: c.name, initial: c.initial }))
+)
+const fromStationOptions = computed(() =>
+  fromStations.value.map((s) => ({ label: s.station_name, value: s.station_name, initial: s.initial }))
+)
+const toStationOptions = computed(() =>
+  toStations.value.map((s) => ({ label: s.station_name, value: s.station_name, initial: s.initial }))
+)
+const fromAirportOptions = computed(() =>
+  fromAirports.value.map((a) => ({
+    label: a.station_name + '（' + a.station_code + '）',
+    value: a.station_name,
+    initial: a.initial,
+  }))
+)
+const toAirportOptions = computed(() =>
+  toAirports.value.map((a) => ({
+    label: a.station_name + '（' + a.station_code + '）',
+    value: a.station_name,
+    initial: a.initial,
+  }))
+)
+
+/* ---------- 火车查询日期 ---------- */
+const trainDate = ref(dayjs().format('YYYY-MM-DD'))
+// 顶部日期条点选后，火车查询日期跟随所选起点
+watch(selStart, (v) => { if (v) trainDate.value = v })
+
+/* ---------- 机票查询 ---------- */
+const flightDate = ref(dayjs().format('YYYY-MM-DD'))
+const fromAirportCode = computed(() =>
+  (fromAirports.value.find((a) => a.station_name === fromAirport.value) || {}).station_code || ''
+)
+const toAirportCode = computed(() =>
+  (toAirports.value.find((a) => a.station_name === toAirport.value) || {}).station_code || ''
+)
+
+async function doFlightQuery() {
+  if (!fromAirportCode.value || !toAirportCode.value) {
+    ElMessage.warning('请选择出发和到达机场')
+    return
+  }
+  if (fromAirportCode.value === toAirportCode.value) {
+    ElMessage.warning('出发和到达机场不能相同')
+    return
+  }
+  await store.searchFlights(fromAirportCode.value, toAirportCode.value, flightDate.value)
+}
+
+/* ---------- 航班实时状态（飞常准） ---------- */
+const statusFlightNo = ref('')
+const statusDate = ref(dayjs().format('YYYY-MM-DD'))
+const fsDetail = computed(() => store.flightStatus?.detail || {})
+const hasFsMeta = computed(() => !!(fsDetail.value.checkin_counter || fsDetail.value.gate || fsDetail.value.aircraft_type || fsDetail.value.aircraft_number))
+
+function fmtHm(v) {
+  if (!v) return ''
+  const m = String(v).match(/(\d{2}:\d{2})/)
+  return m ? m[1] : String(v)
+}
+function statusTagType(s) {
+  s = String(s || '')
+  if (/到达|落地/.test(s)) return 'success'
+  if (/起飞|空中|航行/.test(s)) return 'primary'
+  if (/延误|晚点/.test(s)) return 'warning'
+  if (/取消|返航|备降/.test(s)) return 'danger'
+  return 'info'
+}
+async function doStatusQuery() {
+  const no = (statusFlightNo.value || '').trim().toUpperCase()
+  if (!no) { ElMessage.warning('请输入航班号，如 MU5102'); return }
+  if (!/^[A-Z0-9]{2}[A-Z0-9]*\d+[A-Z0-9]*$/.test(no)) {
+    ElMessage.warning('航班号格式应为航司二字码 + 数字，如 MU5102'); return
+  }
+  await store.queryFlightStatus(no, statusDate.value)
+}
+
+async function onTransitModeChange(mode) {
+  if (mode === 'airport') {
+    await store.fetchAirportCountries(true)
+    await store.fetchAirportCities(fromAirportCountry.value)
+  } else {
+    await store.fetchTrainCountries(true)
+    await store.fetchTrainCities(fromCountry.value)
+  }
+}
+
+/* ---- 国家变更 → 重置城市/站点，并加载该国城市（默认选第一个） ---- */
+async function onFromCountryChange(country) {
+  try { localStorage.setItem('trainFromCountry', country) } catch {}
+  fromCity.value = ''; fromStation.value = ''; fromStations.value = []
+  await store.fetchTrainCities(country)
+  if (fromTrainCityOptions.value.length) {
+    fromCity.value = fromTrainCityOptions.value[0].value
+    await onFromCityChange(fromCity.value)
+  }
+}
+
+async function onToCountryChange(country) {
+  try { localStorage.setItem('trainToCountry', country) } catch {}
+  toCity.value = ''; toStation.value = ''; toStations.value = []
+  await store.fetchTrainCities(country)
+  if (toTrainCityOptions.value.length) {
+    toCity.value = toTrainCityOptions.value[0].value
+    await onToCityChange(toCity.value)
+  }
+}
+
+async function onFromAirportCountryChange(country) {
+  fromAirportCity.value = ''; fromAirport.value = ''; fromAirports.value = []
+  await store.fetchAirportCities(country)
+  if (fromAirportCityOptions.value.length) {
+    fromAirportCity.value = fromAirportCityOptions.value[0].value
+    await onFromAirportCityChange(fromAirportCity.value)
+  }
+}
+
+async function onToAirportCountryChange(country) {
+  toAirportCity.value = ''; toAirport.value = ''; toAirports.value = []
+  await store.fetchAirportCities(country)
+  if (toAirportCityOptions.value.length) {
+    toAirportCity.value = toAirportCityOptions.value[0].value
+    await onToAirportCityChange(toAirportCity.value)
+  }
+}
+
+async function onFromAirportCityChange(city) {
+  fromAirports.value = []
+  fromAirport.value = ''
+  if (city) {
+    fromAirports.value = await store.fetchAirportsForCity(city, fromAirportCountry.value)
+    if (fromAirports.value.length) fromAirport.value = fromAirports.value[0].station_name
+  }
+}
+
+async function onToAirportCityChange(city) {
+  toAirports.value = []
+  toAirport.value = ''
+  if (city) {
+    toAirports.value = await store.fetchAirportsForCity(city, toAirportCountry.value)
+    if (toAirports.value.length) toAirport.value = toAirports.value[0].station_name
+  }
+}
 
 // 出发城市变更 → 加载该城市车站列表
 async function onFromCityChange(city) {
@@ -329,7 +688,7 @@ async function onFromCityChange(city) {
   fromStations.value = []
   fromStation.value = ''
   if (city) {
-    fromStations.value = await store.fetchStationsForCity(city)
+    fromStations.value = await store.fetchStationsForCity(city, fromCountry.value)
     if (fromStations.value.length) {
       fromStation.value = fromStations.value[0].station_name
       store.setTrainStations(fromStation.value, toStation.value)
@@ -343,7 +702,7 @@ async function onToCityChange(city) {
   toStations.value = []
   toStation.value = ''
   if (city) {
-    toStations.value = await store.fetchStationsForCity(city)
+    toStations.value = await store.fetchStationsForCity(city, toCountry.value)
     if (toStations.value.length) {
       toStation.value = toStations.value[0].station_name
       store.setTrainStations(fromStation.value, toStation.value)
@@ -364,15 +723,16 @@ async function doQuery() {
     ElMessage.warning('请选择起止车站')
     return
   }
-  if (!selStart.value) {
-    ElMessage.warning('请选择查询日期')
+  const d = trainDate.value || selStart.value
+  if (!d) {
+    ElMessage.warning('请选择出发日期')
     return
   }
   await store.runTrainQuery({
     from_station: fromStation.value,
     to_station: toStation.value,
-    start_date: selStart.value,
-    end_date: selEnd.value || selStart.value,
+    start_date: d,
+    end_date: d,
   })
 }
 
@@ -541,8 +901,35 @@ function addToPlan(day, train) {
     },
   }
   manualTrips.value.push(trip)
+  const nk = new Set(cancelledTripKeys.value); nk.delete(tripKey(trip)); cancelledTripKeys.value = nk
   ElMessage.success('已添加到订票计划')
   setTimeout(() => addingTrainKeys.value.delete(key), 600)
+}
+
+/* ---------- 航班加入计划 ---------- */
+const manualFlights = ref([])
+const addingFlightKeys = ref(new Set())
+function addFlightToPlan(date, f) {
+  const key = date + '|' + f.flightno + '|' + f.depart_time
+  if (addingFlightKeys.value.has(key)) return
+  addingFlightKeys.value.add(key)
+  const fl = {
+    date,
+    flightno: f.flightno,
+    airline: f.airline,
+    from_code: f.from_code,
+    to_code: f.to_code,
+    depart_time: f.depart_time,
+    arrive_time: f.arrive_time,
+    arrive_date_add: f.arrive_date_add,
+    costtime: f.costtime,
+    stopnum: f.stopnum,
+    price: f.minprice,
+  }
+  manualFlights.value.push(fl)
+  const nk = new Set(cancelledTripKeys.value); nk.delete(flightKey(fl)); cancelledTripKeys.value = nk
+  ElMessage.success('已添加到订票计划')
+  setTimeout(() => addingFlightKeys.value.delete(key), 600)
 }
 
 /* ---------- 移动端 ---------- */
@@ -563,12 +950,37 @@ const a = computed(() => report.value?.data_analysis || {})
 const brief = computed(() => report.value?.daily_briefing || { briefs: [], method: 'fallback' })
  
 // 订票计划：纯展示后端 trips（兼容 trips / trips_v2）
+// 单个车程/航班可「取消计划」：用稳定 key 本地隐藏（后端 report 不可变，故不 mutate store），
+// 重新分析生成新报告后清空取消标记；重新添加同一车次/航班时自动恢复显示。
+function tripKey(trip) {
+  const ob = trip?.outbound || {}
+  const t = (ob.trains || [])[0] || {}
+  return ['trip', ob.from_station || '', ob.to_station || '', ob.suggest_depart_date || '', t.train_no || ''].join('|')
+}
+function flightKey(fl) {
+  return ['flight', fl?.date || '', fl?.flightno || '', fl?.depart_time || ''].join('|')
+}
+function cancelTrip(trip) {
+  cancelledTripKeys.value = new Set([...cancelledTripKeys.value, tripKey(trip)])
+  ElMessage.success('已取消该车程计划')
+}
+function cancelFlight(fl) {
+  cancelledTripKeys.value = new Set([...cancelledTripKeys.value, flightKey(fl)])
+  ElMessage.success('已取消该航班计划')
+}
 const trips = computed(() => {
   const bp = report.value?.booking_plan || {}
   const backend = bp.trips_v2 || bp.trips || []
-  return [...backend, ...manualTrips.value]
+  return [...backend, ...manualTrips.value].filter(t => !cancelledTripKeys.value.has(tripKey(t)))
 })
+const visibleManualFlights = computed(() =>
+  manualFlights.value.filter(fl => !cancelledTripKeys.value.has(flightKey(fl)))
+)
 const bookingDisclaimer = computed(() => report.value?.booking_plan?.disclaimer || '')
+// 机票版免责提示：只在有手动加入的航班计划时显示，与火车票的 12306 提示分开，避免订机票却看到 12306 文案
+const FLIGHT_DISCLAIMER = '本计划仅做出行规划与官方跳转，不代订票、不抓取实时票价、不保存任何账号信息。实际购票需在航司官网或携程等官方渠道完成实名登录与支付。航班号、起降时刻与票价以航司/携程现行页面为准，跳转链接仅作快速入口。'
+// 重新分析生成新报告后，清空之前的取消标记
+watch(report, () => { cancelledTripKeys.value = new Set() })
  
 /* ---------- 出发地天气逐天（兼容 by_date / 旧 by_city）---------- */
 const weatherRaw = computed(() => report.value?.weather || null)
@@ -627,7 +1039,21 @@ function routeScoreText(r) {
 // 车次时刻字段兼容 depart/depart_time
 const trainDepart = (tr) => tr.depart || tr.depart_time || ''
 const trainArrive = (tr) => tr.arrive || tr.arrive_time || ''
+
+/** 出行查询结果：按日期升序、同一天内按发车时间升序 */
+const trainQueryDays = computed(() => {
+  const days = (store.trainQueryResults && store.trainQueryResults.days) || []
+  const dep = (tr) => String(trainDepart(tr) || '').slice(0, 5)
+  return days
+    .slice()
+    .sort((a, b) => String(a.date || '').localeCompare(String(b.date || '')))
+    .map((d) => ({
+      ...d,
+      trains: (d.trains || []).slice().sort((x, y) => dep(x).localeCompare(dep(y))),
+    }))
+})
 function seatOf(tr, label) { return (tr.seats || {})[label] }
+function seatPrice(tr, label) { return (tr.prices || {})[label] || '' }
 function seatText(val) { return (val == null || val === '') ? '—' : val }
 const seatClass = (val) => {
   if (!val || val === '售罄' || val === '无' || val === '--') return 'seat-none'
@@ -638,11 +1064,112 @@ const seatClass = (val) => {
  
 /* ---------- 跳转 / 复制 ---------- */
 function go(url) { if (url) window.open(url, '_blank', 'noopener') }
+
+/** 在应用内打开携程航班列表子窗口（航线 + 日期预填）；非 Electron 环境退化为外部浏览器 */
+function openCtrip() {
+  const from = String(fromAirportCode.value || '').toLowerCase()
+  const to = String(toAirportCode.value || '').toLowerCase()
+  const dt = flightDate.value
+  if (!from || !to || !dt) {
+    ElMessage.warning('请选择出发/到达机场和日期')
+    return
+  }
+  const url = `https://flights.ctrip.com/online/list/oneway-${from}0-${to}0?depdate=${dt}&cabin=y_s_c_f&adult=1&child=0&infant=0`
+  const electron = window['electron']
+  if (electron && typeof electron.openCtripWindow === 'function') {
+    electron.openCtripWindow({ from, to, date: dt })
+  } else {
+    window.open(url, '_blank', 'noopener')
+  }
+}
+
+/** 航司代码 → 官网（官方购票入口），代码取自航班号前两位 */
+const AIRLINE_SITES = {
+  CA: 'https://www.airchina.com.cn', MU: 'https://www.ceair.com',
+  CZ: 'https://www.csair.com', HU: 'https://www.hnair.com',
+  '3U': 'https://www.sichuanair.com', MF: 'https://www.xiamenair.com',
+  ZH: 'https://www.shenzhenair.com', SC: 'https://www.shandongair.com.cn',
+  FM: 'https://www.ceair.com', KN: 'https://www.cu-air.com',
+  '9C': 'https://www.ch.com', HO: 'https://www.juneyaoair.com',
+  GS: 'https://www.tianjin-air.com', JD: 'https://www.jdair.net',
+  PN: 'https://www.westair.cn', EU: 'https://www.chengduair.cc',
+  G5: 'https://www.chinaexpressair.com', NS: 'https://www.hbhk.com.cn',
+  KY: 'https://www.airkunming.com', TV: 'https://www.tibetairlines.com.cn',
+  GJ: 'https://www.loongair.cn', QW: 'https://www.qdairlines.com',
+  BK: 'https://www.okair.net', DZ: 'https://www.donghaiair.com',
+  Y8: 'https://www.yzr.com.cn', GX: 'https://www.gxairlines.com',
+  SQ: 'https://www.singaporeair.com', CX: 'https://www.cathaypacific.com',
+  JL: 'https://www.jal.co.jp', NH: 'https://www.ana.co.jp',
+  KE: 'https://www.koreanair.com', OZ: 'https://www.flyasiana.com',
+  TG: 'https://www.thaiairways.com', MH: 'https://www.malaysiaairlines.com',
+  UA: 'https://www.united.com', AA: 'https://www.aa.com',
+  DL: 'https://www.delta.com', LH: 'https://www.lufthansa.com',
+  AF: 'https://www.airfrance.com', BA: 'https://www.britishairways.com',
+  EK: 'https://www.emirates.com', QR: 'https://www.qatarairways.com',
+}
+function airlineSite(flightno) {
+  const code = String(flightno || '').slice(0, 2).toUpperCase()
+  return AIRLINE_SITES[code] || ''
+}
+/**
+ * 生成航司官网「订票页」跳转链接。
+ * 已浏览器实测的航司走路径式预填 deeplink（航线 + 日期直达购票/结果页，刷新仍保留预填）；
+ * 其余航司官网不支持 URL 传参（POST 表单 / SPA），返回空串，由调用方回落官网首页。
+ * 实测样本：PEK→SHA 2026-12-09，验证日期 2026-12-07。
+ */
+function flightBookUrl(f, date) {
+  if (!f) return ''
+  const from = String(f.from_code || '').toUpperCase()
+  const to = String(f.to_code || '').toUpperCase()
+  const dt = String(date || f.date || '')
+  const code = String(f.flightno || '').slice(0, 2).toUpperCase()
+  // 多机场城市 → 城市码；单机场城市 IATA 即城市码（国航/东航用 IATA 机场码，川航/春秋用城市码）
+  const cityOf = (ap) => {
+    if (ap === 'PEK' || ap === 'PKX') return { py: 'bjs', cd: 'BJS' }
+    if (ap === 'SHA' || ap === 'PVG') return { py: 'sha', cd: 'SHA' }
+    if (ap === 'CTU' || ap === 'TFU') return { py: 'ctu', cd: 'CTU' }
+    return { py: ap.toLowerCase(), cd: ap }
+  }
+  if (code === 'CA' && from && to && dt)
+    return `https://www.airchina.com.cn/flight/oneway/${from}-${to}/${dt}`
+  // 上航 FM 已并入东航，可在东航官网订票
+  if ((code === 'MU' || code === 'FM') && from && to && dt)
+    return `https://www.ceair.com/zh/cny/shopping/oneway/${from}-${to}/${dt}`
+  if (code === '3U') {
+    const a = cityOf(from), b = cityOf(to)
+    if (a.py && b.py) return `https://flights.sichuanair.com/3uair/ibe/ticket/${a.py}-${b.py}.html`
+  }
+  if (code === '9C' && dt) {
+    const a = cityOf(from), b = cityOf(to)
+    if (a.cd && b.cd) return `https://flights.ch.com/${a.cd}-${b.cd}.html?FDate=${dt}&ANum=1&CNum=0&SType=0&MType=0&IfRet=false`
+  }
+  return ''
+}
+/** 订票跳转：优先预填 deeplink，否则回落航司官网首页 */
+function bookUrl(f, date) {
+  return flightBookUrl(f, date) || airlineSite(f && f.flightno)
+}
+/**
+ * 携程机票预填跳转：所有航司通用，航线 + 日期直达航班列表页。
+ * 实测样本：PEK→SHA 2026-12-09，刷新后航线/日期保留预填，航班列表正常渲染。
+ * 旧版 booking/...DDate1 会日期偏移一天，已弃用。验证日期 2026-12-07。
+ */
+// 携程当前有效深链：/online/list/oneway-{机场码小写}0-{机场码小写}0（旧 /oneway/城市码-城市码 已失效会重定向到首页）
+function ctripUrl(f, date) {
+  if (!f) return ''
+  const from = String(f.from_code || '').toLowerCase()
+  const to = String(f.to_code || '').toLowerCase()
+  const dt = String(date || f.date || '')
+  if (!from || !to || !dt) return ''
+  return `https://flights.ctrip.com/online/list/oneway-${from}0-${to}0?depdate=${dt}&cabin=y_s_c_f&adult=1&child=0&infant=0`
+}
 function legDeeplink(leg, trip) {
   if (leg?.deeplink) return leg.deeplink
   const date = leg?.suggest_depart_date || (leg?.arrive_by || '').slice(0, 10) || ''
-  const fs = encodeURIComponent(`${leg?.from_station || ''},${leg?.from_code || ''}`)
-  const ts = encodeURIComponent(`${leg?.to_station || ''},${leg?.to_code || ''}`)
+  // 12306 官方格式：只对汉字站名做 URL 编码，逗号与车站代码保持原始字符；
+  // 若把整个「站名,代码」编码，逗号会变成 %2C，12306 页面不会还原，导致站名后多显示 %2C。
+  const fs = `${encodeURIComponent(leg?.from_station || '')},${leg?.from_code || ''}`
+  const ts = `${encodeURIComponent(leg?.to_station || '')},${leg?.to_code || ''}`
   return `https://kyfw.12306.cn/otn/leftTicket/init?linktypeid=dc&fs=${fs}&ts=${ts}&date=${date}&flag=N,N,Y`
 }
 async function copyHint(leg) {
@@ -663,23 +1190,52 @@ function onDrawerClose() { store.closeAgenda() }
 /* ---------- 打开抽屉初始化 ---------- */
 watch(() => store.agendaVisible, async (v) => {
   if (!v) return
-  store.fetchTrainCities()
+  await store.fetchTrainCountries(true)
+  // 校验持久化的国家仍存在（数据刷新后可能被移除），否则回落中国并清空下级选择
+  const countryNames = store.trainCountries.map((c) => c.name)
+  if (countryNames.length && !countryNames.includes(fromCountry.value)) {
+    fromCountry.value = '中国'; fromCity.value = ''; fromStation.value = ''; fromStations.value = []
+    try { localStorage.setItem('trainFromCountry', '中国') } catch {}
+    store.setTrainCities('', toCity.value)
+  }
+  if (countryNames.length && !countryNames.includes(toCountry.value)) {
+    toCountry.value = '中国'; toCity.value = ''; toStation.value = ''; toStations.value = []
+    try { localStorage.setItem('trainToCountry', '中国') } catch {}
+    store.setTrainCities(fromCity.value, '')
+  }
+  await store.fetchTrainCities(fromCountry.value)
+  await store.fetchTrainCities(toCountry.value)
+  if (transitMode.value === 'airport') {
+    store.fetchAirportCountries(true)
+    store.fetchAirportCities(fromAirportCountry.value)
+  }
   // 恢复已持久化的城市 → 加载对应车站列表（v-model 不会触发 @change）
   // 同时把旧的 station_code 值修正为 station_name，保证可以匹配
   if (fromCity.value) {
-    fromStations.value = await store.fetchStationsForCity(fromCity.value)
-    const match = fromStations.value.find(s => s.station_name === fromStation.value)
-    if (!match && fromStations.value.length) {
-      fromStation.value = fromStations.value[0].station_name
-      store.setTrainStations(fromStation.value, toStation.value)
+    if (!fromTrainCityOptions.value.some((c) => c.value === fromCity.value)) {
+      // 城市不再属于当前国家 → 清空，避免出现「国家下没有车站」
+      fromCity.value = ''; fromStation.value = ''; fromStations.value = []
+      store.setTrainCities('', toCity.value)
+    } else {
+      fromStations.value = await store.fetchStationsForCity(fromCity.value, fromCountry.value)
+      const match = fromStations.value.find(s => s.station_name === fromStation.value)
+      if (!match && fromStations.value.length) {
+        fromStation.value = fromStations.value[0].station_name
+        store.setTrainStations(fromStation.value, toStation.value)
+      }
     }
   }
   if (toCity.value) {
-    toStations.value = await store.fetchStationsForCity(toCity.value)
-    const match = toStations.value.find(s => s.station_name === toStation.value)
-    if (!match && toStations.value.length) {
-      toStation.value = toStations.value[0].station_name
-      store.setTrainStations(fromStation.value, toStation.value)
+    if (!toTrainCityOptions.value.some((c) => c.value === toCity.value)) {
+      toCity.value = ''; toStation.value = ''; toStations.value = []
+      store.setTrainCities(fromCity.value, '')
+    } else {
+      toStations.value = await store.fetchStationsForCity(toCity.value, toCountry.value)
+      const match = toStations.value.find(s => s.station_name === toStation.value)
+      if (!match && toStations.value.length) {
+        toStation.value = toStations.value[0].station_name
+        store.setTrainStations(fromStation.value, toStation.value)
+      }
     }
   }
   if (!store.agendaReport) {
@@ -760,6 +1316,7 @@ watch(() => store.agendaVisible, async (v) => {
 .train-dur { font-size: 12px; color: #909399; }
 .train-seats { display: flex; gap: 6px; margin-top: 4px; flex-wrap: wrap; }
 .seat-badge { font-size: 11px; padding: 2px 6px; border-radius: 4px; }
+.seat-price { margin-left: 3px; font-style: normal; font-size: 10px; color: #e6a23c; }
 .seat-none { background: #f0f0f0; color: #c0c4cc; }
 .seat-wait { background: #fdf6ec; color: #e6a23c; }
 .seat-has { background: #e1f3d8; color: #67c23a; }
@@ -780,7 +1337,7 @@ watch(() => store.agendaVisible, async (v) => {
   .train-no { width: 100%; }
   .w-card { min-width: 80px; }
 }
-@media (max-width: 480px) { .stat-row { grid-template-columns: 1fr; } .query-row > * { flex: 1 1 100% !important; min-width: 100% !important; } .query-arrow { display: none; } }
+@media (max-width: 480px) { .stat-row { grid-template-columns: 1fr; } .trip-row { flex-wrap: wrap; } .trip-row > * { flex: 1 1 100% !important; min-width: 100% !important; } .trip-label { flex: 0 0 auto !important; min-width: auto !important; } .query-arrow { display: none; } }
 
 /* ---- 抽屉标题行（含语音按钮）---- */
 .drawer-title-row { display: flex; align-items: center; justify-content: space-between; width: 100%; }
@@ -794,6 +1351,60 @@ watch(() => store.agendaVisible, async (v) => {
 
 /* ---- 独立车次查询 ---- */
 .query-row { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; padding: 6px 0 2px; }
+.query-mode { display: flex; align-items: center; gap: 8px; padding: 4px 0 0; }
+/* 出发/到达 两行式布局：国家 → 城市 → 站点（+日期/查询） */
+.trip-query { display: flex; flex-direction: column; gap: 6px; padding: 6px 0 2px; }
+.trip-row { display: flex; align-items: center; gap: 6px; flex-wrap: nowrap; }
+.trip-label { flex: 0 0 30px; font-size: 12px; color: var(--el-text-color-secondary); font-weight: 600; text-align: center; }
+.trip-ctrl { flex: 1 1 0; min-width: 0; }
+.trip-date { flex: 0 0 128px; min-width: 128px; }
+.trip-btn { flex: 0 0 auto; }
+
+/* 机票结果 */
+.flight-panel { margin: 4px 0 2px; max-height: 220px; overflow-y: auto; }
+.flight-error { color: #f56c6c; font-size: 12px; padding: 6px 0; }
+
+/* 航班实时状态卡片（飞常准） */
+.flight-status-card {
+  margin-top: 6px;
+  padding: 10px 12px;
+  border-radius: 8px;
+  background: #f5f9ff;
+  border: 1px solid #e3efff;
+  font-size: 12px;
+}
+.fs-head { display: flex; align-items: center; gap: 8px; margin-bottom: 8px; }
+.fs-no { font-size: 15px; font-weight: 700; color: #1f6feb; }
+.fs-airline { color: #555; }
+.fs-route { display: flex; align-items: center; gap: 12px; margin-bottom: 6px; }
+.fs-leg { flex: 1; }
+.fs-airport { font-size: 14px; font-weight: 600; color: #222; }
+.fs-term { font-style: normal; color: #888; font-weight: 400; font-size: 11px; }
+.fs-time { color: #333; margin-top: 2px; }
+.fs-actual { font-style: normal; color: #e6a23c; font-size: 11px; }
+.fs-arrow { color: #aaa; font-size: 16px; }
+.fs-meta, .fs-punct, .fs-loc { color: #555; margin-top: 5px; display: flex; flex-wrap: wrap; gap: 10px; }
+.fs-meta span, .fs-punct span { background: #fff; padding: 2px 7px; border-radius: 4px; border: 1px solid #e8eef5; }
+.fs-loc { color: #1f6feb; }
+.fs-foot { margin-top: 8px; color: #999; border-top: 1px dashed #d6e2f0; padding-top: 5px; }
+.flight-item {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 6px 8px;
+  border-radius: 6px;
+  font-size: 12px;
+  background: #fafbfc;
+  margin-bottom: 4px;
+}
+.flight-item:hover { background: #f0f7ff; }
+.fi-left { display: flex; align-items: center; gap: 8px; min-width: 150px; }
+.fi-no { font-weight: 600; color: #303133; }
+.fi-time { color: #409eff; }
+.fi-time em { font-style: normal; font-size: 10px; color: #e6a23c; }
+.fi-mid { flex: 1; color: #606266; }
+.fi-price { color: #f56c6c; font-weight: 600; white-space: nowrap; }
+.fi-discount { margin-left: 4px; font-size: 10px; color: #909399; font-weight: 400; }
 .query-arrow { font-weight: 700; color: var(--el-color-primary); font-size: 14px; }
 .day-group { border-top: 1px dashed var(--el-border-color-light); padding: 10px 0; }
 .day-group:first-child { border-top: none; padding-top: 0; }

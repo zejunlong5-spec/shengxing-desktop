@@ -29,22 +29,52 @@ LLM_TIMEOUT    = float(os.getenv("LLM_TIMEOUT", "30.0"))
 LLM_MAX_TOKENS = int(os.getenv("LLM_MAX_TOKENS", "512"))
 
 # ── 语音识别 ──────────────────────────────────────────────────────
-# vosk：本地离线识别（默认，无需云服务）；aliyun：阿里云在线识别
-ASR_BACKEND = os.getenv("ASR_BACKEND", "vosk")
+# 后端可选：whisper（本地高精度，默认）/ vosk（本地离线小模型）/ aliyun（在线）
+# whisper 加载失败时 asr_service 会自动回退 vosk；设 ASR_BACKEND=vosk 可强制用旧版
+ASR_BACKEND = os.getenv("ASR_BACKEND", "whisper")
+MODELS_DIR = os.path.join(os.path.dirname(__file__), "models")
 VOSK_MODEL_PATH = os.getenv(
     "VOSK_MODEL_PATH",
-    os.path.join(os.path.dirname(__file__), "models", "vosk-model-small-cn-0.22"),
+    os.path.join(MODELS_DIR, "vosk-model-small-cn-0.22"),
 )
+# faster-whisper：优先读本地打包模型（离线即用），目录不存在则回退 HF 自动下载（dev）
+WHISPER_MODEL_PATH = os.getenv(
+    "WHISPER_MODEL_PATH", os.path.join(MODELS_DIR, "faster-whisper-small")
+)
+WHISPER_DEVICE = os.getenv("WHISPER_DEVICE", "cpu")
+WHISPER_COMPUTE_TYPE = os.getenv("WHISPER_COMPUTE_TYPE", "int8")
+WHISPER_LANGUAGE = os.getenv("WHISPER_LANGUAGE", "zh")
+
+# ── 音频前端预处理 ────────────────────────────────────────────────
+# WebRTC 降噪(NS)+自动增益(AGC)，ASR 前清洗 PCM；设 AUDIO_PREPROCESS=0 关闭
+AUDIO_PREPROCESS = os.getenv("AUDIO_PREPROCESS", "1") == "1"
 
 # ── TTS ───────────────────────────────────────────────────────────
 TTS_RATE = int(os.getenv("TTS_RATE", "150"))
-DASHSCOPE_API_KEY = os.getenv("DASHSCOPE_API_KEY", "sk-14d7d08875664813ac9316db03740724")
+DASHSCOPE_API_KEY = os.getenv("DASHSCOPE_API_KEY", "")
 TTS_MODEL = os.getenv("TTS_MODEL", "qwen3-tts-flash")
-TTS_VOICE = os.getenv("TTS_VOICE", "longxiaochun")      # 默认女声
-TTS_FORMAT = os.getenv("TTS_FORMAT", "mp3")
+TTS_VOICE = os.getenv("TTS_VOICE", "Cherry")      # 默认女声（qwen3-tts 音色）
+TTS_FORMAT = os.getenv("TTS_FORMAT", "mp3")   # edge-tts 输出 mp3
 
 # ── DB ────────────────────────────────────────────────────────────
 DB_TIMEOUT = float(os.getenv("DB_TIMEOUT", "5.0"))
+
+# ── 机票查询（聚合数据 航班订票查询）─────────────────────────────
+JUHE_FLIGHT_KEY = os.getenv("JUHE_FLIGHT_KEY", "")
+# 机票查询结果缓存时长（秒），同航线同日期内复用，减少聚合 API 调用次数；默认 12 小时，可在 .env 用 FLIGHT_CACHE_TTL 覆盖
+FLIGHT_CACHE_TTL = int(os.getenv("FLIGHT_CACHE_TTL", "43200"))
+
+# ── 实时航班状态（飞常准 Aviation MCP）─────────────────────────────
+# 申请：https://ai.variflight.com 注册（新用户送 50 元体验额度，5000 积分）→ 控制台「API Keys」创建密钥
+# 不配置时 /api/flights/status 返回 configured=false 引导用户配置，不影响时刻表（飞猪）查询
+VARIFLIGHT_API_KEY = os.getenv("VARIFLIGHT_API_KEY", "")
+# 实时航班状态缓存时长（秒）。状态会变动（延误/登机口会更新），默认 10 分钟，兼顾新鲜度与积分消耗
+FLIGHT_STATUS_CACHE_TTL = int(os.getenv("FLIGHT_STATUS_CACHE_TTL", "600"))
+
+# ── 地图（高德 Web 服务 API）──────────────────────────────────────
+# 免费申请：https://lbs.amap.com/ → 控制台 → 应用管理 → 创建 Key（服务平台选「Web服务」）
+# 不配也能用：会自动降级到 OpenStreetMap Nominatim（免 key，但中国 POI 覆盖较弱）
+AMAP_KEY = os.getenv("AMAP_KEY", "")
 
 # ── CORS ──────────────────────────────────────────────────────────
 _CORS_DEFAULT = "http://localhost:5173,http://127.0.0.1:5173,http://localhost:4173,http://[::1]:5173"

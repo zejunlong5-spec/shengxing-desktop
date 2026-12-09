@@ -35,6 +35,9 @@ logs/
 .DS_Store
 Thumbs.db
 
+# Backup files
+*.bak
+
 # Snapshot files
 db_snapshot.json
 

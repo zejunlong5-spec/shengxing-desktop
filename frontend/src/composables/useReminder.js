@@ -24,6 +24,9 @@ export function useReminder() {
       try { new Notification(title, { body }) } catch { /* 忽略 */ }
     }
     ElNotification({ title, message: body, type: 'warning', duration: 0 })
+    // 桌宠切「提醒」形象，8 秒后回待机
+    try { window.electron?.petSetState?.('reminder') } catch { /* ignore */ }
+    setTimeout(() => { try { window.electron?.petSetState?.('idle') } catch { /* ignore */ } }, 8000)
     speak(`提醒您：${ev.title}`)
     store.pushReminder(ev)
 

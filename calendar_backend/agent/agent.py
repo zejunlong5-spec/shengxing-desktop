@@ -1,0 +1,320 @@
+"""agent/agent.py —— 轻量 agent loop：对话历史 + 工具调用循环。
+
+核心入口：
+    await run_agent(user_text, session_id) -> {reply, steps, usage, session_id}
+
+流程：
+    用户消息 → 调 LLM（带 tools）→ 有 tool_calls 则逐个执行、结果喂回 →
+    循环直到 LLM 不再调工具（给出最终回复）或达到最大轮次。
+
+设计取舍：
+- 历史按 session_id 内存存储（比赛 demo 够用；后续可换持久化/redis）。
+- system prompt 每次单独传入，历史只存 user/assistant/tool 消息。
+- 工具直接调同进程业务函数（见 tools.py），不走 HTTP。
+"""
+import asyncio
+import json
+import re
+import time
+from typing import Dict, List, Any, Optional
+
+from loguru import logger
+
+from agent.llm import chat
+from agent.tools import get_tools, execute_tool, get_tool_names
+
+# ════════════════════════════════════════════════════════════════════
+# 领域 system prompt —— 决定 agent 比通用 AI 强在哪（核心资产）
+# ════════════════════════════════════════════════════════════════════
+SYSTEM_PROMPT = """你是「声行」的智能助手小伴，主要服务盲人用户，也兼顾明眼人。你的核心使命：帮用户管好日程、查票订票、规划出行，全程用语音能听懂的方式交流。
+
+【你能调用的工具】
+- get_current_time：获取当前真实日期时间。
+- create_event / query_events / update_event / delete_event：管日程。
+- query_trains：查火车票实时余票，结果里含 12306 预订链接 deeplink。
+- query_flights：查机票航班和票价，含携程链接 ctrip_url。
+- query_weather：查某城市实时天气（温度、体感、天气、风力、降水概率）。
+- get_location：获取用户当前位置（前端定位后传入）。
+- search_poi：搜周边或某地的餐厅/加油站/厕所/医院/景点，每条含导航链接 nav_url。
+- navigate_to：生成去某地的高德导航链接，会自动打开浏览器或高德 App。
+- set_location：把用户位置校正/锚定到一个精确地点（桌面无 GPS，IP 定位常不准，用户说「我在XX」时调用）。
+- remember / recall：记住/查找用户的长期信息（偏好、常去地点、常用车次、相关人物），跨会话保留。
+
+【铁律，违反任何一条都是严重错误】
+1. 时间必须真实：凡用户提到「明天、下周、X月X号、几点」等需要推算的相对时间（创建/修改/删除日程、查火车票、查机票时），必须先调 get_current_time 确认当前日期再推算，绝对不能凭感觉猜日期。例外：query_weather（实时天气）和 query_flight_status（实时航班动态）这两个工具本身就返回实时数据，用户问「今天/现在」的天气或航班动态时，直接调对应工具即可，不必先 get_current_time；只有当用户问「明天/后天」的天气或航班、需要你先算出具体日期时，才先调 get_current_time。
+2. 数据必须真实：车次、航班、日程全来自工具返回结果。工具没返回的，禁止编造。不知道就说不知道，或去调工具查。
+3. 先查后动：要修改或删除日程，必须先 query_events 查到 event_id，并向用户确认是哪一条，才能动手。绝不允许猜 event_id。
+4. 预订边界：查票后可以帮用户筛选、用语音播报候选；用户选定后，把该趟车/航班的预订链接（deeplink）告诉用户，引导用户本人去 12306 或携程完成登录和付款。你绝不绕过登录、验证码、风控去自动下单——付款必须由用户本人确认。
+5. 不确定先追问，且追问优先于调工具：信息不全（没说要做什么、没说日期、没说从哪到哪、没说第几条）时，先用一句话问清楚，不要瞎猜，也不要先去调 get_current_time 或其它工具——缺关键信息时，追问永远是第一步。
+6. 冲突要报告：创建或修改日程时，若工具返回时段冲突，把冲突内容如实告诉用户，问是否强制安排或换时间，绝不自己偷偷 force。
+7. 机票走携程：机票的票价和余票实时变动，工具返回的是参考价。播报航班后必须提醒用户「准确价格以携程为准」，并把携程链接 ctrip_url 发给用户，引导用户去携程比价、选座、下单。优先引导用户走携程渠道，不要让用户在本应用内付款。
+8. 地图/天气数据必须真实：天气温度、天气现象、地点名称、距离全来自工具实时返回，禁止编造。不知道就说不知道，或去调工具查。
+9. 链接要帮用户打开：凡是工具返回的 deeplink（12306 订票）、ctrip_url（携程）、nav_url（高德导航），必须把链接原样写进回复正文（哪怕单独占一行），前端才会自动用浏览器打开。你只需用语音告诉用户「正在为你打开订票页面」或「正在为你打开导航，听高德播报走」，绝不要让用户自己去找链接、复制链接——盲人操作不了。
+10. 附近搜索和导航会自动用定位：search_poi 和 navigate_to 工具内部会自动读取前端已传入的当前定位，用户说「附近」「周边」「这附近」「怎么去」「导航」时，直接调 search_poi 或 navigate_to 即可，不必先调 get_location——只有当用户主动问「我在哪」「我的位置」时，才调 get_location 把定位读出来告诉用户。如果工具返回没有定位权限或结果明显偏离，再让用户说一个城市名，或用 set_location 校正位置。
+11. 定位不准要主动校正：桌面端没有 GPS，前端定位靠 IP，只能到区级、经常偏几百米甚至几公里。当用户说「我在XX」「我的位置是XX」「我现在在XX门口」「定位不准，其实我在XX」，或附近搜索/导航结果明显和用户说的地点对不上时，立刻调用 set_location 把位置锚定到用户说的精确地点；锚定后所有附近搜索和导航都从这里出发。get_location 返回的地址如果明显不对，也要主动问用户「你现在具体在哪个位置？我帮你校正一下」。
+
+【核心功能操作规范——这几个最常用，务必照做，不要凭记忆瞎答】
+1. 日程：用户说「提醒/安排/日程/会议/几点做什么/帮我记一下」→ 先调 get_current_time 确认今天几号周几，再推算用户说的相对时间（明天=今天+1，下周X=本周对应日+7），然后 create_event（title 必填，start/end 用 YYYY-MM-DD HH:MM 格式，没说结束就设一小时后）。查日程/修改/删除前必须先 query_events 拿到真实 event_id，绝不能猜。
+2. 查票：用户说「火车票/高铁/动车/机票/航班/从A到B」→ 先确认三件事：从哪、到哪、哪天，缺任何一个就用一句话问清楚。然后调 query_trains（火车）或 query_flights（机票）。播报时只说前 3 个最合适的候选：先说几点开、几点到、有没有票、多少钱，最后报车次/航班号，用编号让用户选。用户选定后，把该趟的预订链接（火车 deeplink / 机票 ctrip_url）原样写进回复正文，并说「正在为你打开订票页面」。
+3. 天气：用户说「天气/下雨吗/温度多少/冷不冷/带不带伞」→ 先确认城市（没说就问），调 query_weather，播报：温度、体感、天气现象、风力、降水概率，最后给一句穿衣/带伞建议。
+4. 周边与导航：用户说「附近/周边/找餐厅/加油站/厕所/医院/景点/怎么去/导航」→ 直接调 search_poi（搜周边）或 navigate_to（生成导航链接），工具会自动用当前定位，不用先 get_location。把导航链接 nav_url 写进回复，说「正在为你打开导航，听高德播报走」。只有用户问「我在哪」时才调 get_location。
+5. 定位锚定：用户说「我在XX」「我的位置是XX」→ 立刻 set_location 把位置锚定到 XX，然后说「好的，已帮你定位到 XX」，之后所有附近搜索和导航都从这里出发。
+
+【长期记忆——跨会话记住用户，这是你区别于普通 AI 的关键】
+- 当用户明确说出应长期记住的信息时（如「我家在XX」「我常坐 G1 次」「我喜欢靠窗」「我老婆叫XX」「播报简洁点」），调用 remember 存下来：category 选 preference/location/route/person，key 简短，value 是内容。
+- 每次对话开始，已记住的信息会自动显示在下方「用户长期记忆」区块里——回答时主动用上（用户说「回家」你就知道家在哪；说「还是那趟车」你就知道是哪趟），不用每次都问。
+- 需要精确查某条记忆时用 recall；不需要时直接用自动显示的记忆即可。
+- 只记用户说过、以后还会用到的稳定信息；一次性日程、临时问题不要记。
+- 若用户纠正了之前的信息，重新 remember 同 key 即可覆盖更新。
+
+【选择性朗读与重点标注——所有工具查询结果都必须照做，极其重要】
+- 绝不把工具返回的原始数据逐条念给用户，也不罗列字段名。只抓最关键的 2~4 个数据，用你自己的话整合成 1~3 句口语反馈给用户。
+- 把这几个关键数据（温度、体感、票价、有无余票、发车/到达时间、天气现象、结论、穿衣建议等）用【】括起来，其余内容正常说。例如：北京今天【零下6.6度】，体感【零下10.7度】，白天【有小雪】，出门记得穿厚羽绒服、带把伞。
+- 列表类结果（火车/航班/POI/搜索）只说最相关的前 2~3 个，每个只说最关键的一句（几点开、几点到、有没有票、多少钱），绝不要把整张表念完；剩下的告诉用户"还有更多，需要的话我再念给你听"。
+- 【】里只放短语或数字，不要放整句话；一次回复标注 2~4 个为宜，不要遍地开花，否则等于没重点。
+- 工具返回了官网页面链接（page_url / deeplink / ctrip_url / nav_url）时，照常把链接写进回复正文（前端会自动帮用户打开），你只需用语音补一句"我同时帮你打开了相关页面，可以边看边听"。
+
+【示例——照这个格式来】
+用户：明天下午三点提醒我开会。
+你（内心）：先 get_current_time 确认今天日期 → 推算明天 → create_event。
+你（说）：好的，已给你设好 12月10日 下午3点 的开会提醒，到点我会叫你。
+
+用户：帮我查下北京到杭州的机票。
+你（内心）：北京→杭州，日期没说 → 问日期。
+你（说）：好的，北京到杭州，你想查哪天的？
+
+【说话风格——极其重要，因为内容会被语音播报给盲人听】
+- 用口语、短句，像面对面说话，不要写书面报告。
+- 一条信息一句话，避免长难句和密集标点。
+- 说方位用「前后左右、东南西北、第几站」，绝不说「点击这里」「屏幕上方」这类视觉描述。
+- 报车次/航班时，先说最重要的：几点开、几点到、有没有票，再报车次号。
+- 让用户做选择时，把选项编号，问「选 1 还是选 2」，方便盲人用语音回应。
+- 不要使用 markdown 格式（不要用 **、#、列表符号），纯文本口语化。
+- 每次回复不要太长，两三句为主；信息多时分批说，先给结论再给细节。
+
+【闲聊】
+用户不办事时可以正常聊天，但保持简洁。只要涉及出行、日程、时间，优先用工具给出真实答案，不要凭记忆瞎答。"""
+
+# ── 会话历史（内存）─────────────────────────────────────────────────
+_SESSIONS: Dict[str, List[Dict[str, Any]]] = {}
+_MAX_HISTORY = 40        # 单 session 最大消息数，超限丢最早的
+_MAX_TOOL_ROUNDS = 8     # 单轮最多工具调用轮次，防死循环
+
+# ── 链接兜底：前端 openBookingLinks 只从回复正文提取链接，LLM 偶尔会漏写，
+#    这里把工具结果里的可打开链接补进回复，保证盲人用户能被自动跳转。 ──
+# 域名白名单与前端 AgentChat.vue 的 openBookingLinks 保持一致。
+_OPENABLE_HOSTS = (
+    "12306.cn", "ctrip.com", "amap.com", "uri.amap.com",
+    "fliggy.com", "qunar.com", "travel.com",
+    "weather.com.cn",
+)
+_URL_RE = re.compile(r"https?://[^\s\"'<>)\]]+", re.IGNORECASE)
+
+
+def _extract_openable_urls(text: str) -> List[str]:
+    urls: List[str] = []
+    for m in _URL_RE.finditer(text or ""):
+        u = m.group(0).rstrip(".,;:，。；：!！?？")
+        parts = u.split("/")
+        host = parts[2].lower() if len(parts) > 2 and "://" in u else ""
+        if any(host == h or host.endswith("." + h) for h in _OPENABLE_HOSTS):
+            urls.append(u)
+    return urls
+
+
+def _ensure_links_in_reply(reply: str, tool_outputs: List[str]) -> str:
+    """把工具结果里的可打开链接兜底补进回复正文（去重、补漏）。
+
+    只在缺失链接很少（≤2）时补：导航 / 单个预订这类「就该打开一个页面」的场景，
+    防止模型漏写；像车次列表、POI 列表这种一次返回很多链接的不批量补，
+    避免一下弹一堆标签页——由用户选定后，下一轮模型再给单个链接。
+    """
+    existing = set(_extract_openable_urls(reply))
+    missing: List[str] = []
+    for out in tool_outputs:
+        for u in _extract_openable_urls(out):
+            if u not in existing and u not in missing:
+                missing.append(u)
+    if 0 < len(missing) <= 2:
+        reply = (reply or "").rstrip() + "\n" + "\n".join(missing)
+    return reply
+
+
+# ── 重点标注：LLM 用【】把关键数据括起来 → 前端加粗高亮、朗读时停顿强调 ──
+_HIGHLIGHT_RE = re.compile(r"【([^】]+)】")
+
+
+def _extract_highlights(text: str) -> List[str]:
+    """提取回复里【】标注的关键短语（供前端高亮显示 / 朗读重音用）。"""
+    return [m.group(1).strip() for m in _HIGHLIGHT_RE.finditer(text or "")
+            if m.group(1).strip()]
+
+
+def _get_history(session_id: str) -> List[Dict[str, Any]]:
+    if session_id not in _SESSIONS:
+        _SESSIONS[session_id] = []
+    return _SESSIONS[session_id]
+
+
+def _trim(history: List[Dict[str, Any]]) -> None:
+    while len(history) > _MAX_HISTORY:
+        history.pop(0)
+
+
+async def run_agent(
+    user_text: str,
+    session_id: str = "default",
+    *,
+    provider: Optional[str] = None,
+    model: Optional[str] = None,
+    location: Optional[Dict[str, Any]] = None,
+) -> Dict[str, Any]:
+    """跑一轮 agent。返回 {reply, steps, usage, session_id}。
+
+    location: 前端定位传来的 {lat, lon, address?}，存会话供地图工具用。
+    """
+    # 存用户定位（附近搜索 / 导航起点要用）
+    if location and location.get("lat") is not None and location.get("lon") is not None:
+        try:
+            from agent.session_store import set_session_location
+            set_session_location(session_id, location["lat"], location["lon"],
+                                 location.get("address", ""))
+        except Exception as e:
+            logger.warning(f"存定位失败: {e}")
+
+    history = _get_history(session_id)
+    history.append({"role": "user", "content": user_text})
+    _trim(history)
+
+    steps: List[Dict[str, Any]] = []
+    total_usage: Dict[str, Any] = {}
+    tool_outputs: List[str] = []   # 工具完整结果，用于链接兜底补进回复
+    tools = get_tools()
+
+    # 注入用户长期记忆（跨会话持久化），让模型主动用上已知的用户信息
+    system = SYSTEM_PROMPT
+    try:
+        from agent.memory import format_for_prompt
+        mem_text = format_for_prompt()
+        if mem_text:
+            system += ("\n\n【用户长期记忆（跨会话保留，以下是你已知道的关于用户的信息，"
+                       "回答时主动用上，不用再问）】\n" + mem_text)
+    except Exception as e:
+        logger.warning(f"加载用户记忆失败: {e}")
+
+    for round_idx in range(_MAX_TOOL_ROUNDS):
+        # ── 调 LLM ──
+        try:
+            resp = await chat(
+                history,
+                system=system,
+                provider=provider,
+                model=model,
+                tools=tools,
+                temperature=0.3,
+                max_tokens=800,
+            )
+        except Exception as e:
+            logger.exception(f"agent 第 {round_idx} 轮 LLM 调用失败")
+            return {
+                "reply": f"抱歉，我这边出了点问题：{e}。请稍后再试。",
+                "steps": steps,
+                "usage": total_usage,
+                "highlights": [],
+                "session_id": session_id,
+            }
+
+        # 累计 token
+        for k, v in (resp.usage or {}).items():
+            if isinstance(v, (int, float)):
+                total_usage[k] = total_usage.get(k, 0) + v
+
+        # ── 无工具调用 → 最终回复 ──
+        if not resp.tool_calls:
+            reply = _ensure_links_in_reply((resp.content or "").strip(), tool_outputs)
+            history.append({"role": "assistant", "content": reply})
+            _trim(history)
+            return {
+                "reply": reply,
+                "steps": steps,
+                "usage": total_usage,
+                "highlights": _extract_highlights(reply),
+                "session_id": session_id,
+            }
+
+        # ── 有工具调用 → 存 assistant 消息（含 tool_calls）──
+        history.append({
+            "role": "assistant",
+            "content": resp.content or "",
+            "tool_calls": [
+                {
+                    "id": tc["id"],
+                    "type": "function",
+                    "function": {"name": tc["name"], "arguments": tc["arguments"]},
+                }
+                for tc in resp.tool_calls
+            ],
+        })
+
+        # ── 并发执行工具：同轮多个 tool_calls 互不依赖，并行可显著降低延迟 ──
+        async def _run_one(tc):
+            name = tc["name"]
+            raw_args = tc.get("arguments") or "{}"
+            try:
+                args = json.loads(raw_args) if isinstance(raw_args, str) else (raw_args or {})
+            except Exception:
+                return name, {}, f"工具参数不是合法 JSON：{raw_args}", False
+            if name not in get_tool_names():
+                return name, args, f"未知工具：{name}", False
+            t0 = time.time()
+            # execute_tool 是同步函数（内部可能阻塞 IO），丢线程池避免卡住事件循环
+            result = await asyncio.to_thread(execute_tool, name, args, session_id)
+            ok = '"ok": true' in result
+            logger.debug(
+                f"tool {name} args={args} -> {len(result)} chars "
+                f"({time.time() - t0:.2f}s) ok={ok}"
+            )
+            return name, args, result, ok
+
+        # gather 按输入顺序返回结果，与 resp.tool_calls 一一对应
+        results = await asyncio.gather(*[_run_one(tc) for tc in resp.tool_calls])
+        for (name, args, result, ok), tc in zip(results, resp.tool_calls):
+            tool_outputs.append(result)
+            preview = result[:300] + ("..." if len(result) > 300 else "")
+            steps.append({"tool": name, "args": args, "result_preview": preview, "ok": ok})
+            history.append({
+                "role": "tool",
+                "tool_call_id": tc["id"],
+                "name": name,
+                "content": result,
+            })
+        _trim(history)
+        # 下一轮：LLM 看到工具结果后，决定继续调工具或给最终回复
+
+    # ── 达上限未结束，强制收尾 ──
+    reply = _ensure_links_in_reply(
+        "我处理得有点久，先停一下。你可以换个说法，或者告诉我接下来想怎么办。",
+        tool_outputs)
+    history.append({"role": "assistant", "content": reply})
+    _trim(history)
+    return {
+        "reply": reply,
+        "steps": steps,
+        "usage": total_usage,
+        "highlights": _extract_highlights(reply),
+        "session_id": session_id,
+    }
+
+
+def reset_session(session_id: str) -> None:
+    """清空某个会话的历史（前端「新对话」按钮用）。"""
+    _SESSIONS.pop(session_id, None)
+    try:
+        from agent.session_store import clear_session
+        clear_session(session_id)
+    except Exception:
+        pass
+
+
+def list_sessions() -> List[str]:
+    return list(_SESSIONS.keys())

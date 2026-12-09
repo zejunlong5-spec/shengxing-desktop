@@ -1,0 +1,29 @@
+# 预览打包配置：只输出 win-unpacked 到稳定目录，不生成安装包
+appId: com.timeplay.voicecalendar
+productName: 声行
+copyright: Copyright © 2025 TimePlay
+directories:
+  output: "D:/timeplay/build/preview"
+  buildResources: build
+files:
+  - dist/**/*
+  - electron/**/*
+  - "!**/node_modules/*/{test,__tests__,tests,powered-test,example,examples}/**"
+  - "!**/*.{iml,o,hprof,orig,pyc,pyo,rbc,swp,csproj,sln,xproj}"
+extraMetadata:
+  main: electron/main.cjs
+asar: true
+# 把后端 calendar_backend 拷到 resources/calendar_backend，打包版才能找到 python 解释器与后端代码
+extraResources:
+  - from: ../calendar_backend
+    to: calendar_backend
+    filter:
+      - "**/*"
+      - "!**/.venv_broken_backup/**"
+      - "!**/__pycache__/**"
+      - "!**/*.pyc"
+win:
+  target:
+    - target: dir
+      arch: [x64]
+  icon: ../assets/app-icon.ico

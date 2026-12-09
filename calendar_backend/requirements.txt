@@ -8,13 +8,19 @@ sse-starlette
 # 语音识别（默认本地离线，无需云服务）
 vosk
 pydub                  # 音频预校验/转码
+faster-whisper         # 本地高精度 ASR（默认后端，ASR_BACKEND=whisper；模型放 models/faster-whisper-small）
+pywebrtc-audio         # WebRTC 音频前端处理（NS/AGC，AUDIO_PREPROCESS=1 开启）
+zhconv                 # whisper 输出繁体→简体归一化
 # 系统依赖（需单独安装）：ffmpeg
 # 可选：阿里云在线识别，需额外执行
 #   pip install alibabacloud-nls-python-sdk aliyun-python-sdk-core
 # 并在 .env 中设置 ASR_BACKEND=aliyun 及对应密钥
+# 回退：whisper 加载/识别失败时自动回退 vosk；设 ASR_BACKEND=vosk 可强制用旧版
 
 # NLP 解析
 anthropic              # LLM 主路径（需 ANTHROPIC_API_KEY 环境变量）
+openai>=1.40           # Agent LLM 调用层（智谱/DeepSeek 均走 OpenAI 兼容协议）
+python-dotenv          # .env 加载（main.py / agent 自测均依赖）
 dateparser             # 时间解析 fallback
 borax                  # 节日解析 fallback
 

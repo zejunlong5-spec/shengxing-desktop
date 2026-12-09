@@ -52,7 +52,7 @@
                 size="small"
                 type="info"
               >
-                {{ event.category }}
+                {{ catLabel(event.category) }}
               </el-tag>
             </div>
             <el-icon v-if="event.reminder" class="reminder-icon" title="已开启提醒">
@@ -97,9 +97,6 @@
 
       <div v-else-if="store.dayEvents.length === 0" class="list-empty">
         <p>当天暂无事件</p>
-        <el-button text type="primary" @click="store.openCreateForm(store.selectedDate)">
-          点击添加
-        </el-button>
       </div>
 
       <TransitionGroup v-else name="list" tag="div" class="event-cards">
@@ -118,7 +115,7 @@
                 size="small"
                 type="info"
               >
-                {{ event.category }}
+                {{ catLabel(event.category) }}
               </el-tag>
             </div>
             <el-icon v-if="event.reminder" class="reminder-icon" title="已开启提醒">
@@ -147,6 +144,7 @@ import { Plus, Delete, Bell, Loading, Close } from '@element-plus/icons-vue'
 import { ElMessage } from 'element-plus'
 import { useCalendarStore } from '@/stores/calendar'
 import SearchBox from '@/components/SearchBox.vue'
+import { catLabel } from '@/config/categories'
 import dayjs from 'dayjs'
 
 const store = useCalendarStore()
@@ -275,5 +273,25 @@ async function handleDelete(id) {
 .list-leave-to {
   opacity: 0;
   transform: translateX(20px);
+}
+
+/* 手机：事件卡片紧凑排版，避免横向溢出 */
+@media (max-width: 480px) {
+  .event-card {
+    padding: 10px;
+  }
+  .event-main {
+    gap: 8px;
+    min-width: 0;
+  }
+  .event-date-badge {
+    min-width: 0;
+    padding: 2px 5px;
+    font-size: 11px;
+  }
+  .event-title {
+    font-size: 13px;
+    word-break: break-all;
+  }
 }
 </style>

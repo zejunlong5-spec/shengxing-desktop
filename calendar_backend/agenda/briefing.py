@@ -25,7 +25,7 @@ _SYS = """你是日程简报助手。基于给定的按天分组事件，为每�
 
 
 def _client() -> Optional[Any]:
-    key = os.environ.get("DASHSCOPE_API_KEY")
+    key = os.environ.get("QWEN_API_KEY") or os.environ.get("DASHSCOPE_API_KEY")
     if not key:
         return None
     try:

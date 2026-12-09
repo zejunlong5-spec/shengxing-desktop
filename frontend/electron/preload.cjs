@@ -1,0 +1,81 @@
+// 声行 preload：向渲染进程暴露受控的主进程能力
+const { contextBridge, ipcRenderer } = require('electron')
+
+contextBridge.exposeInMainWorld('electron', {
+  /** 在应用内打开携程航班列表子窗口（航线 + 日期预填） */
+  openCtripWindow: (payload) => ipcRenderer.invoke('open-ctrip-window', payload),
+  /** 用系统默认浏览器打开任意外链（12306/携程/高德导航等，盲人友好：无需复制链接） */
+  openExternalUrl: (url) => ipcRenderer.invoke('open-external-url', url),
+
+  // ── 桌宠「小伴」──────────────────────────────────────────────
+  /** 主窗口 → 桌宠：把语音状态（idle/listening/speaking/...）同步给形象 */
+  petSetState: (state) => ipcRenderer.send('pet:set-state', state),
+  /** 主窗口监听：桌宠被点击了，应触发语音唤醒 */
+  onPetWake: (cb) => ipcRenderer.on('pet:wake', () => cb()),
+  /** 桌宠窗口监听：收到要切换的形象状态 */
+  onSetState: (cb) => ipcRenderer.on('pet:state', (_e, state) => cb(state)),
+  /** 桌宠窗口 → 主进程：我被点击了 */
+  petClicked: () => ipcRenderer.send('pet:clicked'),
+  /** 桌宠窗口 → 主进程：拖动窗口（dx/dy 为屏幕坐标增量） */
+  petMove: (dx, dy) => ipcRenderer.send('pet:move', dx, dy),
+
+  // ── 桌宠增强：气泡 / 桌面语音流程 / 右键菜单 ─────────────────
+  /** 主窗口 → 桌宠：聊天朗读时把文本推给桌宠显示气泡 */
+  petShowBubble: (text) => ipcRenderer.send('pet:show-bubble', text),
+  /** 桌宠窗口监听：收到要显示的气泡文本 */
+  onPetBubble: (cb) => ipcRenderer.on('pet:bubble', (_e, text) => cb(text)),
+  /** 主窗口 → 桌宠：语音唤醒了，让桌宠开始录音办事（不打开聊天页） */
+  petStartVoice: () => ipcRenderer.send('pet:start-voice'),
+  /** 桌宠窗口监听：收到开始语音流程指令 */
+  onPetStartVoice: (cb) => ipcRenderer.on('pet:start-voice', () => cb()),
+  /** 桌宠 → 主窗口：右键菜单选了某项 */
+  petMenuAction: (action) => ipcRenderer.send('pet:menu-action', action),
+  /** 主窗口监听：桌宠右键菜单动作 */
+  onPetMenuAction: (cb) => ipcRenderer.on('pet:menu-action', (_e, action) => cb(action)),
+  /** 桌宠 → 主窗口：桌宠语音流程结束，恢复唤醒监听 */
+  petVoiceEnd: () => ipcRenderer.send('pet:voice-end'),
+  /** 主窗口监听：桌宠语音结束 */
+  onPetVoiceEnd: (cb) => ipcRenderer.on('pet:voice-end', () => cb()),
+  /** 桌宠 → 主窗口：请求显示并聚焦主窗口 */
+  petOpenMain: () => ipcRenderer.send('pet:open-main'),
+  /** 桌宠 → 主进程：退出整个应用 */
+  petQuit: () => ipcRenderer.send('pet:quit'),
+  /** 桌宠 → 主进程：隐藏桌宠（右键菜单「隐藏桌宠」） */
+  petHide: () => ipcRenderer.send('pet:hide'),
+  /** 桌宠窗口监听：被快捷键/托盘召唤重新显示时，打个招呼（挥挥手） */
+  onPetShown: (cb) => ipcRenderer.on('pet:shown', () => cb()),
+  /** 桌宠 → 主进程：右键菜单已显示，开始监视「点窗口外」以自动关闭 */
+  petMenuShown: () => ipcRenderer.send('pet:menu-shown'),
+  /** 桌宠 → 主进程：右键菜单已关闭，停止监视 */
+  petMenuHidden: () => ipcRenderer.send('pet:menu-hidden'),
+  /** 桌宠监听：主进程检测到点到窗口外，要求关闭右键菜单 */
+  onPetHideMenu: (cb) => ipcRenderer.on('pet:hide-menu', () => cb()),
+  /** 桌宠 → 主进程：气泡悬停看长文时把窗口向上临时加高，离开缩回（底部锚定，头像不动） */
+  petBubbleHover: (active) => ipcRenderer.send('pet:bubble-hover', !!active),
+  /** 桌宠 → 主进程：鼠标是否悬停在小伴交互区（头像/气泡/菜单）→ 切换整窗鼠标穿透（快速通道） */
+  petMouseOver: (over) => ipcRenderer.send('pet:mouse-over', !!over),
+  /** 桌宠 → 主进程：上报交互区矩形（头像/气泡/菜单），主进程全局鼠标轮询据此判定穿透（不依赖转发事件） */
+  petRects: (rects) => ipcRenderer.send('pet:rects', rects),
+  /** 桌宠 → 主进程：开始拖动窗口（拖动期间强制不穿透，防光标移出头像时拖动中断） */
+  petDragStart: () => ipcRenderer.send('pet:drag-start'),
+  /** 桌宠 → 主进程：结束拖动窗口 */
+  petDragEnd: () => ipcRenderer.send('pet:drag-end'),
+
+  // ── 唤醒（已移到桌宠窗口）：状态同步给主窗口显示 / 主窗口控制暂停恢复 ──
+  /** 桌宠 → 主窗口：唤醒状态变化 */
+  petWakeState: (state) => ipcRenderer.send('pet:wake-state', state),
+  /** 主窗口监听：桌宠唤醒状态变化 */
+  onPetWakeState: (cb) => ipcRenderer.on('pet:wake-state', (_e, s) => cb(s)),
+  /** 主窗口 → 桌宠：暂停唤醒（让麦） */
+  petWakePause: () => ipcRenderer.send('pet:wake-pause'),
+  /** 桌宠监听：暂停唤醒 */
+  onPetWakePause: (cb) => ipcRenderer.on('pet:wake-pause', () => cb()),
+  /** 主窗口 → 桌宠：恢复唤醒 */
+  petWakeResume: () => ipcRenderer.send('pet:wake-resume'),
+  /** 桌宠监听：恢复唤醒 */
+  onPetWakeResume: (cb) => ipcRenderer.on('pet:wake-resume', () => cb()),
+
+  // ── 页面感知：进入 12306 / 携程 / 高德 等服务页时主进程主动通知桌宠 ──
+  /** 桌宠窗口监听：进入某服务页（自动问候 + 进入页面模式持续听指令） */
+  onPageEntered: (cb) => ipcRenderer.on('pet:page-entered', (_e, payload) => cb(payload)),
+})

@@ -134,7 +134,8 @@ def _tick(now_fn: Callable[[], datetime] = datetime.now):
             mark_reminded(eid)                        # 先标记，防重复推送
             if _broadcast_fn:
                 _broadcast_fn({"type": "reminder", "event": ev})
-            _notify_tts(ev["title"])                  # 可选，失败不影响主流程
+            # 播报统一由前端 useSpeech 负责（edge-TTS，音色一致且与桌宠气泡联动）。
+            # 不再调用服务端 pyttsx3——它会与前端形成两条声音重叠，影响体验。
             logger.info(
                 f"提醒已触发 [{eid}] {ev['title']} "
                 f"@ {ev['event_date']} {ev['event_time']}"

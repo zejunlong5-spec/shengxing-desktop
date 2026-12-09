@@ -25,7 +25,7 @@ from voice_command import handle_command
 from utils.text_utils import DateTimeHumanizer
 from match_resolver import resolve_matches, build_speech
 from tts import synthesize, VOICES
-from config import TTS_FORMAT
+from config import TTS_FORMAT, TTS_VOICE
 from metrics import record_voice_metric
 
 router = APIRouter(prefix="/api/voice", tags=["语音"])
@@ -34,7 +34,7 @@ router = APIRouter(prefix="/api/voice", tags=["语音"])
 # ── TTS 请求模型 ──────────────────────────────────────────────────
 class SynthesizeRequest(BaseModel):
     text:  str = Field(..., min_length=1, max_length=1000, description="要合成的文本")
-    voice: str = Field("longxiaochun", description="音色名称")
+    voice: str = Field(TTS_VOICE, description="音色名称")
     rate:  float = Field(1.0, ge=0.5, le=2.0, description="语速")
 
 
@@ -485,6 +485,35 @@ def _extract_vc_params(vc: dict) -> dict:
 
 
 # ════════════════════════════════════════════════════════════════════
+#  纯 ASR 接口（语音唤醒专用）：只返回识别文本，不做 NLP、不弹提示
+# ════════════════════════════════════════════════════════════════════
+
+@router.post("/asr")
+async def voice_asr(file: UploadFile = File(...)):
+    """
+    纯语音识别（唤醒词检测专用）。
+    与 /recognize 的区别：空文本也返回 status=ok（data.text=""），
+    不触发前端全局错误提示，不跑 NLP 解析，供前端轮询唤醒使用。
+    """
+    started = time.perf_counter()
+    audio_bytes = await file.read()
+    try:
+        asr = recognize_audio(audio_bytes)
+    except Exception as e:
+        logger.error(f"ASR(wake) 失败: {e}")
+        record_voice_metric("wake_asr", success=False,
+                            latency_ms=(time.perf_counter() - started) * 1000)
+        return _ok({"text": "", "confidence": 0.0}, "识别失败")
+
+    text = (asr.text or "").strip()
+    conf = float(getattr(asr, "confidence", 0.0) or 0.0)
+    logger.info(f"ASR(wake) 识别: {text!r}  conf={conf:.2f}")
+    record_voice_metric("wake_asr", success=bool(text),
+                        latency_ms=(time.perf_counter() - started) * 1000)
+    return _ok({"text": text, "confidence": conf})
+
+
+# ════════════════════════════════════════════════════════════════════
 #  核心路由：语音识别 → 结构化参数（一次请求全搞定）
 # ════════════════════════════════════════════════════════════════════
 
@@ -545,7 +574,7 @@ async def voice_recognize(file: UploadFile = File(...)):
     structured = None
     try:
         from nlp_parser import parse_with_llm
-        pr = parse_with_llm(text)
+        pr = await parse_with_llm(text)
         structured = _from_parse_result(pr, raw_text=text)
         logger.info(f"LLM 解析: intent={structured['intent']}  "
                     f"action={structured['action']}")
@@ -741,7 +770,7 @@ async def voice_recognize_trip(file: UploadFile = File(...)):
     result = None
     try:
         from nlp_parser import parse_trip_with_llm
-        pr = parse_trip_with_llm(text)
+        pr = await parse_trip_with_llm(text)
         result = _from_trip_result(pr, raw_text=text)
         logger.info(f"Trip LLM 解析: action={result['action']}  "
                     f"from={result.get('from_station')} to={result.get('to_station')}")

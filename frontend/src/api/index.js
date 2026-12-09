@@ -1,8 +1,13 @@
 import axios from 'axios'
 import { ElMessage } from 'element-plus'
 
+// dev 走 vite 代理（/api → 127.0.0.1:8000）
+// Electron（file://）直连本地后端；浏览器/手机/平板访问时走同源 /api，由部署端反向代理到后端
+const IS_FILE = typeof window !== 'undefined' && window.location.protocol === 'file:'
+const API_BASE = import.meta.env.DEV ? '/api' : (IS_FILE ? 'http://127.0.0.1:8000/api' : '/api')
+
 const http = axios.create({
-  baseURL: '/api',
+  baseURL: API_BASE,
   timeout: 10000,
 })
 
@@ -19,6 +24,9 @@ http.interceptors.response.use(
   (err) => {
     // [Day3] 时段冲突：不弹错误 toast，交给 EventForm 弹确认
     if (err.response?.status === 409) return Promise.reject(err)
+
+    // 静默请求（如「尽力同步后端」）：本地已是真相，失败不弹全局提示，仅交给调用方
+    if (err.config?.silent) return Promise.reject(err)
 
     // 网络错误 / 后端 4xx 5xx（HTTPException detail）
     const msg =
@@ -49,15 +57,16 @@ export const getEventsByMonth = (year, month) =>
   http.get('/events', { params: { year, month } })
 
 /** 创建事件 */
-export const createEvent = (data, force = false) =>
-  http.post('/events', data, { params: force ? { force: true } : {} })
+export const createEvent = (data, force = false, silent = false) =>
+  http.post('/events', data, { params: force ? { force: true } : {}, silent })
 
 /** 修改事件 */
-export const updateEvent = (id, data, force = false) =>
-  http.put(`/events/${id}`, data, { params: force ? { force: true } : {} })
+export const updateEvent = (id, data, force = false, silent = false) =>
+  http.put(`/events/${id}`, data, { params: force ? { force: true } : {}, silent })
 
 /** 删除事件 */
-export const deleteEvent = (id) => http.delete(`/events/${id}`)
+export const deleteEvent = (id, silent = false) =>
+  http.delete(`/events/${id}`, { silent })
 
 /** 搜索事件（按关键词，可选附加日期） */
 export const searchEvents = (keyword, date) =>
@@ -105,6 +114,25 @@ export const recognizeVoice = (audioBlob) => {
   })
 }
 
+/** 纯 ASR（语音唤醒专用）：只返回识别文本，空文本不报错、不弹全局提示 */
+export const recognizeAsr = (audioBlob) => {
+  const form = new FormData()
+  form.append('file', audioBlob, 'wake.wav')
+  return http.post('/voice/asr', form, {
+    timeout: 15000,
+  })
+}
+
+/**
+ * 文本转语音（DashScope qwen3-tts，返回音频 Blob）。
+ * voice 为空时使用后端默认音色（Cherry）。
+ */
+export const synthesizeSpeech = (text, voice) =>
+  http.post('/voice/synthesize', voice ? { text, voice } : { text }, {
+    responseType: 'blob',
+    timeout: 45000,
+  })
+
 /**
  * 行程语音专用识别（Day5）。
  * 使用独立的 /recognize-trip 端点，返回扁平 trip 格式。
@@ -134,16 +162,65 @@ export const analyzeAgenda = (payload = {}) =>
 export const queryTrains = (payload = {}) =>
   http.post('/agenda/query-trains', payload, { timeout: 60000 })
 
-/** 获取有火车站的城市列表（供前端下拉框） */
-export const getTrainCities = () =>
-  http.get('/stations/cities', { params: { type: 'train' } })
+/** 获取有车站/机场的国家列表（中国置顶），供「国家」下拉 */
+export const getCountries = (type) =>
+  http.get('/stations/countries', { params: type ? { type } : {} })
 
-/** 获取某城市的所有火车站（供车站下拉框） */
-export const getStationsByCity = (city) =>
-  http.get(`/stations/by-city/${encodeURIComponent(city)}`, { params: { type: 'train' } })
+/** 获取有火车站的城市列表（可按国家过滤） */
+export const getTrainCities = (country = '') =>
+  http.get('/stations/cities', { params: { type: 'train', ...(country ? { country } : {}) } })
+
+/** 获取某城市的所有火车站（可按国家过滤，避免跨国同名城市混淆） */
+export const getStationsByCity = (city, country = '') =>
+  http.get(`/stations/by-city/${encodeURIComponent(city)}`, { params: { type: 'train', ...(country ? { country } : {}) } })
+
+/** 获取有机场的城市列表（可按国家过滤） */
+export const getAirportCities = (country = '') =>
+  http.get('/stations/cities', { params: { type: 'airport', ...(country ? { country } : {}) } })
+
+/** 获取某城市的机场列表（可按国家过滤） */
+export const getAirportsByCity = (city, country = '') =>
+  http.get(`/stations/by-city/${encodeURIComponent(city)}`, { params: { type: 'airport', ...(country ? { country } : {}) } })
+
+/** 手动刷新全国车站/机场数据（12306 + 民航局） */
+export const refreshStationData = () => http.post('/stations/refresh', null, { timeout: 180000 })
+
+/** 机票数据源是否已配置 */
+export const getFlightConfig = () => http.get('/flights/config')
+
+/** 查询航班（出发/到达机场三字码 + 日期） */
+export const searchFlightsApi = (from, to, date) =>
+  http.get('/flights/search', { params: { from, to, date } })
+
+/** 查询航班实时状态（航班号含航司二字码 + 日期，数据源飞常准） */
+export const queryFlightStatusApi = (flightNo, date) =>
+  http.get('/flights/status', { params: { flightNo, date } })
 
 // ---- 参赛成果统计 ----
 
 /** 作品介绍页实时指标（日程、语音、系统规模） */
 export const getStatsOverview = () => http.get('/stats/overview')
+
+// ---- 智能助手（LLM Agent） ----
+
+/** 跟智能助手对话。响应 data = { reply, steps, usage, session_id }
+ *  lat/lon 可选：前端定位后带上，供「附近搜索 / 导航」工具使用（盲人友好，全程语音）。 */
+export const agentChat = (message, sessionId = 'default', location = null) =>
+  http.post('/agent/chat', {
+    message,
+    session_id: sessionId,
+    ...(location ? { lat: location.lat, lon: location.lon } : {}),
+  }, { timeout: 90000 })
+
+/** 清空某个会话的对话历史 */
+export const agentReset = (sessionId = 'default') =>
+  http.post('/agent/reset', { session_id: sessionId })
+
+// ---- LLM 模型状态 / 切换 ----
+
+/** 查询当前 LLM 供应商/模型及可用列表。data = { current, model, runtime_override, available } */
+export const getLlmStatus = () => http.get('/llm/status')
+
+/** 切换 LLM 供应商（即时生效，重启后恢复 .env 默认）。provider ∈ available */
+export const switchLlm = (provider) => http.post('/llm/switch', { provider })
 

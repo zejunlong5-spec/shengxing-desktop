@@ -196,13 +196,33 @@ def get_events_by_range(start_date: str, end_date: str) -> List[Dict]:
 # ── Day4: 车站/城市表 CRUD ──────────────────────────────────────
 # ═══════════════════════════════════════════════════════════════════
 
+def _pinyin_info(text: str):
+    """返回 (首字母, 拼音排序键)。中文用 pypinyin，非中文取字符本身。"""
+    from pypinyin import lazy_pinyin, Style
+    t = (text or "").strip()
+    if not t:
+        return "#", ""
+    key = "".join(lazy_pinyin(t, style=Style.NORMAL)).lower()
+    first = t[0]
+    if "\u4e00" <= first <= "\u9fff":
+        ini = lazy_pinyin(first, style=Style.FIRST_LETTER)[0][:1].upper()
+    elif first.isalpha():
+        ini = first.upper()
+    else:
+        ini = "#"
+    if not ini or not ("A" <= ini <= "Z"):
+        ini = "#"
+    return ini, key
+
+
 def get_stations(
     station_type: Optional[str] = None,
     city: Optional[str] = None,
+    country: Optional[str] = None,
     keyword: Optional[str] = None,
 ) -> List[Dict]:
     """
-    查询车站列表，支持按类型/城市/关键词过滤。
+    查询车站列表，支持按类型/国家/城市/关键词过滤。
     供前端下拉选择 + 后端查电报码。
     """
     with get_db() as conn:
@@ -211,20 +231,31 @@ def get_stations(
         if station_type:
             sql += " AND station_type = ?"
             params.append(station_type)
+        if country:
+            sql += " AND country = ?"
+            params.append(country)
         if city:
             sql += " AND city = ?"
             params.append(city)
         if keyword:
-            sql += " AND (station_name LIKE ? OR city LIKE ?)"
-            params.extend([f"%{keyword}%", f"%{keyword}%"])
-        sql += " ORDER BY priority DESC, city, station_type, station_name"
+            sql += " AND (station_name LIKE ? OR city LIKE ? OR station_code LIKE ? OR country LIKE ?)"
+            params.extend([f"%{keyword}%", f"%{keyword}%", f"%{keyword}%", f"%{keyword}%"])
+        sql += " ORDER BY country, priority DESC, city, station_type, station_name"
         rows = conn.execute(sql, params).fetchall()
-        return [dict(r) for r in rows]
+        result = []
+        for r in rows:
+            d = dict(r)
+            d["initial"], d["pinyin"] = _pinyin_info(d.get("station_name"))
+            result.append(d)
+        # 按首字母 → 拼音排序，便于带字母索引的下拉展示
+        result.sort(key=lambda d: (d["initial"] == "#", d["initial"], d["pinyin"]))
+        return result
 
 
-def get_stations_by_city(city: str, station_type: Optional[str] = None) -> List[Dict]:
-    """查某城市的所有车站（可按类型过滤）。"""
-    return get_stations(station_type=station_type, city=city)
+def get_stations_by_city(city: str, station_type: Optional[str] = None,
+                         country: Optional[str] = None) -> List[Dict]:
+    """查某城市的所有车站（可按类型/国家过滤）。"""
+    return get_stations(station_type=station_type, city=city, country=country)
 
 
 def get_station_by_code(code: str) -> Optional[Dict]:
@@ -251,25 +282,102 @@ def get_station_by_name(name: str, city: Optional[str] = None) -> Optional[Dict]
         return dict(row) if row else None
 
 
-def get_cities(station_type: Optional[str] = None) -> List[str]:
-    """返回所有有车站的城市列表（去重排序）。"""
+def _usable_station_cond(station_type: Optional[str], alias: str = "") -> str:
+    """「可被选中」的站点过滤条件，保证下拉里不会出现选了却查不到数据的条目。
+
+    - 国家 / 城市 / 站名都非空
+    - 火车站必须有电报码（12306 查询依赖 station_code）
+    - 机场必须有 3 位 IATA 三字码（航班查询依赖三字码）
+    地铁站不强制电报码。
+    """
+    p = f"{alias}." if alias else ""
+    cond = (
+        f"{p}country IS NOT NULL AND TRIM({p}country) <> '' "
+        f"AND {p}city IS NOT NULL AND TRIM({p}city) <> '' "
+        f"AND {p}station_name IS NOT NULL AND TRIM({p}station_name) <> ''"
+    )
+    if station_type == "train":
+        cond += f" AND {p}station_code IS NOT NULL AND TRIM({p}station_code) <> ''"
+    elif station_type == "airport":
+        cond += f" AND LENGTH(TRIM({p}station_code)) = 3"
+    return cond
+
+
+def get_cities(station_type: Optional[str] = None,
+               country: Optional[str] = None) -> List[Dict]:
+    """返回有车站/机场的城市（可按国家过滤），按首字母+拼音排序，附带 initial。
+
+    只统计可用站点，避免城市下拉出现「点进去没有车站」的条目。
+    """
     with get_db() as conn:
-        sql = "SELECT DISTINCT city FROM stations"
+        sql = f"SELECT city, country, COUNT(*) AS cnt FROM stations WHERE {_usable_station_cond(station_type)}"
         params: List[Any] = []
         if station_type:
-            sql += " WHERE station_type = ?"
+            sql += " AND station_type = ?"
             params.append(station_type)
-        sql += " ORDER BY priority DESC, city"
+        if country:
+            sql += " AND country = ?"
+            params.append(country)
+        sql += " GROUP BY city, country"
         rows = conn.execute(sql, params).fetchall()
-        return [r["city"] for r in rows]
+
+    seen = {}
+    for r in rows:
+        name = r["city"]
+        if name and name not in seen:
+            ini, py = _pinyin_info(name)
+            seen[name] = {"name": name, "country": r["country"],
+                          "count": r["cnt"], "initial": ini, "pinyin": py}
+    result = list(seen.values())
+    result.sort(key=lambda d: (d["initial"] == "#", d["initial"], d["pinyin"]))
+    return result
+
+
+def get_countries(station_type: Optional[str] = None) -> List[Dict]:
+    """返回有车站/机场的国家列表（含可用站点数），中国排第一，其余按拼音排序。
+
+    只有「至少含一个可用站点」的国家才会出现在下拉里，
+    避免出现选了却没有车站/机场可选的国家。
+    """
+    with get_db() as conn:
+        sql = f"SELECT country, COUNT(*) AS cnt FROM stations WHERE {_usable_station_cond(station_type)}"
+        params: List[Any] = []
+        if station_type:
+            sql += " AND station_type = ?"
+            params.append(station_type)
+        sql += " GROUP BY country"
+        rows = conn.execute(sql, params).fetchall()
+
+    result = []
+    for r in rows:
+        name = r["country"]
+        ini, py = _pinyin_info(name)
+        result.append({"name": name, "count": r["cnt"], "initial": ini, "pinyin": py})
+    # 中国置顶，其余按首字母/拼音
+    result.sort(key=lambda d: (d["name"] != "中国", d["initial"] == "#", d["initial"], d["pinyin"]))
+    return result
 
 
 _STATIONS_SNAPSHOT = os.path.join(os.path.dirname(__file__), "stations_snapshot.json")
 
-def _parse_station_entries(raw_text: str) -> List[tuple]:
-    """解析 12306 station_name.js 的原始文本，返回 [(city, name, code, priority), ...]"""
-    import re
+def _normalize_city(name: str) -> str:
+    """无城市字段时的兜底：去掉末尾的“站/南/北/西/东”等修饰。"""
+    city = name.strip()
+    for suf in ("站", "南", "北", "西", "东"):
+        if city.endswith(suf) and len(city) > len(suf) + 1:
+            city = city[: -len(suf)]
+            break
+    return city[:12]
 
+
+def _parse_station_entries(raw_text: str) -> List[tuple]:
+    """解析 12306 station_name.js 的原始文本，返回 [(city, name, code, priority), ...]
+
+    12306 每行格式（以 | 分隔）：
+        0 简拼  1 站名  2 电报码  3 拼音  4 简拼  5 序号  6 拼音序  7 城市名 ...
+    第 8 列（索引 7）就是所属城市，例如“北京北”的该列是“北京”。
+    以前没用这一列、改用站名截取，导致出现“一面坡”之类的假城市。
+    """
     _CITY_PREFIX = [
         "北京", "上海", "广州", "深圳", "杭州", "南京", "成都", "重庆",
         "武汉", "长沙", "西安", "天津", "郑州", "济南", "青岛", "合肥",
@@ -294,13 +402,10 @@ def _parse_station_entries(raw_text: str) -> List[tuple]:
             continue
         seen.add(code)
 
-        city = name.rstrip("站南北西东")
-        for cn in _CITY_PREFIX:
-            if name.startswith(cn):
-                city = cn
-                break
-        if len(city) > 10:
-            city = city[:8]
+        # 城市优先取 12306 自带的第 8 列，缺失时才用站名兜底
+        city = parts[7].strip() if len(parts) >= 8 else ""
+        if not city:
+            city = _normalize_city(name)
 
         priority = _MAJOR.get(city, 0)
         results.append((city, name, code, priority))
@@ -365,92 +470,479 @@ def _fetch_12306_stations() -> List[tuple]:
     return []
 
 
-def seed_stations():
-    """
-    初始化车站表（幂等）。
+_AIRPORTS_SNAPSHOT = os.path.join(os.path.dirname(__file__), "airports_snapshot.json")
 
-    数据来源（按优先级）：
-      1. 12306 官方 station_name.js（全量 3000+ 火车站）
-      2. metro.py _METRO_DATA（4城地铁站）
-      3. travel.py STATION_MAP 补充
+# 民航局「民用航空预先飞行计划管理系统」机场库（官方中文全称/三字码）
+_CAAC_API = "https://pre-flight.cn/WebHome/GetAirportShow"
+_CAAC_HEADERS = {
+    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/120.0.0.0",
+    "Referer": "https://pre-flight.cn/WebHome/AirportInfoShow",
+    "X-Requested-With": "XMLHttpRequest",
+}
 
-    已有数据（count > 100）则跳过。删库后可强制重刷。
+# 已关闭/停用的机场（民航局库可能仍有滞后记录，按代码永久排除）
+_AIRPORT_EXCLUDE_CODES = {"HET"}  # 呼和浩特白塔国际机场，已关闭
+
+_AIRPORT_MAJOR = {
+    "北京": 100, "上海": 99, "广州": 98, "深圳": 97, "成都": 96, "重庆": 95,
+    "杭州": 94, "西安": 93, "昆明": 92, "南京": 91, "武汉": 90, "长沙": 89,
+    "郑州": 88, "青岛": 87, "厦门": 86, "天津": 85, "乌鲁木齐": 84, "哈尔滨": 83,
+    "沈阳": 82, "大连": 81, "海口": 80, "三亚": 79, "贵阳": 78, "福州": 77,
+    "济南": 76, "南宁": 75, "兰州": 74, "太原": 73, "南昌": 72, "合肥": 71,
+    "宁波": 70, "珠海": 69, "拉萨": 68, "呼和浩特": 67, "银川": 66, "西宁": 65,
+    "石家庄": 64, "长春": 63, "温州": 62, "无锡": 61, "桂林": 60, "台北": 59,
+    "香港": 58, "澳门": 57,
+}
+
+
+def _save_snapshot(path: str, rows: List[tuple]) -> None:
+    import json as _json
+    try:
+        with open(path, "w", encoding="utf-8") as f:
+            _json.dump(rows, f, ensure_ascii=False)
+    except Exception as e:
+        logger.warning(f"Failed to save snapshot {path}: {e}")
+
+
+def _load_snapshot(path: str) -> List[tuple]:
+    import json as _json
+    try:
+        if os.path.exists(path):
+            with open(path, "r", encoding="utf-8") as f:
+                data = _json.load(f)
+            return [tuple(item) for item in data]
+    except Exception as e:
+        logger.warning(f"Failed to load snapshot {path}: {e}")
+    return []
+
+
+# ── 国家 → 中文名映射（ISO 3166-1 alpha-2）──
+# 中国（含港澳台）在分组时统一归入「中国」；其余国家用中文常用名，未命中则回退到代码本身。
+_CHINA_ISO = {"CN", "HK", "MO", "TW"}
+_COUNTRY_NAMES_ZH = {
+    "AE": "阿联酋", "AF": "阿富汗", "AG": "安提瓜和巴布达", "AI": "安圭拉",
+    "AL": "阿尔巴尼亚", "AM": "亚美尼亚", "AO": "安哥拉", "AR": "阿根廷",
+    "AS": "美属萨摩亚", "AT": "奥地利", "AU": "澳大利亚", "AW": "阿鲁巴",
+    "AZ": "阿塞拜疆", "BA": "波黑", "BB": "巴巴多斯", "BD": "孟加拉国",
+    "BE": "比利时", "BF": "布基纳法索", "BG": "保加利亚", "BH": "巴林",
+    "BI": "布隆迪", "BJ": "贝宁", "BL": "圣巴泰勒米", "BM": "百慕大",
+    "BN": "文莱", "BO": "玻利维亚", "BQ": "荷兰加勒比区", "BR": "巴西",
+    "BS": "巴哈马", "BT": "不丹", "BW": "博茨瓦纳", "BY": "白俄罗斯",
+    "BZ": "伯利兹", "CA": "加拿大", "CC": "科科斯群岛", "CD": "刚果(金)",
+    "CF": "中非", "CG": "刚果(布)", "CH": "瑞士", "CI": "科特迪瓦",
+    "CK": "库克群岛", "CL": "智利", "CM": "喀麦隆", "CN": "中国",
+    "CO": "哥伦比亚", "CR": "哥斯达黎加", "CU": "古巴", "CV": "佛得角",
+    "CW": "库拉索", "CX": "圣诞岛", "CY": "塞浦路斯", "CZ": "捷克",
+    "DE": "德国", "DJ": "吉布提", "DK": "丹麦", "DM": "多米尼克",
+    "DO": "多米尼加", "DZ": "阿尔及利亚", "EC": "厄瓜多尔", "EE": "爱沙尼亚",
+    "EG": "埃及", "EH": "西撒哈拉", "ER": "厄立特里亚", "ES": "西班牙",
+    "ET": "埃塞俄比亚", "FI": "芬兰", "FJ": "斐济", "FK": "福克兰群岛",
+    "FM": "密克罗尼西亚", "FO": "法罗群岛", "FR": "法国", "GA": "加蓬",
+    "GB": "英国", "GD": "格林纳达", "GE": "格鲁吉亚", "GF": "法属圭亚那",
+    "GG": "根西", "GH": "加纳", "GI": "直布罗陀", "GL": "格陵兰",
+    "GM": "冈比亚", "GN": "几内亚", "GP": "瓜德罗普", "GQ": "赤道几内亚",
+    "GR": "希腊", "GT": "危地马拉", "GU": "关岛", "GW": "几内亚比绍",
+    "GY": "圭亚那", "HK": "中国香港", "HN": "洪都拉斯", "HR": "克罗地亚",
+    "HT": "海地", "HU": "匈牙利", "ID": "印度尼西亚", "IE": "爱尔兰",
+    "IL": "以色列", "IM": "马恩岛", "IN": "印度", "IQ": "伊拉克",
+    "IR": "伊朗", "IS": "冰岛", "IT": "意大利", "JE": "泽西",
+    "JM": "牙买加", "JO": "约旦", "JP": "日本", "KE": "肯尼亚",
+    "KG": "吉尔吉斯斯坦", "KH": "柬埔寨", "KI": "基里巴斯", "KM": "科摩罗",
+    "KN": "圣基茨和尼维斯", "KP": "朝鲜", "KR": "韩国", "KW": "科威特",
+    "KY": "开曼群岛", "KZ": "哈萨克斯坦", "LA": "老挝", "LB": "黎巴嫩",
+    "LC": "圣卢西亚", "LK": "斯里兰卡", "LR": "利比里亚", "LS": "莱索托",
+    "LT": "立陶宛", "LU": "卢森堡", "LV": "拉脱维亚", "LY": "利比亚",
+    "MA": "摩洛哥", "MD": "摩尔多瓦", "ME": "黑山", "MF": "圣马丁",
+    "MG": "马达加斯加", "MH": "马绍尔群岛", "MK": "北马其顿", "ML": "马里",
+    "MM": "缅甸", "MN": "蒙古", "MO": "中国澳门", "MP": "北马里亚纳群岛",
+    "MQ": "马提尼克", "MR": "毛里塔尼亚", "MS": "蒙特塞拉特", "MT": "马耳他",
+    "MU": "毛里求斯", "MV": "马尔代夫", "MW": "马拉维", "MX": "墨西哥",
+    "MY": "马来西亚", "MZ": "莫桑比克", "NA": "纳米比亚", "NC": "新喀里多尼亚",
+    "NE": "尼日尔", "NF": "诺福克岛", "NG": "尼日利亚", "NI": "尼加拉瓜",
+    "NL": "荷兰", "NO": "挪威", "NP": "尼泊尔", "NR": "瑙鲁",
+    "NU": "纽埃", "NZ": "新西兰", "OM": "阿曼", "PA": "巴拿马",
+    "PE": "秘鲁", "PF": "法属波利尼西亚", "PG": "巴布亚新几内亚", "PH": "菲律宾",
+    "PK": "巴基斯坦", "PL": "波兰", "PM": "圣皮埃尔和密克隆", "PR": "波多黎各",
+    "PT": "葡萄牙", "PW": "帕劳", "PY": "巴拉圭", "QA": "卡塔尔",
+    "RE": "留尼汪", "RO": "罗马尼亚", "RS": "塞尔维亚", "RU": "俄罗斯",
+    "RW": "卢旺达", "SA": "沙特阿拉伯", "SB": "所罗门群岛", "SC": "塞舌尔",
+    "SD": "苏丹", "SE": "瑞典", "SG": "新加坡", "SH": "圣赫勒拿",
+    "SI": "斯洛文尼亚", "SK": "斯洛伐克", "SL": "塞拉利昂", "SN": "塞内加尔",
+    "SO": "索马里", "SR": "苏里南", "SS": "南苏丹", "ST": "圣多美和普林西比",
+    "SV": "萨尔瓦多", "SX": "荷属圣马丁", "SY": "叙利亚", "SZ": "斯威士兰",
+    "TC": "特克斯和凯科斯群岛", "TD": "乍得", "TG": "多哥", "TH": "泰国",
+    "TJ": "塔吉克斯坦", "TL": "东帝汶", "TM": "土库曼斯坦", "TN": "突尼斯",
+    "TO": "汤加", "TR": "土耳其", "TT": "特立尼达和多巴哥", "TV": "图瓦卢",
+    "TW": "中国台湾", "TZ": "坦桑尼亚", "UG": "乌干达", "UM": "美国本土外小岛屿",
+    "US": "美国", "UY": "乌拉圭", "UZ": "乌兹别克斯坦", "VC": "圣文森特和格林纳丁斯",
+    "VE": "委内瑞拉", "VG": "英属维尔京群岛", "VI": "美属维尔京群岛", "VN": "越南",
+    "VU": "瓦努阿图", "WF": "瓦利斯和富图纳", "WS": "萨摩亚", "XK": "科索沃",
+    "YE": "也门", "YT": "马约特", "ZA": "南非", "ZM": "赞比亚", "ZW": "津巴布韦",
+}
+
+
+def _iso_country_name(iso: str) -> str:
+    """ISO 国家代码 → 界面展示用国家名。中国/港澳台统一归入「中国」。"""
+    code = (iso or "").upper()
+    if not code:
+        return "其他"
+    if code in _CHINA_ISO:
+        return "中国"
+    return _COUNTRY_NAMES_ZH.get(code, code)
+
+
+# 12306 收录的境外火车站（国际联运）：电报码 → 国家。
+# 目前 12306 只含中老铁路的老挝段车站；其余全部视为中国。
+# 未来若 12306 增加其它国际联运站（如平壤、莫斯科），在此补录即可。
+_TRAIN_FOREIGN_CODES = {
+    "YTM": "老挝",   # 万象
+    "VBM": "老挝",   # 磨丁
+    "VJM": "老挝",   # 琅勃拉邦
+    "VOM": "老挝",   # 万荣
+}
+
+
+def _train_country(city: str, name: str, code: str) -> str:
+    """根据 12306 站点信息推导所属国家。"""
+    c = (code or "").upper()
+    if c in _TRAIN_FOREIGN_CODES:
+        return _TRAIN_FOREIGN_CODES[c]
+    if (city or "").startswith("老挝"):
+        return "老挝"
+    return "中国"
+
+
+def _is_china_airport(four: str) -> bool:
     """
+    ICAO 四字码判断中国机场。
+
+    中国（大陆）使用的 Z 段前缀只有 ZB/ZG/ZH/ZJ/ZL/ZP/ZS/ZU/ZW/ZY；
+    ZM（蒙古）、ZK（朝鲜）同属 Z 开头但不属于中国，必须排除。
+    另含 VHHH/VMMC（港澳）与 RC*（台湾）。
+    """
+    fc = (four or "").upper()
+    if not fc:
+        return False
+    if fc in ("VHHH", "VMMC") or fc.startswith("RC"):
+        return True
+    return fc[:2] in ("ZB", "ZG", "ZH", "ZJ", "ZL", "ZP", "ZS", "ZU", "ZW", "ZY")
+
+
+def _airport_city(name: str, short: str) -> str:
+    """从“城市/专名”简称或全称里提取城市，例如 长沙/黄花 → 长沙。"""
+    s = (short or "").strip()
+    if s:
+        if "/" in s:
+            city = s.split("/")[0].strip()
+            if city:
+                return city
+        if s.endswith("机场"):
+            s = s[:-2]
+        if s:
+            return s[:12]
+    n = (name or "").strip()
+    for suf in ("国际机场", "机场"):
+        if n.endswith(suf):
+            n = n[: -len(suf)]
+            break
+    return n[:12] if n else "其他"
+
+
+def _airport_display_name(name: str) -> str:
+    """规范化机场名：保证是“XX机场”形式，例如 红河/蒙自 → 红河蒙自机场。"""
+    n = (name or "").strip()
+    if not n:
+        return n
+    if "/" in n:
+        parts = [p.strip() for p in n.split("/") if p.strip()]
+        n = "".join(parts)
+    if not n.endswith("机场"):
+        n += "机场"
+    return n
+
+
+def _fetch_caac_airports() -> List[tuple]:
+    """拉取民航局全国机场（含港澳台），返回 [(city, name, code, priority)]。"""
+    import urllib.request
+    import urllib.parse
+    import ssl
+    import json as _json
+
+    ctx = ssl.create_default_context()
+    results, seen = [], set()
+    try:
+        page, rows, total = 1, 200, 0
+        while page <= 20:
+            body = urllib.parse.urlencode({
+                "page": page, "rows": rows, "pageSize": 0, "AllPage": 0,
+                "THREE_CODE": "", "FOUR_CODE": "",
+            }).encode()
+            req = urllib.request.Request(_CAAC_API, data=body, headers=_CAAC_HEADERS, method="POST")
+            with urllib.request.urlopen(req, timeout=30, context=ctx) as resp:
+                items = _json.loads(resp.read().decode("utf-8", "ignore"))
+            if not items:
+                break
+            total += len(items)
+            for it in items:
+                four = (it.get("FOUR_CODE") or "").strip()
+                if not _is_china_airport(four):
+                    continue
+                raw_name = (it.get("CH_NAME") or "").strip()
+                if not raw_name:
+                    continue
+                name = _airport_display_name(raw_name)
+                code = (it.get("THREE_CODE") or "").strip() or four
+                if code in seen or code in _AIRPORT_EXCLUDE_CODES or four in _AIRPORT_EXCLUDE_CODES:
+                    continue
+                seen.add(code)
+                city = _airport_city(raw_name, it.get("CH_NAME_SHORT") or "")
+                results.append((city, name, code, _AIRPORT_MAJOR.get(city, 10)))
+            if len(items) < rows:
+                break
+            page += 1
+        logger.info(f"CAAC airports: fetched {total}, china {len(results)}")
+        if results:
+            _save_snapshot(_AIRPORTS_SNAPSHOT, results)
+            return results
+    except Exception as e:
+        logger.warning(f"Failed to fetch CAAC airports: {e}")
+
+    cached = _load_snapshot(_AIRPORTS_SNAPSHOT)
+    if cached:
+        logger.info(f"Loaded {len(cached)} airports from snapshot")
+    return cached
+
+
+_GLOBAL_AIRPORTS_SNAPSHOT = os.path.join(os.path.dirname(__file__), "global_airports_snapshot.json")
+# OurAirports 开放数据：全球机场（含中大型 + 定期商业航班）。官方托管在 GitHub Pages，稳定可达。
+_OURAIRPORTS_URLS = [
+    "https://davidmegginson.github.io/ourairports-data/airports.csv",
+    "https://ourairports.com/data/airports.csv",
+]
+
+
+def _fetch_global_airports() -> List[tuple]:
+    """
+    拉取全球机场（OurAirports 开放数据），返回 [(country, city, name, code, priority)]。
+
+    仅保留 medium_airport / large_airport 且 scheduled_service=yes 的机场（约 3000+，覆盖 200+ 国家），
+    中国（含港澳台）已由民航局 CAAC 数据覆盖且中文名更准，这里跳过以避免重复。
+    离线回退：global_airports_snapshot.json。
+    """
+    import urllib.request
+    import ssl
+    import csv
+    import io
+
+    ctx = ssl.create_default_context()
+    raw = None
+    last_err = None
+    for url in _OURAIRPORTS_URLS:
+        try:
+            req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
+            with urllib.request.urlopen(req, timeout=90, context=ctx) as resp:
+                raw = resp.read().decode("utf-8", "ignore")
+            if raw:
+                break
+        except Exception as e:
+            last_err = e
+            logger.warning(f"OurAirports fetch failed ({url}): {e}")
+
+    if raw:
+        results, seen = [], set()
+        try:
+            for row in csv.DictReader(io.StringIO(raw)):
+                if row.get("type") not in ("medium_airport", "large_airport"):
+                    continue
+                if row.get("scheduled_service") != "yes":
+                    continue
+                iso = (row.get("iso_country") or "").upper()
+                if iso in _CHINA_ISO:   # 中国由 CAAC 覆盖，跳过
+                    continue
+                name = (row.get("name") or "").strip()
+                city = (row.get("municipality") or "").strip() or name
+                if not name:
+                    continue
+                code = (row.get("iata_code") or row.get("icao_code") or row.get("ident") or "").strip()
+                if not code or code in seen:
+                    continue
+                seen.add(code)
+                country = _iso_country_name(iso)
+                priority = 20 if row.get("type") == "large_airport" else 10
+                results.append((country, city[:32], name, code, priority))
+        except Exception as e:
+            logger.warning(f"Failed to parse OurAirports CSV: {e}")
+        logger.info(f"OurAirports global airports: {len(results)} (non-China, scheduled)")
+        if results:
+            _save_snapshot(_GLOBAL_AIRPORTS_SNAPSHOT, results)
+            return results
+
+    if last_err:
+        logger.warning(f"All OurAirports sources failed, using snapshot: {last_err}")
+    cached = _load_snapshot(_GLOBAL_AIRPORTS_SNAPSHOT)
+    if cached:
+        logger.info(f"Loaded {len(cached)} global airports from snapshot")
+    return cached
+
+
+_REFRESH_INTERVAL_HOURS = 24
+
+
+def _meta_get(key: str) -> Optional[str]:
     try:
         with get_db() as conn:
-            count = conn.execute("SELECT COUNT(*) FROM stations").fetchone()[0]
-            if count > 100:
-                logger.info(f"stations table already seeded ({count} rows), skip")
-                return
+            row = conn.execute("SELECT value FROM app_meta WHERE key=?", (key,)).fetchone()
+            return row["value"] if row else None
     except Exception:
-        from db import init_db
-        init_db()
+        return None
+
+
+def _meta_set(key: str, value: str) -> None:
+    try:
+        with get_db() as conn:
+            conn.execute(
+                "INSERT INTO app_meta(key, value) VALUES (?, ?) "
+                "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                (key, value),
+            )
+    except Exception as e:
+        logger.warning(f"Failed to write meta {key}: {e}")
+
+
+def _needs_refresh() -> bool:
+    last = _meta_get("stations_refreshed_at")
+    if not last:
+        return True
+    try:
+        elapsed = datetime.now() - datetime.strptime(last, "%Y-%m-%d %H:%M:%S")
+    except Exception:
+        return True
+    return elapsed.total_seconds() >= _REFRESH_INTERVAL_HOURS * 3600
+
+
+def refresh_stations(force: bool = False) -> int:
+    """
+    重新抓取并整表重建车站/机场数据（幂等，可被手动接口调用）。
+
+    数据来源：
+      1. 12306 station_name.js —— 全国火车站/高铁站（含城市字段）
+      2. travel.STATION_MAP   —— 少量补充
+      3. 民航局机场库          —— 全国机场（含港澳台）
+      4. metro._METRO_DATA    —— 地铁站
+    """
+    if not force and not _needs_refresh():
+        return 0
 
     import json
     from agenda.travel import STATION_MAP
     from agenda.metro import _METRO_DATA
 
-    stations_to_insert: List[tuple] = []
+    # 每行 9 列：(city, station_name, station_code, station_type,
+    #            metro_lines, is_transfer, transfer_to, priority, country)
+    rows: List[tuple] = []
 
-    # ── 1. 12306 全量火车站 ──
+    # ── 1. 12306 全量火车站（推导国家：中国为主体，含中老铁路等境外站）──
     rail = _fetch_12306_stations()
     for city, name, code, priority in rail:
-        stations_to_insert.append((
-            city, name, code, "train",
-            json.dumps([]), 0, json.dumps([]), priority,
-        ))
+        country = _train_country(city, name, code)
+        rows.append((city, name, code, "train", json.dumps([]), 0, json.dumps([]), priority, country))
 
-    # ── 2. STATION_MAP 补充（12306 可能未覆盖的）──
-    existing_codes = {s[2] for s in stations_to_insert if s[2]}
-    major = {"北京": 100, "上海": 99, "广州": 98, "深圳": 97}
+    # ── 2. STATION_MAP 补充（均为中国境内）──
+    existing_codes = {r[2] for r in rows if r[2]}
     for name, (sname, scode) in STATION_MAP.items():
         if not scode or scode in existing_codes:
             continue
         city = name if len(name) <= 3 else sname[:2]
-        stations_to_insert.append((
-            city, sname, scode, "train",
-            json.dumps([]), 1, json.dumps([]), major.get(city, 5),
-        ))
+        rows.append((city, sname, scode, "train", json.dumps([]), 1, json.dumps([]),
+                     100 if city in ("北京", "上海", "广州", "深圳") else 5, "中国"))
 
-    # ── 3. 地铁站 ──
+    # ── 3a. 中国机场（民航局 CAAC，含港澳台，中文名最准）──
+    airports = _fetch_caac_airports()
+    for city, name, code, priority in airports:
+        rows.append((city, name, code, "airport", json.dumps([]), 0, json.dumps([]), priority, "中国"))
+
+    # ── 3b. 全球机场（OurAirports，按国家分组，已自动排除中国）──
+    global_airports = _fetch_global_airports()
+    for country, city, name, code, priority in global_airports:
+        # 避免与中国机场三字码撞码（理论上不会，中国已跳过；保险去重）
+        if code in existing_codes:
+            continue
+        rows.append((city, name, code, "airport", json.dumps([]), 0, json.dumps([]), priority, country))
+
+    # ── 4. 地铁站（中国境内）──
     for city, data in _METRO_DATA.items():
-        priority = major.get(city, 50)
         for line in data["lines"]:
             line_info = {"line": line["name"], "color": line["color"]}
             for st in line["stations"]:
                 transfers = line["transfers"].get(st, [])
-                stations_to_insert.append((
-                    city, st, "", "metro",
-                    json.dumps([line_info]), 1 if transfers else 0,
-                    json.dumps(transfers), priority,
-                ))
+                rows.append((city, st, "", "metro", json.dumps([line_info]),
+                             1 if transfers else 0, json.dumps(transfers), 50, "中国"))
+
+    if not rows:
+        logger.warning("refresh_stations: 数据源均不可用，保留现有数据")
+        return 0
 
     with get_db() as conn:
+        conn.execute("DELETE FROM stations")
         conn.executemany(
             "INSERT INTO stations (city, station_name, station_code, station_type, "
-            "metro_lines, is_transfer, transfer_to, priority) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-            stations_to_insert,
+            "metro_lines, is_transfer, transfer_to, priority, country) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            rows,
         )
-    logger.info(f"stations seeded: {len(stations_to_insert)} total ({len(rail)} from 12306)")
-    return len(stations_to_insert)
+    _meta_set("stations_refreshed_at", datetime.now().strftime("%Y-%m-%d %H:%M:%S"))
+
+    counts: Dict[str, int] = {}
+    country_counts: Dict[str, int] = {}
+    for r in rows:
+        counts[r[3]] = counts.get(r[3], 0) + 1
+        country_counts[r[8]] = country_counts.get(r[8], 0) + 1
+    top_countries = sorted(country_counts.items(), key=lambda x: -x[1])[:6]
+    logger.info(f"stations refreshed: {len(rows)} rows {counts} | top countries {top_countries}")
+    return len(rows)
+
+
+def seed_stations(force: bool = False) -> int:
+    """
+    启动时调用：数据缺失、没有机场、或超过 24 小时未刷新时重建；否则跳过。
+    """
+    try:
+        with get_db() as conn:
+            count = conn.execute("SELECT COUNT(*) FROM stations").fetchone()[0]
+            has_airport = conn.execute(
+                "SELECT COUNT(*) FROM stations WHERE station_type='airport'"
+            ).fetchone()[0]
+    except Exception:
+        from db import init_db
+        init_db()
+        count, has_airport = 0, 0
+
+    if count > 100 and has_airport > 0 and not force and not _needs_refresh():
+        logger.info(f"stations 已就绪（{count} 行），跳过刷新")
+        return 0
+    return refresh_stations(force=True)
 
 
 def purge_expired() -> int:
     """
-    删除 event_date < 今天 的过期事件，避免死行累积拖慢全表扫描。
+    清理过期事件，避免死行累积拖慢全表扫描。
 
-    只按日期判断，不按 reminded 过滤——reminded=0 但日期已过说明那天服务没跑，
-    事件已过期，留着只会让 get_remindable_events() 每次都白捞。
-    今天的事件不删（可能还没到时间）。
+    保留期由环境变量 EVENT_RETENTION_DAYS 控制，默认 3650 天（约 10 年），
+    即默认几乎不自动删除——避免每次后端启动就把昨天及更早的日程清空（此前的
+    "event_date < 今天" 策略会在反复重启 / 重新打包后吞掉用户数据）。
+    如需激进清理，设置 EVENT_RETENTION_DAYS=0 即恢复"只留今天"的旧行为。
     返回删除行数。
     """
-    today = datetime.now().strftime("%Y-%m-%d")
+    try:
+        retention_days = int(os.getenv("EVENT_RETENTION_DAYS", "3650"))
+    except ValueError:
+        retention_days = 3650
+    cutoff = (datetime.now() - timedelta(days=retention_days)).strftime("%Y-%m-%d")
     with get_db() as conn:
         cursor = conn.execute(
-            "DELETE FROM events WHERE event_date < ?", (today,)
+            "DELETE FROM events WHERE event_date < ?", (cutoff,)
         )
         deleted = cursor.rowcount
         if deleted:
-            logger.info(f"purge_expired: {deleted} 条过期事件已清理（{today} 之前）")
+            logger.info(f"purge_expired: {deleted} 条早于 {cutoff} 的事件已清理")
         return deleted

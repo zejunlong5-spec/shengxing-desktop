@@ -1,0 +1,75 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>小伴</title>
+  <style>
+    *{margin:0;padding:0;box-sizing:border-box;}
+    html,body{width:100%;height:100%;background:transparent;overflow:hidden;
+      font-family:"Microsoft YaHei","PingFang SC",system-ui,sans-serif;
+      user-select:none;-webkit-user-select:none;}
+    /* 拖动/点击统一由 JS（main.js bindMouse）控制：拖动=IPC 移窗，短按=触发语音，不再用 CSS app-region 避免冲突 */
+    /* 透明区（头像以外的窗口空白）点击穿透到桌面，只有头像/气泡/菜单接收事件，
+       避免「点小伴周围空白也触发」。子元素显式 pointer-events:auto 可恢复。 */
+    body{cursor:pointer; pointer-events:none;}
+    body:active{cursor:grabbing;}
+    /* 菜单打开时整个窗口接收点击：点窗口内空白也能关掉菜单，关闭后恢复穿透到桌面 */
+    body.menu-open{pointer-events:auto;}
+    #pet-root{position:relative;width:100%;height:100%;
+      display:flex;flex-direction:column;align-items:center;justify-content:flex-end;
+      pointer-events:none;}
+
+    /* 对话气泡：固定在形象上方，最多 6 行截断，不往下长挡住形象，也不挡拖动 */
+    #bubble{position:absolute;bottom:160px;left:50%;transform:translateX(-50%) scale(.92);
+      max-width:200px;min-height:22px;padding:6px 12px;
+      background:rgba(255,255,255,.96);color:#2a2a2a;font-size:13px;line-height:1.45;
+      border-radius:14px;box-shadow:0 3px 12px rgba(0,0,0,.22);
+      -webkit-app-region:no-drag;white-space:pre-wrap;word-break:break-word;
+      text-align:left;opacity:0;transition:opacity .22s ease,transform .22s ease;
+      pointer-events:none;z-index:20;
+      display:-webkit-box;-webkit-line-clamp:6;-webkit-box-orient:vertical;overflow:hidden;}
+    #bubble.show{opacity:1;transform:translateX(-50%) scale(1);pointer-events:auto;}
+    /* 悬停展开（由 JS 加 .expand，与窗口加高同步触发，避免气泡先展开被窗口裁切导致闪烁）：去掉行数截断，可滚动 */
+    #bubble.show.expand{display:block;-webkit-line-clamp:unset;max-height:300px;overflow-y:auto;}
+    #bubble::-webkit-scrollbar{width:6px;}
+    #bubble::-webkit-scrollbar-thumb{background:rgba(43,108,176,.45);border-radius:3px;}
+    #bubble::-webkit-scrollbar-track{background:transparent;}
+    #bubble::after{content:'';position:absolute;bottom:-5px;left:50%;
+      transform:translateX(-50%) rotate(45deg);width:9px;height:9px;
+      background:rgba(255,255,255,.96);}
+
+    /* 机器人形象 */
+    #avatar{width:150px;height:150px;
+      transform-origin:50% 80%;will-change:transform; pointer-events:auto;}
+    .pet-img{width:100%;height:100%;object-fit:contain;pointer-events:none;
+      user-select:none;-webkit-user-drag:none;
+      filter:drop-shadow(0 6px 12px rgba(0,0,0,.28));}
+
+    /* 右键菜单：内容多时可滚动，且不超出窗口高度（顶部/底部项都能点到） */
+    #menu{position:absolute;right:2px;bottom:4px;min-width:120px;
+      max-height:calc(100vh - 12px);overflow-y:auto;overflow-x:hidden;
+      background:rgba(30,30,35,.92);color:#eee;font-size:12px;
+      border-radius:10px;padding:5px 0;box-shadow:0 6px 20px rgba(0,0,0,.45);
+      -webkit-app-region:no-drag;z-index:30;opacity:0;transform:scale(.9);
+      transform-origin:bottom right;transition:opacity .15s ease,transform .15s ease;
+      pointer-events:none;overscroll-behavior:contain;}
+    #menu.show{opacity:1;transform:scale(1);pointer-events:auto;}
+    #menu::-webkit-scrollbar{width:6px;}
+    #menu::-webkit-scrollbar-thumb{background:rgba(255,255,255,.25);border-radius:3px;}
+    #menu::-webkit-scrollbar-thumb:hover{background:rgba(255,255,255,.4);}
+    #menu::-webkit-scrollbar-track{background:transparent;}
+    #menu .item{padding:7px 14px;cursor:pointer;white-space:nowrap;-webkit-app-region:no-drag;}
+    #menu .item:hover{background:rgba(255,255,255,.14);}
+    #menu .sep{height:1px;background:rgba(255,255,255,.12);margin:4px 0;}
+  </style>
+</head>
+<body>
+  <div id="pet-root">
+    <div id="bubble"></div>
+    <div id="avatar"></div>
+    <div id="menu"></div>
+  </div>
+  <script type="module" src="/src/pet/main.js"></script>
+</body>
+</html>

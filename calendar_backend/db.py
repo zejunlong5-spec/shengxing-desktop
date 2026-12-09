@@ -30,16 +30,24 @@ CREATE TABLE IF NOT EXISTS stations (
     city         TEXT    NOT NULL,              -- 所属城市（如"北京"）
     station_name TEXT    NOT NULL,              -- 站名（如"北京南"）
     station_code TEXT    DEFAULT '',            -- 12306 电报码（如"VNP"），地铁站为空
-    station_type TEXT    DEFAULT 'train',       -- 'train' | 'metro'
+    station_type TEXT    DEFAULT 'train',       -- 'train' | 'metro' | 'airport'
     metro_lines  TEXT    DEFAULT '[]',          -- JSON: 地铁线路列表 [{"line":"1号线","color":"#c23a30"}]
     is_transfer  INTEGER DEFAULT 0,             -- 是否换乘站
     transfer_to  TEXT    DEFAULT '[]',          -- JSON: 可换乘线路名列表
-    priority     INTEGER DEFAULT 0              -- 排序优先级（主要城市 > 普通）
+    priority     INTEGER DEFAULT 0,             -- 排序优先级（主要城市 > 普通）
+    country      TEXT    DEFAULT '中国'          -- 所属国家（中国 / 老挝 / 日本 …），供国家→城市→站点三级筛选
 );
 CREATE INDEX IF NOT EXISTS idx_station_city
     ON stations(city, station_type);
 CREATE INDEX IF NOT EXISTS idx_station_code
     ON stations(station_code);
+-- 注：idx_station_country 在 init_db() 迁移后单独创建（旧库先补 country 列）
+
+-- 车站/机场数据的刷新时间戳（供每日自动更新判断）
+CREATE TABLE IF NOT EXISTS app_meta (
+    key         TEXT PRIMARY KEY,
+    value       TEXT
+);
 
 -- 参赛成果量化：语音请求指标（每次识别写入一条）
 CREATE TABLE IF NOT EXISTS voice_metrics (
@@ -55,11 +63,33 @@ CREATE TABLE IF NOT EXISTS voice_metrics (
 );
 CREATE INDEX IF NOT EXISTS idx_voice_metrics_time
     ON voice_metrics(created_at);
+
+-- 用户长期记忆：跨会话持久化用户偏好/常去地点/常用路线等，agent 可 remember/recall
+CREATE TABLE IF NOT EXISTS user_memory (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    user_id     TEXT    NOT NULL DEFAULT 'default',
+    category    TEXT    NOT NULL DEFAULT 'other',   -- preference/location/route/person/other
+    key         TEXT    NOT NULL,
+    value       TEXT    NOT NULL,
+    created_at  TEXT    DEFAULT (datetime('now','localtime')),
+    updated_at  TEXT    DEFAULT (datetime('now','localtime'))
+);
+CREATE INDEX IF NOT EXISTS idx_memory_user ON user_memory(user_id, category);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_memory_uniq ON user_memory(user_id, category, key);
 """
 
 def init_db():
     with get_db() as conn:
         conn.executescript(_DDL)
+        # 兼容旧库：为已存在的 stations 表补 country 列（旧版本没有该字段）
+        cols = {r["name"] for r in conn.execute("PRAGMA table_info(stations)").fetchall()}
+        if cols and "country" not in cols:
+            conn.execute("ALTER TABLE stations ADD COLUMN country TEXT DEFAULT '中国'")
+            logger.info("已为 stations 表迁移新增 country 列，旧数据默认归属「中国」")
+        # country 列此时一定存在（新库建表即有 / 旧库刚迁移），再建索引
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_station_country ON stations(country, station_type)"
+        )
     logger.info(f"数据库初始化完成: {DB_PATH}")
 
 @contextmanager

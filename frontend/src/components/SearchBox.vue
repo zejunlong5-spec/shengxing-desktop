@@ -89,7 +89,7 @@
             type="info"
             class="result-tag"
           >
-            {{ event.category }}
+            {{ catLabel(event.category) }}
           </el-tag>
         </div>
       </div>
@@ -106,6 +106,7 @@
 <script setup>
 import { ref, nextTick, onMounted, onBeforeUnmount } from 'vue'
 import { useCalendarStore } from '@/stores/calendar'
+import { catLabel } from '@/config/categories'
 import dayjs from 'dayjs'
 
 const store = useCalendarStore()
@@ -331,6 +332,7 @@ onBeforeUnmount(() => {
   top: calc(100% + 8px);
   right: 0;
   width: 320px;
+  max-width: calc(100vw - 24px);
   max-height: 280px;
   overflow-y: auto;
   background: #fff;
@@ -338,6 +340,12 @@ onBeforeUnmount(() => {
   box-shadow: 0 4px 20px rgba(0, 0, 0, 0.12);
   padding: 6px;
   z-index: 100;
+}
+
+@media (max-width: 480px) {
+  .search-input {
+    width: 132px;
+  }
 }
 
 .search-result-item {

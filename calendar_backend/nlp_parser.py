@@ -8,11 +8,9 @@ LLM 结构化解析器（主路径）。
 import json
 from datetime import datetime
 from typing import Optional
-from anthropic import Anthropic
 from loguru import logger
-from config import LLM_MODEL, LLM_TIMEOUT, LLM_MAX_TOKENS
-
-client = Anthropic(timeout=LLM_TIMEOUT)   # 自动读取 ANTHROPIC_API_KEY 环境变量
+from config import LLM_MAX_TOKENS
+from agent.llm import chat_json   # 统一走智谱/DeepSeek（运行时可切换），不再依赖 Anthropic
 
 
 def _build_station_hint() -> str:
@@ -57,6 +55,15 @@ _SYSTEM = """
   from_city/to_city：对应的城市名（如站名"上海虹桥"→城市"上海"；用户只说城市名"北京"→城市"北京"）。
   period：用户提到"上午/早上/上午的"→"am"；"下午/晚上"→"pm"；未说明→"any"。
   time：用户明确说了具体时间（如"8点"）才填"HH:MM"，否则填 null。
+- add 意图：用户想新建一条日程，字段分工务必清晰，避免信息重复杂乱：
+  - title：核心事项，简短概括（如"晚自习"、"开会讨论预算"），**不要包含日期、时间、地点**
+  - date / time：分别填日程日期和时间（"晚上8点"→time:"20:00"）；未说明则 null
+  - description：**只放补充信息**（地点、参会人、注意事项、备注），
+    严禁重复已经写入 date / time / title 的内容；没有补充信息就填 ""。
+  - 示例（date 请按上方"今日"真实推算为 YYYY-MM-DD，不要照抄示例文字；此处只演示 title/description 分工）：
+    · "我今天晚上8点钟上晚自习" → title:"晚自习", time:"20:00", description:""
+    · "明天下午三点和张三在公司楼下开会讨论预算" → title:"开会讨论预算", time:"15:00", description:"和张三；地点：公司楼下"
+    · "下周一上午十点去医院体检记得空腹" → title:"医院体检", time:"10:00", description:"记得空腹"
 - 日期基于今日计算；time 和 period 未说明时返回 null，不要猜
 - **多天行程**：当用户提到"明后两天"、"今明两天"、"三天"、"未来N天"等多天表达时，
   将 dates 数组填入所有日期（如"明后两天"→dates:["<明天>","<后天>"]），date 字段填第一天
@@ -70,9 +77,9 @@ _SYSTEM = """
 _WEEKDAY_MAP = ["星期一","星期二","星期三","星期四","星期五","星期六","星期日"]
 
 
-def parse_with_llm(text: str) -> dict:
+async def parse_with_llm(text: str) -> dict:
     """
-    调用 Claude API 将文本解析为结构化 dict。
+    调用 LLM（智谱/DeepSeek，运行时可切换）将文本解析为结构化 dict。
     返回的 dict 与 schemas.ParseResult 字段对应。
     抛出异常由调用方处理（触发 fallback）。
     """
@@ -80,26 +87,12 @@ def parse_with_llm(text: str) -> dict:
     today   = now.strftime("%Y-%m-%d")
     weekday = _WEEKDAY_MAP[now.weekday()]
 
-    resp = client.messages.create(
-        model=LLM_MODEL,
-        max_tokens=LLM_MAX_TOKENS,
+    result = await chat_json(
+        [{"role": "user", "content": text}],
         system=_SYSTEM.format(today=today, weekday=weekday,
                               station_hint=_build_station_hint()),
-        messages=[{"role": "user", "content": text}]
+        max_tokens=LLM_MAX_TOKENS,
     )
-
-    # 筛选文本块（排除 thinking block）
-    text_blocks = [b for b in resp.content if getattr(b, 'type', 'text') == 'text']
-    if not text_blocks:
-        raise RuntimeError("LLM 未返回文本内容")
-
-    raw = text_blocks[0].text.strip()
-    # 去除可能的 markdown fence
-    if raw.startswith("```"):
-        raw = raw.split("```")[1]
-        if raw.startswith("json"):
-            raw = raw[4:]
-    result = json.loads(raw.strip())
     result["method"] = "llm"
     logger.info(f"LLM 解析: intent={result.get('intent')} conf={result.get('confidence')}")
     return result
@@ -153,7 +146,7 @@ _TRIP_ONLY_SYSTEM = """
 """
 
 
-def parse_trip_with_llm(text: str) -> dict:
+async def parse_trip_with_llm(text: str) -> dict:
     """
     Trip-only LLM 解析器 —— 与主语音 parse_with_llm 使用不同的 system prompt，
     确保始终返回 trip 意图，不会误判为 add/query/delete/update。
@@ -165,24 +158,12 @@ def parse_trip_with_llm(text: str) -> dict:
     today   = now.strftime("%Y-%m-%d")
     weekday = _WEEKDAY_MAP[now.weekday()]
 
-    resp = client.messages.create(
-        model=LLM_MODEL,
-        max_tokens=LLM_MAX_TOKENS,
+    result = await chat_json(
+        [{"role": "user", "content": text}],
         system=_TRIP_ONLY_SYSTEM.format(today=today, weekday=weekday,
                                         station_hint=_build_station_hint()),
-        messages=[{"role": "user", "content": text}]
+        max_tokens=LLM_MAX_TOKENS,
     )
-
-    text_blocks = [b for b in resp.content if getattr(b, 'type', 'text') == 'text']
-    if not text_blocks:
-        raise RuntimeError("LLM 未返回文本内容")
-
-    raw = text_blocks[0].text.strip()
-    if raw.startswith("```"):
-        raw = raw.split("```")[1]
-        if raw.startswith("json"):
-            raw = raw[4:]
-    result = json.loads(raw.strip())
     result["method"] = "llm"
     # 强制 intent 为 trip（即使 LLM 输出异常）
     result["intent"] = "trip"

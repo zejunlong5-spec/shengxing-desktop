@@ -127,10 +127,15 @@ def _parse_train_from_pipe(raw: str) -> Optional[Dict[str, Any]]:
 
         return {
             "train_no": train_no,
+            "train_no_raw": parts[2] or "",
+            "from_no": parts[16] if len(parts) > 16 else "",
+            "to_no": parts[17] if len(parts) > 17 else "",
+            "seat_types": parts[35] if len(parts) > 35 else "",
             "depart_time": depart_time,
             "arrive_time": arrive_time,
             "duration": duration,
             "seats": seats,
+            "prices": {},
         }
     except Exception:
         return None
@@ -276,18 +281,98 @@ def warmup_rail_cookie():
     t.start()
     return t
 
-def _fetch_day(from_code: str, to_code: str, date_str: str) -> Optional[List[Dict[str, Any]]]:
+# ── 票价查询（12306 queryTicketPrice）────────────────────────────────
+_PRICE_TTL = 600                 # 票价缓存 10 分钟
+_PRICE_MAX_PER_DAY = 40          # 每天最多查多少趟车的票价，避免请求过多
+_PRICE_SEAT_CODES = {            # 界面席别 → 12306 价格字段
+    "二等座": "O",
+    "一等座": "M",
+    "商务座": "A9",
+    "无座": "WZ",
+}
+_PRICE_CACHE: Dict[tuple, tuple] = {}
+
+
+def _clean_price(v) -> str:
+    s = str(v or "").replace("¥", "").replace("￥", "").strip()
+    try:
+        f = float(s)
+    except Exception:
+        return ""
+    return str(int(f)) if f == int(f) else f"{f:.2f}"
+
+
+def _fetch_price_one(train: Dict[str, Any], date_str: str, cookie: str, headers: Dict[str, str]) -> Dict[str, str]:
+    key = (
+        train.get("train_no_raw"), train.get("from_no"),
+        train.get("to_no"), date_str, train.get("seat_types"),
+    )
+    hit = _PRICE_CACHE.get(key)
+    if hit and time.time() - hit[0] < _PRICE_TTL:
+        return hit[1]
+
+    import urllib.parse
+    import urllib.request
+    import ssl
+
+    params = {
+        "train_no": train.get("train_no_raw") or "",
+        "from_station_no": train.get("from_no") or "",
+        "to_station_no": train.get("to_no") or "",
+        "seat_types": train.get("seat_types") or "",
+        "train_date": date_str,
+    }
+    url = "https://kyfw.12306.cn/otn/leftTicket/queryTicketPrice?" + urllib.parse.urlencode(params)
+    req = urllib.request.Request(url, headers=headers)
+    ctx = ssl.create_default_context()
+    with urllib.request.urlopen(req, timeout=8, context=ctx) as resp:
+        data = json.loads(resp.read().decode("utf-8", "ignore"))
+
+    d = data.get("data") or {}
+    prices: Dict[str, str] = {}
+    for label, code in _PRICE_SEAT_CODES.items():
+        p = _clean_price(d.get(code))
+        if p:
+            prices[label] = p
+    _PRICE_CACHE[key] = (time.time(), prices)
+    return prices
+
+
+def _attach_prices(trains: List[Dict[str, Any]], date_str: str,
+                   cookie: str, headers: Dict[str, str]) -> None:
+    """并发为前 N 趟车补充票价；失败不影响余票结果。"""
+    targets = [t for t in trains[:_PRICE_MAX_PER_DAY] if t.get("train_no_raw")]
+    if not targets:
+        return
+    try:
+        from concurrent.futures import ThreadPoolExecutor, as_completed
+        with ThreadPoolExecutor(max_workers=6) as pool:
+            futures = {pool.submit(_fetch_price_one, t, date_str, cookie, headers): t for t in targets}
+            for fut in as_completed(futures, timeout=20):
+                train = futures[fut]
+                try:
+                    train["prices"] = fut.result() or {}
+                except Exception:
+                    train["prices"] = {}
+    except Exception as e:
+        logger.warning(f"票价查询未全部完成: {e}")
+
+
+# ── 12306 余票查询 ────────────────────────────────────────────────────
+def _fetch_day(from_code: str, to_code: str, date_str: str):
     """
     查询某一天的余票数据。
-    有 Cookie → 请求 12306 API；无/失败 → 返回 None（触发降级）。
-
-    返回：解析后的车次列表，或 None。
+    返回 (trains, reason)：
+      trains 非 None（reason="ok"）→ 实时查询成功
+      trains is None → 触发降级，reason 说明原因：
+        "no_trains" : 请求成功但该线路无车次（最常见，非网络问题）
+        "network"   : 12306 接口全部请求异常（网络/被限流）
+        "cookie"    : 未获取到会话 Cookie
     """
     cookie = _get_cookie()
     if not cookie:
-        logger.info(f"未配置 12306 Cookie，跳过 API 查询 ({date_str})。"
-                     "设置 RAIL_COOKIE 或 RAIL_COOKIE_AUTO=1 以启用实时查询。")
-        return None
+        logger.info(f"未获取到 12306 会话 Cookie，跳过 API 查询 ({date_str})。")
+        return None, "cookie"
 
     params = {
         "leftTicketDTO.train_date": date_str,
@@ -305,6 +390,7 @@ def _fetch_day(from_code: str, to_code: str, date_str: str) -> Optional[List[Dic
     }
 
     urls = [_12306_QUERY_URL] + _12306_FALLBACK_URLS
+    got_response = False
     for url in urls:
         try:
             import urllib.request
@@ -319,6 +405,7 @@ def _fetch_day(from_code: str, to_code: str, date_str: str) -> Optional[List[Dic
                 body = resp.read().decode("utf-8")
                 data = json.loads(body)
 
+            got_response = True
             if not data.get("status") or not data.get("data", {}).get("result"):
                 continue  # 换备用 URL
 
@@ -328,13 +415,18 @@ def _fetch_day(from_code: str, to_code: str, date_str: str) -> Optional[List[Dic
                 if t:
                     trains.append(t)
 
+            # 按发车时间排序后，为靠前的车次补充票价
+            trains.sort(key=lambda t: t.get("depart_time") or "")
+            _attach_prices(trains, date_str, cookie, headers)
+
             logger.info(f"12306 查询 {date_str}: {len(trains)} 趟车次 (method=live)")
-            return trains
+            return trains, "ok"
         except Exception as e:
             logger.warning(f"12306 查询失败 ({url}): {e}")
             continue
 
-    return None
+    # 全部 URL 都试过：有响应但无 result → 线路无车；全部异常 → 网络问题
+    return None, ("no_trains" if got_response else "network")
 
 
 # ── 日历冲突检测 ─────────────────────────────────────────────────────
@@ -483,12 +575,16 @@ def query_trains(
     # ── 并发查询（ThreadPoolExecutor）──
     from concurrent.futures import ThreadPoolExecutor, as_completed
 
+    day_reasons: List[str] = []  # 收集每天的降级原因（list.append 受 GIL 保护，线程安全）
+
     # 预处理一天的完整结果
     def _process_day(ds: str) -> Dict[str, Any]:
-        trains = _fetch_day(from_code, to_code, ds)
+        trains, reason = _fetch_day(from_code, to_code, ds)
         is_live = trains is not None
         if trains is None:
-            trains = _fallback_trains(from_station, to_station, from_code, to_code, ds)
+            day_reasons.append(reason)
+            # 降级时不再塞假占位车次：线路无车就显示"当日无车次"，避免误导
+            trains = []
 
         day_events = events_by_day.get(ds, [])
         for t in trains:
@@ -541,10 +637,19 @@ def query_trains(
     days_result.sort(key=lambda d: d["available_count"], reverse=True)
 
     method = "live" if live_count > 0 else "fallback"
+    hint = ""
+    if method == "fallback":
+        if "cookie" in day_reasons or "network" in day_reasons:
+            hint = "12306 连接失败，请检查网络连接或稍后重试"
+        elif "no_trains" in day_reasons:
+            hint = "该线路暂无直达车次，可尝试在 12306 中转换乘查询"
+        else:
+            hint = "12306 查询失败，当前为占位数据"
     return {
         "from_station": from_name, "from_code": from_code,
         "to_station": to_name, "to_code": to_code,
         "date_range": {"start_date": start.strftime("%Y-%m-%d"), "end_date": end.strftime("%Y-%m-%d")},
         "days": days_result,
         "method": method,
+        "hint": hint,
     }

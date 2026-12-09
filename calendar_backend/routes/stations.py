@@ -2,36 +2,62 @@
 
 from fastapi import APIRouter, Query
 from response import ok
-from crud import get_stations, get_stations_by_city, get_cities, get_station_by_code
+from crud import (
+    get_stations,
+    get_stations_by_city,
+    get_cities,
+    get_countries,
+    get_station_by_code,
+    refresh_stations,
+)
 
 router = APIRouter(prefix="/api/stations", tags=["车站数据"])
 
 
+@router.get("/countries")
+def list_countries(
+    type: str = Query(None, alias="type", description="train | metro | airport"),
+):
+    """返回有车站/机场的国家列表（中国置顶），供前端「国家」下拉。"""
+    return ok(get_countries(station_type=type))
+
+
 @router.get("")
 def list_stations(
-    type: str = Query(None, alias="type", description="train | metro"),
+    type: str = Query(None, alias="type", description="train | metro | airport"),
+    country: str = Query(None, description="国家名，如 中国 / 日本"),
     city: str = Query(None, description="城市名"),
-    keyword: str = Query(None, description="站名/城市模糊搜索"),
+    keyword: str = Query(None, description="站名/城市/代码/国家模糊搜索"),
 ):
     """
-    查询车站列表，供前端下拉选择。
+    查询车站/机场列表，供前端下拉选择。
 
     支持过滤：
-      ?type=train    只查火车站
-      ?type=metro    只查地铁站
-      ?city=北京     限定城市
-      ?keyword=南    模糊搜索站名或城市
+      ?type=train      只查火车站
+      ?type=metro      只查地铁站
+      ?type=airport    只查机场
+      ?country=日本    限定国家
+      ?city=北京       限定城市
+      ?keyword=南      模糊搜索站名/城市/代码/国家
     """
-    rows = get_stations(station_type=type, city=city, keyword=keyword)
+    rows = get_stations(station_type=type, country=country, city=city, keyword=keyword)
     return ok(rows)
+
+
+@router.post("/refresh")
+def refresh_station_data():
+    """手动刷新全国车站/机场数据（12306 + 民航局 + OurAirports 全球），返回写入条数。"""
+    count = refresh_stations(force=True)
+    return ok({"count": count})
 
 
 @router.get("/cities")
 def list_cities(
-    type: str = Query(None, alias="type", description="train | metro"),
+    type: str = Query(None, alias="type", description="train | metro | airport"),
+    country: str = Query(None, description="限定国家"),
 ):
-    """返回所有有车站的城市列表（供前端城市选择器）。"""
-    cities = get_cities(station_type=type)
+    """返回有车站的城市列表（可按国家过滤），供前端城市选择器。"""
+    cities = get_cities(station_type=type, country=country)
     return ok(cities)
 
 
@@ -39,9 +65,10 @@ def list_cities(
 def stations_by_city(
     city: str,
     type: str = Query(None, alias="type"),
+    country: str = Query(None, description="限定国家"),
 ):
-    """查某城市全部车站。"""
-    rows = get_stations_by_city(city, station_type=type)
+    """查某城市全部车站（可按国家过滤，避免跨国同名城市混淆）。"""
+    rows = get_stations_by_city(city, station_type=type, country=country)
     return ok(rows)
 
 

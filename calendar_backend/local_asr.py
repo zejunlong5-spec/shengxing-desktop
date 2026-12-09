@@ -17,6 +17,7 @@ from loguru import logger
 
 from config import VOSK_MODEL_PATH
 from cloud_asr import AsrResult, _to_pcm
+from audio_preprocess import webrtc_clean_pcm
 
 _MODEL = None
 _MODEL_LOCK = threading.Lock()
@@ -43,12 +44,67 @@ def _get_model():
     return _MODEL
 
 
+def _pcm_diag(pcm: bytes) -> str:
+    """诊断 PCM：样本数 + 峰值振幅，判断前端是否录到静音。"""
+    import struct
+    n = len(pcm) // 2
+    if n == 0:
+        return "samples=0 peak=0.0000 (EMPTY)"
+    max_amp = 0
+    step = max(1, n // 4000)   # 抽样，避免大音频太慢
+    for i in range(0, n, step):
+        v = abs(struct.unpack_from("<h", pcm, i * 2)[0])
+        if v > max_amp:
+            max_amp = v
+    peak = max_amp / 32768.0
+    tag = "SILENT" if peak < 0.01 else ("LOW" if peak < 0.05 else "OK")
+    return f"samples={n} peak={peak:.4f} [{tag}]"
+
+
+def _normalize_pcm(pcm: bytes, target_peak: float = 0.6) -> bytes:
+    """峰值归一化：把音量太低的音频放大到 target_peak，提升 Vosk 识别率。
+
+    - 原始音量已足够（peak≥0.55）→ 不动；
+    - 接近静音（peak<0.012）→ 不放大，避免把环境噪声放大成假词；
+    - 中间区间 → 线性放大并限幅，gain 上限 8 倍防噪声爆炸。
+    输入/输出均为 16kHz 16bit 单声道小端 PCM（与 _to_pcm 一致）。
+    """
+    import struct
+    n = len(pcm) // 2
+    if n == 0:
+        return pcm
+    samples = struct.unpack(f"<{n}h", pcm)
+    max_amp = 0
+    for s in samples:
+        a = s if s >= 0 else -s
+        if a > max_amp:
+            max_amp = a
+    if max_amp == 0:
+        return pcm
+    current_peak = max_amp / 32768.0
+    if current_peak >= 0.55 or current_peak < 0.012:
+        return pcm
+    gain = min(target_peak / current_peak, 8.0)
+    out = bytearray(len(pcm))
+    for i, s in enumerate(samples):
+        v = int(s * gain)
+        if v > 32767:
+            v = 32767
+        elif v < -32768:
+            v = -32768
+        struct.pack_into("<h", out, i * 2, v)
+    return bytes(out)
+
+
 def recognize_audio(audio_bytes: bytes) -> AsrResult:
     """本地离线识别：音频字节 → 文本。"""
     from vosk import KaldiRecognizer
 
     model = _get_model()
     pcm = _to_pcm(audio_bytes)
+    pcm = webrtc_clean_pcm(pcm)   # WebRTC 降噪/AGC，提升嘈杂环境识别率
+    logger.info(f"ASR 诊断: audio={len(audio_bytes)}B pcm={len(pcm)}B {_pcm_diag(pcm)}")
+    pcm = _normalize_pcm(pcm)   # 低音量自动增益，提升识别率
 
     with _RECOG_LOCK:
         rec = KaldiRecognizer(model, 16000)

@@ -239,4 +239,30 @@ function handleCellClick(cell) {
   border-radius: 50%;
   background: var(--el-color-primary);
 }
+
+/* 大屏 / 全屏：日历格子随之放大，避免整页空旷 */
+@media (min-width: 1440px) {
+  .date-cell {
+    min-height: 78px;
+    padding: 8px 4px 10px;
+    gap: 3px;
+  }
+  .date-number {
+    font-size: 16px;
+  }
+  .date-sub {
+    font-size: 12px;
+  }
+  .weekday-cell {
+    font-size: 14px;
+    padding: 10px 0;
+  }
+  .event-dots {
+    gap: 4px;
+  }
+  .dot {
+    width: 6px;
+    height: 6px;
+  }
+}
 </style>

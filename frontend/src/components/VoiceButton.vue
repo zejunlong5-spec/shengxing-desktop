@@ -62,7 +62,8 @@ import { useRecorder } from '@/composables/useRecorder'
 import { useVoicePipeline } from '@/composables/useVoicePipeline'
 
 const store = useCalendarStore()
-const { startRecording, stopRecording } = useRecorder()
+// onResult：VAD 静音自动停止时，识别结果通过回调送达（手动停止仍走 stopRecording 的 Promise）
+const { startRecording, stopRecording } = useRecorder({ onResult: (r) => handleRecognition(r) })
 const { handleStructuredResult } = useVoicePipeline()
 
 const hintText = computed(() => {
@@ -75,32 +76,55 @@ const hintText = computed(() => {
   return map[store.voiceState]
 })
 
-// ---- 交互逻辑：点一次开始，再点一次结束 ----
+// ---- 交互逻辑：点一次开始，再点一次结束；VAD 静音自动停止 ----
+
+// 手动停止（Promise）和 VAD 自动停止（onResult 回调）统一走这里，避免状态不一致
+function handleRecognition(data) {
+  if (!data) {
+    store.setVoiceState('idle')
+    return
+  }
+  dispatchByAction(data)
+}
 
 async function onClick() {
   if (store.voiceState === 'idle') {
     startRecording()
   } else if (store.voiceState === 'recording') {
     const recognition = await stopRecording()
-    if (!recognition) return // 录音过短被过滤，stopRecording 内部已切回 idle
-    await dispatchByAction(recognition)
+    handleRecognition(recognition)
   }
 }
 
 /**
- * 根据置信度分流（Day3 统一管道）：
+ * 根据置信度分流：
  *   confidence >= HIGH (0.65) → 直接执行结构化结果
- *   confidence >= MED  (0.40) → 弹文本框让用户确认后再执行
- *   confidence <  MED          → 提示用户手动输入
+ *   confidence >= MED  (0.40) 且解析有效 → 弹确认框
+ *   拆不出（置信度低 / 意图不明 / 建日程没拆出日期）→ 转 AI 对话理解
  */
-async function dispatchByAction(data) {
-  const { text, confidence } = data
+function dispatchByAction(data) {
+  const { text, confidence, action, params } = data
   const HIGH = 0.65
   const MED = 0.40
 
-  if (!text || confidence < MED) {
-    ElMessage.warning('没有听清，请手动输入或重新录制')
-    store.setVoiceState('idle')
+  // 判定"拆不出"：置信度低、意图不明、或建日程但没拆出日期/标题等于整句
+  const cantParse =
+    !text ||
+    confidence < MED ||
+    !action ||
+    (action === 'prefill_create' && (!params || !params.date)) ||
+    (action === 'prefill_create' && params && params.title && params.title === text)
+
+  if (cantParse) {
+    if (text) {
+      // 转 AI 对话：让智能助手理解整句意图（盲人无需手动输入）
+      ElMessage.info('我来帮你问问智能助手')
+      store.setVoiceState('idle')
+      store.openAgentWithMessage(text)
+    } else {
+      ElMessage.warning('没有听清，请重新录制')
+      store.setVoiceState('idle')
+    }
     return
   }
 
@@ -110,7 +134,6 @@ async function dispatchByAction(data) {
       text,
       confidence,
       warning: data.speech || '识别置信度偏低，请确认文本',
-      // 保存完整结构化结果，确认后直接使用
       structured: data,
     })
     return

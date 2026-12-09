@@ -10,8 +10,13 @@ import {
   getCalendarEnrichment,
   analyzeAgenda,
   queryTrains,
+  getCountries,
   getTrainCities,
   getStationsByCity,
+  getAirportCities,
+  getAirportsByCity,
+  searchFlightsApi,
+  queryFlightStatusApi,
 } from '@/api'
 
 // ── 本地事件工厂：统一补齐三个口子字段 ──────────────────────
@@ -50,6 +55,7 @@ export const useCalendarStore = defineStore('calendar', {
     // ---- UI 状态 ----
     loading: false,
     voiceState: 'idle', // idle | recording | processing | speaking
+    agentPendingMessage: null, // 日程麦克风拆不出时，转交给 AI 对话的文本
     formVisible: false, // 添加/编辑弹窗
     editingEvent: null, // 正在编辑的事件（null 表示新建）
     voicePrefill: null, // 语音预填数据（供 EventForm 读取后清空）
@@ -95,9 +101,24 @@ export const useCalendarStore = defineStore('calendar', {
     trainToCity: (typeof localStorage !== 'undefined' && localStorage.getItem('trainToCity')) || '',
     trainQueryResults: null,
     trainQueryLoading: false,
+    // 机票查询
+    flightResults: [],
+    flightLoading: false,
+    flightError: '',
+    flightQueried: false,
+    // 航班实时状态（飞常准）
+    flightStatus: null,
+    flightStatusLoading: false,
+    flightStatusError: '',
+    flightStatusQueried: false,
     // 下拉框数据
-    trainCities: [],                 // 全部有火车站的城市列表
-    trainStationsCache: {},          // { "北京": [{station_name, station_code}, ...] }
+    trainCitiesByCountry: {},        // { 中国: [...], 老挝: [...] } 按国家缓存，出发/目的地互不干扰
+    trainCountries: [],              // 有火车站的国家列表（中国置顶）
+    trainStationsCache: {},          // { "中国|北京": [{...}, ...] }
+    airports: [],                    // 全国机场列表（type=airport）
+    airportCitiesByCountry: {},      // { 中国: [...], 日本: [...] }
+    airportCountries: [],            // 有机场的国家列表（中国置顶）
+    airportStationsCache: {},        // { "日本|Tokyo": [{...}, ...] }
   }),
 
   getters: {
@@ -304,9 +325,10 @@ export const useCalendarStore = defineStore('calendar', {
         return
       }
       try {
-        if (op === 'create') await apiCreateEvent(payload)
-        else if (op === 'update') await apiUpdateEvent(payload.id, payload)
-        else if (op === 'delete') await apiDeleteEvent(payload.id)
+        // 本地为真相，后端只是尽力备份：同步失败静默，不弹「网络异常」打扰用户
+        if (op === 'create') await apiCreateEvent(payload, false, true)
+        else if (op === 'update') await apiUpdateEvent(payload.id, payload, false, true)
+        else if (op === 'delete') await apiDeleteEvent(payload.id, true)
         this.synced = true
       } catch (err) {
         this.pendingSync.push({ op, payload })   // 推失败也不影响本地
@@ -387,6 +409,14 @@ export const useCalendarStore = defineStore('calendar', {
 
     setVoiceState(state) {
       this.voiceState = state
+    },
+
+    // 日程区麦克风：解析拆不出时，把原文转交给 AI 对话抽屉理解
+    openAgentWithMessage(text) {
+      this.agentPendingMessage = text || ''
+    },
+    clearAgentPendingMessage() {
+      this.agentPendingMessage = null
     },
 
     /** 弹出识别文本确认框（action=confirm_required） */
@@ -489,28 +519,95 @@ export const useCalendarStore = defineStore('calendar', {
 
     // ─── [Day4 增强] 火车票查询 ───────────────────────────────
 
-    /** 加载有火车站的城市列表（打开面板时调用一次）。后端离线则跳过。 */
-    async fetchTrainCities() {
+    /** 加载有火车站的国家列表（中国置顶）。后端离线则跳过。
+     *  force=true 时强制刷新；国家集合变化（站点数据刷新后）则清空城市/车站缓存，避免残留失效国家。 */
+    async fetchTrainCountries(force = false) {
       const backend = useBackend()
       if (!backend.online.value) return
-      if (this.trainCities.length) return  // 已加载
+      if (this.trainCountries.length && !force) return
       try {
-        const res = await getTrainCities()
-        this.trainCities = res.data || []
+        const res = await getCountries('train')
+        const list = res.data || []
+        const before = this.trainCountries.map((c) => c.name).join(',')
+        const after = list.map((c) => c.name).join(',')
+        if (before !== after) {
+          this.trainCitiesByCountry = {}
+          this.trainStationsCache = {}
+        }
+        this.trainCountries = list
       } catch { /* 拦截器已 toast */ }
     },
 
-    /** 加载某城市的火车站列表（选城市时调用，带缓存）。后端离线则返回空。 */
-    async fetchStationsForCity(city) {
+    /** 加载指定国家下有火车站的城市列表（按国家缓存）。后端离线则跳过。 */
+    async fetchTrainCities(country = '中国') {
+      const backend = useBackend()
+      if (!backend.online.value) return
+      if (this.trainCitiesByCountry[country]?.length) return
+      try {
+        const res = await getTrainCities(country)
+        this.trainCitiesByCountry = { ...this.trainCitiesByCountry, [country]: res.data || [] }
+      } catch { /* 拦截器已 toast */ }
+    },
+
+    /** 加载某城市的火车站列表（选城市时调用，按「国家|城市」缓存）。后端离线则返回空。 */
+    async fetchStationsForCity(city, country = '中国') {
       const backend = useBackend()
       if (!backend.online.value) return []
       if (!city) return []
-      if (this.trainStationsCache[city]) return this.trainStationsCache[city]
+      const key = `${country}|${city}`
+      if (this.trainStationsCache[key]) return this.trainStationsCache[key]
       try {
-        const res = await getStationsByCity(city)
+        const res = await getStationsByCity(city, country)
         const stations = res.data || []
-        this.trainStationsCache[city] = stations
+        this.trainStationsCache[key] = stations
         return stations
+      } catch {
+        return []
+      }
+    },
+
+    /** 加载有机场的国家列表（中国置顶）。后端离线则跳过。
+     *  force=true 时强制刷新；国家集合变化则清空机场城市/站点缓存。 */
+    async fetchAirportCountries(force = false) {
+      const backend = useBackend()
+      if (!backend.online.value) return
+      if (this.airportCountries.length && !force) return
+      try {
+        const res = await getCountries('airport')
+        const list = res.data || []
+        const before = this.airportCountries.map((c) => c.name).join(',')
+        const after = list.map((c) => c.name).join(',')
+        if (before !== after) {
+          this.airportCitiesByCountry = {}
+          this.airportStationsCache = {}
+        }
+        this.airportCountries = list
+      } catch { /* 拦截器已 toast */ }
+    },
+
+    /** 加载指定国家下有机场的城市列表（切换到机场模式/换国家时调用，按国家缓存）。 */
+    async fetchAirportCities(country = '中国') {
+      const backend = useBackend()
+      if (!backend.online.value) return
+      if (this.airportCitiesByCountry[country]?.length) return
+      try {
+        const res = await getAirportCities(country)
+        this.airportCitiesByCountry = { ...this.airportCitiesByCountry, [country]: res.data || [] }
+      } catch { /* 拦截器已 toast */ }
+    },
+
+    /** 加载某城市的机场列表（选城市时调用，按「国家|城市」缓存）。 */
+    async fetchAirportsForCity(city, country = '中国') {
+      const backend = useBackend()
+      if (!backend.online.value) return []
+      if (!city) return []
+      const key = `${country}|${city}`
+      if (this.airportStationsCache[key]) return this.airportStationsCache[key]
+      try {
+        const res = await getAirportsByCity(city, country)
+        const list = res.data || []
+        this.airportStationsCache[key] = list
+        return list
       } catch {
         return []
       }
@@ -542,6 +639,52 @@ export const useCalendarStore = defineStore('calendar', {
         // 拦截器已 toast
       } finally {
         this.trainQueryLoading = false
+      }
+    },
+
+    /** 查询航班（第三方机票 API，按机场三字码 + 日期） */
+    async searchFlights(fromCode, toCode, date) {
+      const backend = useBackend()
+      if (!backend.online.value) return
+      this.flightLoading = true
+      this.flightError = ''
+      this.flightResults = []
+      this.flightQueried = true
+      try {
+        const res = await searchFlightsApi(fromCode, toCode, date)
+        const d = res.data || {}
+        this.flightResults = d.flights || []
+        this.flightError = d.error || d.hint || ''
+      } catch {
+        this.flightError = '机票查询失败，请稍后重试'
+      } finally {
+        this.flightLoading = false
+      }
+    },
+
+    /** 查询航班实时状态（航班号含航司二字码 + 日期，飞常准） */
+    async queryFlightStatus(flightNo, date) {
+      const backend = useBackend()
+      if (!backend.online.value) return
+      this.flightStatusLoading = true
+      this.flightStatusError = ''
+      this.flightStatus = null
+      this.flightStatusQueried = true
+      try {
+        const res = await queryFlightStatusApi(flightNo, date)
+        const d = res.data || {}
+        if (d.error) {
+          this.flightStatusError = d.error
+        } else if (d.hint && !d.detail) {
+          // 未配置 key 等友好提示
+          this.flightStatusError = d.hint
+        } else {
+          this.flightStatus = d
+        }
+      } catch {
+        this.flightStatusError = '航班状态查询失败，请稍后重试'
+      } finally {
+        this.flightStatusLoading = false
       }
     },
   },

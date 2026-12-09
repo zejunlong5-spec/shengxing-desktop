@@ -1,0 +1,885 @@
+"""agent/tools.py —— 把现有业务能力包装成 LLM 可调用的工具。
+
+工具直接调用同进程的业务函数（crud / agenda / routes.flights），不走 HTTP，
+避免重复的参数校验与序列化开销。
+
+对外暴露：
+    get_tools()        → OpenAI function-calling schema 列表（传给 LLM）
+    execute_tool(name, args) → 执行结果字符串（喂回 LLM 作为 tool message）
+    get_tool_names()   → 工具名列表
+"""
+import json
+import inspect
+import urllib.request
+from datetime import datetime
+from typing import Dict, Any, List, Callable
+
+try:
+    from loguru import logger
+except ImportError:
+    import logging
+    logger = logging.getLogger("agent.tools")
+
+
+# ── 结果统一信封（喂回 LLM 的字符串）───────────────────────────────
+def _ok(data: Any, msg: str = "") -> str:
+    return json.dumps({"ok": True, "msg": msg, "data": data},
+                      ensure_ascii=False, default=str)
+
+
+def _err(msg: str) -> str:
+    return json.dumps({"ok": False, "msg": msg}, ensure_ascii=False)
+
+
+# WMO 天气代码 → 中文（Open-Meteo 用，数据真实）
+_WMO_CN = {
+    0: "晴", 1: "大部晴朗", 2: "局部多云", 3: "阴",
+    45: "雾", 48: "雾凇",
+    51: "小毛毛雨", 53: "毛毛雨", 55: "大毛毛雨",
+    61: "小雨", 63: "中雨", 65: "大雨",
+    71: "小雪", 73: "中雪", 75: "大雪", 77: "雪粒",
+    80: "阵雨", 81: "中阵雨", 82: "大阵雨",
+    85: "阵雪", 86: "大阵雪",
+    95: "雷暴", 96: "雷暴伴小冰雹", 99: "雷暴伴大冰雹",
+}
+
+
+# ════════════════════════════════════════════════════════════════════
+# 工具实现
+# ════════════════════════════════════════════════════════════════════
+
+def _get_current_time(args: Dict) -> str:
+    now = datetime.now()
+    weekdays = ["周一", "周二", "周三", "周四", "周五", "周六", "周日"]
+    return _ok({
+        "datetime": now.strftime("%Y-%m-%d %H:%M:%S"),
+        "date": now.strftime("%Y-%m-%d"),
+        "time": now.strftime("%H:%M"),
+        "weekday": weekdays[now.weekday()],
+        "timestamp": int(now.timestamp()),
+    })
+
+
+def _create_event(args: Dict) -> str:
+    title = (args.get("title") or "").strip()
+    event_date = (args.get("event_date") or "").strip()
+    event_time = (args.get("event_time") or "").strip()
+    if not title or not event_date or not event_time:
+        return _err("创建日程需要 title、event_date(YYYY-MM-DD)、event_time(HH:MM)")
+    description = args.get("description", "") or ""
+    category = args.get("category", "default") or "default"
+    reminder = bool(args.get("reminder", True))
+    force = bool(args.get("force", False))
+
+    # 冲突检查（与 routes/events 保持一致）
+    if not force:
+        try:
+            from conflict import check_conflict, describe_conflicts
+            conflicts = check_conflict(event_date, event_time)
+            if conflicts:
+                return _ok(
+                    {"conflict": True, "conflicts": conflicts,
+                     "message": describe_conflicts(conflicts)},
+                    "该时段已有日程冲突，请向用户说明并确认是否强制创建（force=true）或换时间",
+                )
+        except Exception as e:
+            logger.warning(f"冲突检查失败: {e}")
+
+    try:
+        from crud import add_event, get_event_by_id
+        eid = add_event(title, event_date, event_time, description, category, reminder)
+        return _ok(get_event_by_id(eid), "日程已创建")
+    except Exception as e:
+        logger.exception("create_event 失败")
+        return _err(f"创建日程失败：{e}")
+
+
+def _query_events(args: Dict) -> str:
+    try:
+        from crud import (get_events_by_date, get_events_by_month,
+                          get_events_by_range, search_events, get_all_events)
+        keyword = args.get("keyword")
+        date = args.get("date")
+        year = args.get("year")
+        month = args.get("month")
+        start_date = args.get("start_date")
+        end_date = args.get("end_date")
+
+        if keyword and date:
+            rows = search_events(keyword, date)
+        elif keyword:
+            rows = search_events(keyword)
+        elif start_date and end_date:
+            rows = get_events_by_range(start_date, end_date)
+        elif date:
+            rows = get_events_by_date(date)
+        elif year and month:
+            rows = get_events_by_month(int(year), int(month))
+        else:
+            rows = get_all_events()
+
+        slim = [{
+            "id": r.get("id"),
+            "title": r.get("title"),
+            "event_date": r.get("event_date"),
+            "event_time": r.get("event_time"),
+            "category": r.get("category"),
+            "description": r.get("description"),
+            "reminder": r.get("reminder"),
+        } for r in rows]
+        return _ok(slim, f"共 {len(slim)} 条日程")
+    except Exception as e:
+        logger.exception("query_events 失败")
+        return _err(f"查询日程失败：{e}")
+
+
+def _update_event(args: Dict) -> str:
+    event_id = args.get("event_id")
+    if event_id is None:
+        return _err("修改日程需要 event_id（先 query_events 拿到）")
+    fields = {}
+    for k in ("title", "event_date", "event_time", "description", "category", "reminder"):
+        if args.get(k) is not None:
+            fields[k] = args[k]
+    if not fields:
+        return _err("没有可更新的字段")
+    force = bool(args.get("force", False))
+
+    try:
+        from crud import update_event, get_event_by_id
+        from conflict import check_conflict, describe_conflicts
+        # 改了日期/时间 → 重新冲突检查
+        if ("event_date" in fields or "event_time" in fields) and not force:
+            cur = get_event_by_id(event_id) or {}
+            nd = fields.get("event_date", cur.get("event_date"))
+            nt = fields.get("event_time", cur.get("event_time"))
+            conflicts = check_conflict(nd, nt, exclude_id=event_id)
+            if conflicts:
+                return _ok(
+                    {"conflict": True, "conflicts": conflicts,
+                     "message": describe_conflicts(conflicts)},
+                    "该时段已有日程冲突，请向用户确认是否强制修改（force=true）或换时间",
+                )
+        if not update_event(event_id, **fields):
+            return _err("更新失败，事件可能不存在")
+        return _ok(get_event_by_id(event_id), "日程已更新")
+    except Exception as e:
+        logger.exception("update_event 失败")
+        return _err(f"修改日程失败：{e}")
+
+
+def _delete_event(args: Dict) -> str:
+    event_id = args.get("event_id")
+    if event_id is None:
+        return _err("删除日程需要 event_id（先 query_events 拿到）")
+    try:
+        from crud import delete_event, get_event_by_id
+        ev = get_event_by_id(event_id)
+        if not delete_event(event_id):
+            return _err("删除失败，事件可能不存在")
+        return _ok(ev, "日程已删除")
+    except Exception as e:
+        logger.exception("delete_event 失败")
+        return _err(f"删除日程失败：{e}")
+
+
+def _query_trains(args: Dict) -> str:
+    from_station = (args.get("from_station") or "").strip()
+    to_station = (args.get("to_station") or "").strip()
+    if not from_station or not to_station:
+        return _err("查火车票需要 from_station 和 to_station（城市名或站名）")
+    start_date = args.get("start_date")
+    end_date = args.get("end_date")
+    try:
+        from agenda.train_query import query_trains
+        result = query_trains(from_station, to_station, start_date, end_date)
+        days = result.get("days", [])
+        slim_days = []
+        for day in days:
+            trains = []
+            for t in day.get("trains", [])[:8]:   # 每天最多 8 条，控 token
+                trains.append({
+                    "train_no": t.get("train_no"),
+                    "depart_time": t.get("depart_time"),
+                    "arrive_time": t.get("arrive_time"),
+                    "duration": t.get("duration"),
+                    "seats": t.get("seats"),
+                    "available": t.get("available"),
+                    "has_conflict": t.get("has_conflict"),
+                    "deeplink": t.get("deeplink"),
+                    "date": day.get("date"),
+                })
+            slim_days.append({"date": day.get("date"), "trains": trains})
+        return _ok({
+            "method": result.get("method"),
+            "from": from_station,
+            "to": to_station,
+            "days": slim_days,
+        }, f"查询完成，数据来源：{result.get('method')}（live=实时12306，fallback=无cookie降级）")
+    except Exception as e:
+        logger.exception("query_trains 失败")
+        return _err(f"查火车票失败：{e}")
+
+
+def _query_flights(args: Dict) -> str:
+    from_city = (args.get("from_city") or "").strip()
+    to_city = (args.get("to_city") or "").strip()
+    date = args.get("date")
+    if not from_city or not to_city:
+        return _err("查机票需要 from_city 和 to_city")
+    # 城市名 → 机场三字码
+    try:
+        from crud import get_stations_by_city
+        from_airports = get_stations_by_city(from_city, station_type="airport")
+        to_airports = get_stations_by_city(to_city, station_type="airport")
+        if not from_airports:
+            return _err(f"没找到「{from_city}」的机场，请确认城市名")
+        if not to_airports:
+            return _err(f"没找到「{to_city}」的机场，请确认城市名")
+        from_code = from_airports[0].get("station_code", "")
+        to_code = to_airports[0].get("station_code", "")
+    except Exception as e:
+        logger.exception("机场查询失败")
+        return _err(f"机场查询失败：{e}")
+    try:
+        from routes.flights import search_flights
+        resp = search_flights(from_code=from_code, to_code=to_code, date=date)
+        data = resp.get("data", {}) if isinstance(resp, dict) else {}
+        flights = data.get("flights", []) or []
+        ctrip_url = data.get("ctrip_url") or ""
+        cached = bool(data.get("cached", False))
+        slim = []
+        for f in flights[:12]:
+            slim.append({
+                "flightno": f.get("flightno"),
+                "airline": f.get("airline"),
+                "from": f.get("from_code"),
+                "to": f.get("to_code"),
+                "depart_time": f.get("depart_time"),
+                "arrive_time": f.get("arrive_time"),
+                "costtime": f.get("costtime"),
+                "stopnum": f.get("stopnum"),
+                "price": f.get("price") or f.get("minprice"),
+                "ctrip_url": f.get("ctrip_url") or ctrip_url,
+            })
+        msg = f"找到 {len(slim)} 个航班"
+        if cached:
+            msg += "（命中缓存，未消耗API次数）"
+        msg += "。票价和余票实时变动，请以携程为准，已附携程链接"
+        return _ok({
+            "from_city": from_city, "from_code": from_code,
+            "to_city": to_city, "to_code": to_code,
+            "date": date,
+            "configured": data.get("configured", True),
+            "ctrip_url": ctrip_url,
+            "cached": cached,
+            "flights": slim,
+        }, msg)
+    except Exception as e:
+        logger.exception("query_flights 失败")
+        return _err(f"查机票失败：{e}")
+
+
+# ── 实时航班状态：飞常准（延误 / 实时位置 / 准点率，真实数据，需 VARIFLIGHT_API_KEY）──
+def _query_flight_status(args: Dict) -> str:
+    flight_no = (args.get("flight_no") or "").strip().upper()
+    date = (args.get("date") or "").strip()
+    dep = (args.get("dep") or "").strip().upper()
+    arr = (args.get("arr") or "").strip().upper()
+    if not flight_no:
+        return _err("查航班状态需要 flight_no（航班号，含航司二字码，如 MU5102）")
+    try:
+        from routes.flights import flight_status
+        resp = flight_status(
+            flight_no=flight_no,
+            date=date or None,
+            dep=dep or None,
+            arr=arr or None,
+        )
+        data = resp.get("data", {}) if isinstance(resp, dict) else {}
+    except Exception as e:
+        logger.exception("query_flight_status 失败")
+        return _err(f"查航班状态失败：{e}")
+
+    if not data.get("configured", True):
+        return _err(data.get("hint") or "未配置飞常准 VARIFLIGHT_API_KEY")
+    if data.get("error"):
+        return _err(str(data["error"]))
+
+    detail = data.get("detail") or {}
+    loc = data.get("realtime_location")
+    punct = data.get("punctuality") or {}
+    slim = {
+        "flight_no": data.get("flight_no") or detail.get("flight_no") or flight_no,
+        "date": data.get("date"),
+        "airline": detail.get("airline"),
+        "dep": detail.get("dep"),
+        "arr": detail.get("arr"),
+        "dep_terminal": detail.get("dep_terminal"),
+        "arr_terminal": detail.get("arr_terminal"),
+        "scheduled_dep": detail.get("scheduled_dep"),
+        "actual_dep": detail.get("actual_dep"),
+        "scheduled_arr": detail.get("scheduled_arr"),
+        "actual_arr": detail.get("actual_arr"),
+        "status": detail.get("status"),
+        "checkin_counter": detail.get("checkin_counter"),
+        "gate": detail.get("gate"),
+        "aircraft_type": detail.get("aircraft_type"),
+        "aircraft_number": detail.get("aircraft_number"),
+        "on_time_rate": punct.get("on_time_rate") if isinstance(punct, dict) else None,
+        "realtime_location": loc,
+        "cached": bool(data.get("cached", False)),
+        "credits_used": data.get("credits_used", 0),
+        "fetched_at": data.get("fetched_at"),
+    }
+    msg = ("航班状态来自飞常准（真实数据）。以上字段均为接口真实返回，"
+           "缺失项请如实告知用户暂无数据，切勿编造；状态/位置有缓存，可提示 fetched_at。")
+    return _ok(slim, msg)
+
+
+# 中国天气网（weather.com.cn）城市代码 → 打开官网对应城市页用。
+# 覆盖常用城市；未命中回退官网首页，天气数据仍由 Open-Meteo 朗读，不影响主功能。
+_WEATHER_CN_CODES: Dict[str, str] = {
+    "北京": "101010100", "上海": "101020100", "广州": "101280101",
+    "深圳": "101280601", "杭州": "101210101", "南京": "101190101",
+    "苏州": "101190401", "成都": "101270101", "重庆": "101040100",
+    "武汉": "101200101", "长沙": "101250101", "西安": "101110101",
+    "天津": "101030100", "郑州": "101180101", "济南": "101120101",
+    "青岛": "101120201", "合肥": "101220101", "厦门": "101230201",
+    "福州": "101230101", "南昌": "101240101", "沈阳": "101070101",
+    "大连": "101070201", "哈尔滨": "101050101", "长春": "101060101",
+    "石家庄": "101090101", "太原": "101100101", "昆明": "101290101",
+    "贵阳": "101260101", "南宁": "101300101", "海口": "101310101",
+    "兰州": "101160101", "西宁": "101150101", "银川": "101170101",
+    "乌鲁木齐": "101130101", "拉萨": "101140101", "呼和浩特": "101080101",
+}
+
+
+def _weather_cn_page_url(city: str) -> str:
+    """城市 → 中国天气网官网页面 URL（未命中回退首页）。"""
+    code = _WEATHER_CN_CODES.get((city or "").strip())
+    if code:
+        return f"https://www.weather.com.cn/weather1d/{code}.shtml"
+    return "https://www.weather.com.cn/"
+
+
+# ── 天气：Open-Meteo 实时数据（免 key，真实）─────────────────────────
+def _query_weather(args: Dict) -> str:
+    city = (args.get("city") or "").strip()
+    if not city:
+        return _err("查天气需要 city（城市名）")
+    # 城市 → 经纬度：先查内置表，再地理编码
+    lat = lon = None
+    try:
+        from agenda.weather import CITY_GEO
+        if city in CITY_GEO:
+            lat, lon = CITY_GEO[city]
+    except Exception:
+        pass
+    if lat is None:
+        try:
+            from agent.map_tools import geocode
+            g = geocode(city)
+            if g:
+                lat, lon = g["lat"], g["lon"]
+        except Exception as e:
+            logger.warning(f"天气地理编码失败 {city}: {e}")
+    if lat is None:
+        return _err(f"没查到「{city}」的位置，请确认城市名")
+    url = (f"https://api.open-meteo.com/v1/forecast?latitude={lat}&longitude={lon}"
+           "&current=temperature_2m,relative_humidity_2m,apparent_temperature,weather_code,wind_speed_10m"
+           "&daily=weather_code,temperature_2m_max,temperature_2m_min,precipitation_probability_max"
+           "&timezone=Asia%2FShanghai&forecast_days=1")
+    try:
+        req = urllib.request.Request(url, headers={"User-Agent": "voice-calendar/1.0"})
+        with urllib.request.urlopen(req, timeout=15) as r:
+            d = json.loads(r.read().decode("utf-8"))
+    except Exception as e:
+        logger.exception("天气请求失败")
+        return _err(f"获取{city}天气失败：{e}")
+    cur = d.get("current", {}) or {}
+    daily = d.get("daily", {}) or {}
+    cond = _WMO_CN.get(cur.get("weather_code"), "未知")
+    today_cond = _WMO_CN.get((daily.get("weather_code") or [None])[0], "")
+    data = {
+        "city": city,
+        "updated_at": cur.get("time"),
+        "temperature": cur.get("temperature_2m"),
+        "feels_like": cur.get("apparent_temperature"),
+        "condition": cond,
+        "humidity": cur.get("relative_humidity_2m"),
+        "wind_speed": cur.get("wind_speed_10m"),
+        "today_high": (daily.get("temperature_2m_max") or [None])[0],
+        "today_low": (daily.get("temperature_2m_min") or [None])[0],
+        "today_precip_prob": (daily.get("precipitation_probability_max") or [None])[0],
+        "today_condition": today_cond,
+        "unit": "℃",
+        # 中国天气网官网对应城市页：前端识别到 weather.com.cn 会自动用浏览器打开，
+        # 用户可边听小伴念、边看官网页面（未命中城市编码时回退官网首页）。
+        "page_url": _weather_cn_page_url(city),
+    }
+    return _ok(data, f"{city}实时天气：{cond}，{data['temperature']}度，体感{data['feels_like']}度")
+
+
+# ── 定位：读前端传来的用户当前位置 ──────────────────────────────────
+def _get_location(args: Dict, session_id: str = "") -> str:
+    from agent.session_store import get_session_location
+    from agent.map_tools import reverse_geocode
+    loc = get_session_location(session_id) if session_id else None
+    if not loc:
+        return _err("还没拿到你的位置。请在应用里允许定位权限，或直接说一个地名让我查。")
+    lat, lon = loc["lat"], loc["lon"]
+    address = loc.get("address") or ""
+    if not address:
+        try:
+            address = reverse_geocode(lat, lon) or ""
+            if address:
+                loc["address"] = address
+        except Exception:
+            pass
+    return _ok({
+        "lat": lat, "lon": lon, "address": address,
+    }, f"你当前在：{address or f'北纬{lat}东经{lon}'}")
+
+
+# ── 周边/地点搜索：POI ──────────────────────────────────────────────
+def _search_poi(args: Dict, session_id: str = "") -> str:
+    keyword = (args.get("keyword") or "").strip()
+    city = (args.get("city") or "").strip()
+    if not keyword:
+        return _err("搜索需要 keyword（要找什么，如「餐厅」「加油站」「厕所」「医院」）")
+    lat = args.get("lat")
+    lon = args.get("lon")
+    if (lat is None or lon is None) and session_id:
+        from agent.session_store import get_session_location
+        loc = get_session_location(session_id)
+        if loc:
+            lat, lon = loc["lat"], loc["lon"]
+    try:
+        from agent.map_tools import search_poi as _search
+        res = _search(keyword, city=city, lat=lat, lon=lon, limit=8)
+    except Exception as e:
+        logger.exception("search_poi 失败")
+        return _err(f"搜索失败：{e}")
+    pois = res.get("pois", [])
+    slim = [{
+        "name": p.get("name"),
+        "address": (p.get("address") or "")[:60],
+        "distance": p.get("distance"),
+        "lat": p.get("lat"), "lon": p.get("lon"),
+        "nav_url": p.get("nav_url"),
+    } for p in pois]
+    return _ok({
+        "keyword": keyword, "city": city,
+        "source": res.get("source"),
+        "has_location": lat is not None,
+        "pois": slim,
+    }, res.get("msg") or f"找到 {len(slim)} 个结果")
+
+
+# ── 导航：生成高德导航链接（打开浏览器/高德 App，语音导航交给高德）──
+def _navigate_to(args: Dict, session_id: str = "") -> str:
+    dest = (args.get("destination") or "").strip()
+    if not dest:
+        return _err("导航需要 destination（要去哪，地名或地址）")
+    # 取当前定位 + 城市（城市用于地名消歧：如「东湖」优先在当前城市搜，避免跳到南昌东湖区）
+    from_lat = from_lon = None
+    city = ""
+    if session_id:
+        from agent.session_store import get_session_location
+        loc = get_session_location(session_id)
+        if loc:
+            from_lat, from_lon = loc["lat"], loc["lon"]
+            city = (loc.get("city") or "").strip()
+            if not city and from_lat is not None:
+                try:
+                    from agent.map_tools import get_city
+                    city = (get_city(from_lat, from_lon) or "").strip()
+                    if city:
+                        loc["city"] = city   # 缓存到会话，下次直接用
+                except Exception:
+                    pass
+    try:
+        from agent.map_tools import geocode, navigation_url
+        g = geocode(dest, city=city)
+        if not g and city:
+            g = geocode(dest)   # 限定城市没查到，放宽到全国再试一次
+    except Exception as e:
+        logger.exception("导航地理编码失败")
+        return _err(f"找不到「{dest}」的位置：{e}")
+    if not g:
+        return _err(f"没查到「{dest}」的位置，请换个说法")
+    coord = "gaode" if g.get("source") == "amap" else "wgs84"
+    nav_url = navigation_url(g["lat"], g["lon"], dest,
+                             from_lat=from_lat, from_lon=from_lon, coord=coord)
+    return _ok({
+        "destination": dest,
+        "address": g.get("address"),
+        "lat": g["lat"], "lon": g["lon"],
+        "from_here": from_lat is not None,
+        "city": city,
+        "nav_url": nav_url,
+    }, "已生成导航链接，会帮你打开高德导航，听着高德的语音播报走就行")
+
+
+# ── 语音校正位置：用户说「我在XX」时锚定到精确 POI，解决桌面 IP 定位不准 ──
+def _set_location(args: Dict, session_id: str = "") -> str:
+    address = (args.get("address") or "").strip()
+    if not address:
+        return _err("设置位置需要 address（地名或地址，如「武汉工程大学武昌校区」）")
+    if not session_id:
+        return _err("没有会话信息，无法保存位置")
+    try:
+        from agent.map_tools import geocode, reverse_geocode, get_city
+        from agent.session_store import get_session_location
+        # 先用当前定位的城市限定地理编码，避免「光谷广场」锚定到外地同名地点
+        cur_city = ""
+        loc = get_session_location(session_id)
+        if loc:
+            cur_city = (loc.get("city") or "").strip()
+            if not cur_city and loc.get("lat") is not None:
+                try:
+                    cur_city = (get_city(loc["lat"], loc["lon"]) or "").strip()
+                    if cur_city:
+                        loc["city"] = cur_city
+                except Exception:
+                    pass
+        g = geocode(address, city=cur_city) if cur_city else geocode(address)
+        if not g:
+            g = geocode(address)   # 带城市没查到，放宽到全国再试一次
+        if not g:
+            return _err(f"没查到「{address}」的位置，请换个更具体的说法（比如加上城市或校区名）")
+        lat, lon = g["lat"], g["lon"]
+        full_addr = (g.get("address") or "").strip() or address
+        city = ""
+        # 逆地理补全详细地址 + 城市（城市供后续地名消歧）
+        try:
+            r = reverse_geocode(lat, lon)
+            if r:
+                full_addr = r
+            city = (get_city(lat, lon) or "").strip()
+        except Exception:
+            pass
+        from agent.session_store import pin_session_location
+        pin_session_location(session_id, lat, lon, full_addr, city)
+        return _ok({
+            "lat": lat, "lon": lon, "address": full_addr, "city": city,
+            "pinned": True,
+        }, f"好的，已把你的位置设为：{full_addr}。之后附近搜索和导航都会从这里出发，直到你说新的位置。")
+    except Exception as e:
+        logger.exception("set_location 失败")
+        return _err(f"设置位置失败：{e}")
+
+
+def _remember(args: Dict) -> str:
+    category = (args.get("category") or "").strip()
+    key = (args.get("key") or "").strip()
+    value = (args.get("value") or "").strip()
+    if not key or not value:
+        return _err("记住一条信息需要 key 和 value")
+    try:
+        from agent.memory import remember
+        ok = remember(category, key, value)
+        if not ok:
+            return _err("保存记忆失败：key 或 value 为空")
+        return _ok({"category": category or "other", "key": key, "value": value},
+                   f"已记住：{key} = {value}")
+    except Exception as e:
+        logger.exception("remember 失败")
+        return _err(f"保存记忆失败：{e}")
+
+
+def _recall(args: Dict) -> str:
+    category = (args.get("category") or "").strip() or None
+    key = (args.get("key") or "").strip() or None
+    query = (args.get("query") or "").strip() or None
+    try:
+        from agent.memory import recall
+        rows = recall(category=category, key=key, query=query)
+        return _ok({"count": len(rows), "items": rows},
+                   f"找到 {len(rows)} 条相关记忆")
+    except Exception as e:
+        logger.exception("recall 失败")
+        return _err(f"读取记忆失败：{e}")
+
+
+# ════════════════════════════════════════════════════════════════════
+# 工具 schema（OpenAI function-calling 格式）+ 注册表
+# ════════════════════════════════════════════════════════════════════
+
+_SCHEMAS: List[Dict] = [
+    {
+        "type": "function",
+        "function": {
+            "name": "get_current_time",
+            "description": "获取当前日期、时间、星期。凡涉及「今天/明天/下周/几点」等时间表达，必须先调用本工具确认当前时间再推算，禁止凭感觉猜时间。",
+            "parameters": {"type": "object", "properties": {}, "required": []},
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "create_event",
+            "description": "在日历中创建一条日程，会自动检查时段冲突。用户说「提醒我…」「帮我记一下…」「添加日程…」时调用。",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "title": {"type": "string", "description": "日程标题，如「部门开会」「去北京」。必填。"},
+                    "event_date": {"type": "string", "description": "日期 YYYY-MM-DD。必填。"},
+                    "event_time": {"type": "string", "description": "时间 HH:MM（24小时制）。必填。"},
+                    "description": {"type": "string", "description": "备注，可空。"},
+                    "category": {"type": "string", "description": "分类：work/travel/personal/other，默认 default。"},
+                    "reminder": {"type": "boolean", "description": "是否到点提醒，默认 true。"},
+                    "force": {"type": "boolean", "description": "时段冲突时是否强制创建，默认 false。仅当用户明确确认接受冲突后才设 true。"},
+                },
+                "required": ["title", "event_date", "event_time"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "query_events",
+            "description": "查询日程。可按某天/某月/日期范围/关键词查询；不传参则返回全部。用户问「我今天有什么安排」「下周的日程」「有没有开会」时调用。",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "date": {"type": "string", "description": "某一天 YYYY-MM-DD。"},
+                    "year": {"type": "integer", "description": "年份，配合 month 查整月。"},
+                    "month": {"type": "integer", "description": "月份 1-12，配合 year。"},
+                    "start_date": {"type": "string", "description": "范围起 YYYY-MM-DD，配合 end_date。"},
+                    "end_date": {"type": "string", "description": "范围止 YYYY-MM-DD，配合 start_date。"},
+                    "keyword": {"type": "string", "description": "标题关键词模糊搜索。"},
+                },
+                "required": [],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "update_event",
+            "description": "修改一条日程。必须先 query_events 拿到 event_id。改日期/时间会重新检查冲突。",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "event_id": {"type": "integer", "description": "要修改的日程 ID。必填。"},
+                    "title": {"type": "string"},
+                    "event_date": {"type": "string", "description": "YYYY-MM-DD"},
+                    "event_time": {"type": "string", "description": "HH:MM"},
+                    "description": {"type": "string"},
+                    "category": {"type": "string"},
+                    "reminder": {"type": "boolean"},
+                    "force": {"type": "boolean", "description": "冲突时是否强制修改，默认 false。"},
+                },
+                "required": ["event_id"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "delete_event",
+            "description": "删除一条日程。必须先 query_events 拿到 event_id，且删除前必须向用户确认要删哪一条。",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "event_id": {"type": "integer", "description": "要删除的日程 ID。必填。"},
+                },
+                "required": ["event_id"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "query_trains",
+            "description": "查询火车票余票，按天返回有余票的车次，每条含 12306 预订链接 deeplink。出发地/目的地传城市名或站名即可。用户问「查票」「买票」「北京到上海的火车」时调用。",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "from_station": {"type": "string", "description": "出发城市或站名，如「北京」「北京南」。必填。"},
+                    "to_station": {"type": "string", "description": "到达城市或站名。必填。"},
+                    "start_date": {"type": "string", "description": "出发日期 YYYY-MM-DD，默认今天。"},
+                    "end_date": {"type": "string", "description": "结束日期 YYYY-MM-DD，查多天时传。"},
+                },
+                "required": ["from_station", "to_station"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "query_flights",
+            "description": "查询机票航班与参考票价，每条航班含携程预订链接 ctrip_url。传城市名，自动转换为机场三字码查询。用户问「查机票」「飞上海的航班」时调用。",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "from_city": {"type": "string", "description": "出发城市名，如「北京」。必填。"},
+                    "to_city": {"type": "string", "description": "到达城市名。必填。"},
+                    "date": {"type": "string", "description": "出发日期 YYYY-MM-DD，默认明天。"},
+                },
+                "required": ["from_city", "to_city"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "query_flight_status",
+            "description": "查询某航班的实时飞行状态：计划/实际起降时刻、是否延误、值机柜台/登机口、机型、飞机注册号、准点率，以及飞机在空中时的实时位置（经纬度/高度）。数据源飞常准，数据真实。当用户问「MU5102 现在到哪了」「这个航班延误了吗」「航班准点率多少」「查飞机实时位置/追踪航班」时调用。需要航班号（如 MU5102），可选日期与起降机场三字码。若未配置 VARIFLIGHT_API_KEY 会返回配置提示，请转告用户去 ai.variflight.com 注册（送 50 元）拿 key 后写入后端 .env。",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "flight_no": {"type": "string", "description": "航班号，含航司二字码，如 MU5102、CA1111。必填。"},
+                    "date": {"type": "string", "description": "航班日期 YYYY-MM-DD，默认今天。"},
+                    "dep": {"type": "string", "description": "出发机场三字码，如 PEK，可选，帮助精确定位。"},
+                    "arr": {"type": "string", "description": "到达机场三字码，如 SHA，可选。"},
+                },
+                "required": ["flight_no"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "query_weather",
+            "description": "查询某城市的实时天气（温度、体感、天气现象、湿度、风力、今日高低温、降水概率）。数据来自 Open-Meteo，真实实时。用户问「天气怎么样」「北京冷不冷」「下雨吗」时调用。",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "city": {"type": "string", "description": "城市名，如「北京」「上海」。必填。"},
+                },
+                "required": ["city"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "get_location",
+            "description": "获取用户当前的位置（经纬度 + 地址）。位置由前端定位后传入。用户问「我在哪」「我现在在什么位置」，或附近搜索/导航需要起点时调用。",
+            "parameters": {"type": "object", "properties": {}, "required": []},
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "search_poi",
+            "description": "搜索周边或指定地点的兴趣点（餐厅、加油站、厕所、医院、景点等）。不传坐标时自动用用户当前定位做附近搜索；传 city 则在该城市搜索。每条结果含导航链接 nav_url。用户问「附近有什么吃的」「哪有加油站」「北京有什么景点」时调用。",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "keyword": {"type": "string", "description": "要找什么，如「餐厅」「厕所」「加油站」「医院」「景点」。必填。"},
+                    "city": {"type": "string", "description": "限定城市，可空；空则用当前定位附近搜。"},
+                },
+                "required": ["keyword"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "navigate_to",
+            "description": "生成去某地的导航链接（高德导航），会自动帮用户打开浏览器或高德 App，语音导航由高德播报。用户说「导航去XX」「带我去XX」「怎么去XX」时调用。",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "destination": {"type": "string", "description": "目的地，地名或地址，如「北京西站」「天安门」。必填。"},
+                },
+                "required": ["destination"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "set_location",
+            "description": "把用户当前位置校正/锚定到一个精确地点。桌面端没有 GPS，IP 定位只到区级、经常不准；当用户说「我在XX」「我的位置是XX」「我现在在XX门口」「定位不准，我其实在XX」，或附近搜索/导航结果明显偏离时，调用本工具把位置锚定到精确 POI。锚定后所有附近搜索和导航都从这里出发，直到用户说新的位置。",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "address": {"type": "string", "description": "用户所在的精确地名或地址，如「武汉工程大学武昌校区」「光谷广场地铁站」。必填。"},
+                },
+                "required": ["address"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "remember",
+            "description": "把用户的一条长期信息记下来，跨会话保留。适用于：用户偏好（如「我喜欢靠窗」「播报简洁点」）、常去地点（如「我家在XX」「公司在XX」）、常用路线/车次（如「我常坐 G1 次北京南到上海虹桥」）、相关人物。当用户明确说出这类应长期记住的信息时调用；一次性的日程、临时问题不要记。已记住的信息下次对话会自动显示给你，不用重复记。",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "category": {"type": "string", "description": "分类：preference(偏好)/location(地点)/route(路线车次)/person(人物)/other，默认 other。"},
+                    "key": {"type": "string", "description": "记忆的键，简短描述，如「常用出发站」「家」「播报风格」。必填。"},
+                    "value": {"type": "string", "description": "记忆的内容。必填。"},
+                },
+                "required": ["key", "value"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "recall",
+            "description": "查找之前记住的用户长期信息。需要用到用户偏好、常去地点、常用路线时调用（也可不调用——每次对话开始时已有的记忆会直接显示给你，recall 用于按关键词精确搜）。",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "category": {"type": "string", "description": "按分类过滤：preference/location/route/person/other，可空。"},
+                    "key": {"type": "string", "description": "按键精确匹配，可空。"},
+                    "query": {"type": "string", "description": "关键词，在键和值里模糊搜，可空。"},
+                },
+                "required": [],
+            },
+        },
+    },
+]
+
+_HANDLERS: Dict[str, Callable] = {
+    "get_current_time": _get_current_time,
+    "create_event": _create_event,
+    "query_events": _query_events,
+    "update_event": _update_event,
+    "delete_event": _delete_event,
+    "query_trains": _query_trains,
+    "query_flights": _query_flights,
+    "query_flight_status": _query_flight_status,
+    "query_weather": _query_weather,
+    "get_location": _get_location,
+    "search_poi": _search_poi,
+    "navigate_to": _navigate_to,
+    "set_location": _set_location,
+    "remember": _remember,
+    "recall": _recall,
+}
+
+
+def get_tools() -> List[Dict]:
+    """返回给 LLM 的 function-calling 工具列表。"""
+    return _SCHEMAS
+
+
+def get_tool_names() -> List[str]:
+    return list(_HANDLERS.keys())
+
+
+def execute_tool(name: str, args: Dict, session_id: str = "") -> str:
+    """执行工具，返回字符串结果（喂回 LLM）。未知工具返回错误描述。
+
+    session_id 传给需要读取会话上下文的工具（如定位、附近搜索、导航起点）。
+    """
+    handler = _HANDLERS.get(name)
+    if not handler:
+        return _err(f"未知工具：{name}")
+    try:
+        params = inspect.signature(handler).parameters
+        if "session_id" in params:
+            return handler(args or {}, session_id)
+        return handler(args or {})
+    except Exception as e:
+        logger.exception(f"工具 {name} 执行异常")
+        return _err(f"工具 {name} 执行异常：{e}")

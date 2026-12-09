@@ -5,6 +5,11 @@
       <div class="hero-badge">{{ p.competition }} · {{ p.stage }}</div>
       <h2 class="hero-title">{{ p.name }}</h2>
       <p class="hero-slogan">{{ p.slogan }}</p>
+      <div class="hero-highlight">
+        <span>🪟 桌面宠物「小伴」常驻桌面</span>
+        <span>🎙️ 喊一声即唤醒 · 离线可用</span>
+        <span>♿ 全语音闭环 · 视障可独立使用</span>
+      </div>
       <div class="hero-tags">
         <el-tag effect="dark" type="primary">{{ p.category }}</el-tag>
         <el-tag effect="plain">{{ p.field }}</el-tag>
@@ -21,9 +26,11 @@
     <section class="intro-block">
       <h3><span>01</span>项目背景与要解决的问题</h3>
       <p class="block-text">
-        大学生与职场人的日程分散在聊天记录、纸质便签和多个 App 中，记录门槛高、提醒易遗漏；
-        临时出行还需要在日历、地图、购票平台之间反复切换。作品以「语音一句话」为入口，
-        把日程记录、冲突检测、主动提醒与出行规划收敛到同一条链路中。
+        日程分散在聊天记录、纸质便签和多个 App 中，记录门槛高、提醒易遗漏；临时出行还要在日历、
+        地图、购票平台之间反复切换。现有通用 AI 助手大多只是「信息员」——问一句答一句，能查到票、
+        给个链接，却不会把下单、导航、记日程这一整串事替你做完整，更没法让看不见的用户独立使用。
+        作品以「语音一句话」为入口，把查票、订票引导、天气、地图导航与日程管理串成一条确定性闭环；
+        桌面宠物「小伴」常驻屏幕、不挡操作，喊一声即唤醒，一句话直接把事办成。
       </p>
       <div class="pain-grid">
         <div class="pain-card" v-for="item in pains" :key="item.title">
@@ -46,15 +53,16 @@
         </div>
       </div>
       <p class="block-note">
-        前端 Vue 3 + Vite + Element Plus + Pinia；后端 FastAPI + SQLite；
-        语音识别采用本地 Vosk 离线模型，语义解析采用 LLM 主路径并以规则引擎兜底，
-        保证断网或模型不可用时仍可完成基础日程操作。
+        桌面端基于 Electron，桌面宠物「小伴」是一个透明置顶、鼠标穿透的常驻小窗，可拖动、有表情、带右键菜单；
+        唤醒词「小伴」在前端用 WASM 离线运行（Sherpa-ONNX KWS），断网也能喊；
+        语音识别采用本地 Vosk 离线模型（可切阿里云），回复用 edge-tts 语音播报，语义解析采用 LLM 主路径并以规则引擎兜底；
+        音频链路带看门狗自愈，被其他应用抢占麦克风或音频服务崩溃后能自动恢复，保证断网或异常时仍可完成基础操作。
       </p>
     </section>
 
     <!-- ── 03 创新点 ────────────────────────────────────────── -->
     <section class="intro-block">
-      <h3><span>03</span>创新点</h3>
+      <h3><span>03</span>核心亮点 · 与通用 AI 的差距</h3>
       <div class="feature-grid">
         <div class="feature-card" v-for="item in features" :key="item.title">
           <div class="feature-index">{{ item.index }}</div>
@@ -121,6 +129,7 @@
         <span>作品阶段：可运行系统 + 完整源码</span>
         <span>可展示形式：现场演示、源码、运行截图</span>
         <span>部署方式：本地一键启动 / Docker</span>
+        <span>下一步计划：应用内步行语音导航（持续定位 + 拐点提醒）</span>
       </div>
     </section>
 
@@ -128,10 +137,11 @@
     <section class="intro-block">
       <h3><span>06</span>现场演示路线（约 3 分钟）</h3>
       <ol class="demo-steps">
-        <li><strong>语音新增：</strong>说“明天下午三点开会”，展示识别、解析与确认入库。</li>
-        <li><strong>冲突检测与修改：</strong>再新增同一时段日程，触发冲突提示并演示改期。</li>
-        <li><strong>出行串联：</strong>说“明天从上海到北京”，展示车次查询与行程计划。</li>
-        <li><strong>成果数据：</strong>停留在本页，展示实时统计与近 7 天趋势。</li>
+        <li><strong>唤醒小伴：</strong>直接喊「小伴」，桌面宠物切到聆听态并语音应答，展示无需开 App、无需动手的离线唤醒。</li>
+        <li><strong>语音查票：</strong>说“明天从武汉到北京的高铁”，展示 12306 实时车次、票价与余票。</li>
+        <li><strong>一句话出行：</strong>说“明天去上海”，展示查票、天气、定位与日程一并处理，并打开高德导航。</li>
+        <li><strong>找地方并跳转：</strong>说“带我去最近的地铁站”，展示就近 POI 搜索与导航页面自动打开。</li>
+        <li><strong>数据说话：</strong>停留在本页，展示实时统计与近 7 天趋势。</li>
       </ol>
     </section>
   </div>
@@ -148,45 +158,57 @@ const stats = ref({ events: {}, voice: {}, system: {} })
 
 const pains = [
   { icon: '⌨️', title: '记录成本高', desc: '打开 App、选日期、填表单，临时想法常常来不及记录。' },
-  { icon: '🔔', title: '提醒易遗漏', desc: '日程、提醒和出行分散在不同平台，关键节点缺乏统一提醒。' },
-  { icon: '🚄', title: '出行规划割裂', desc: '查票、看天气、排日程反复切换应用，时间成本高。' },
+  { icon: '🔀', title: '一件事要在多个 App 里拼', desc: '查票、看天气、排日程、找路，每个环节换一个 App，全靠自己串联收尾。' },
+  { icon: '🤖', title: '通用 AI 只是「信息员」', desc: '问一句答一句，能查到票、给张卡片，但下单、导航、记日程还得你自己一步步点，事没替你做完整。' },
 ]
 
 const archLayers = [
-  { name: '交互层', items: ['Vue 3', 'Element Plus', 'Pinia', 'IndexedDB 本地缓存'] },
-  { name: '语音语义层', items: ['本地 Vosk 离线识别', 'LLM 意图解析', '规则引擎兜底', '模糊事件匹配'] },
-  { name: '业务服务层', items: ['FastAPI', '日程 CRUD', '冲突检测', 'SSE 主动提醒', '12306 / 天气 / 地铁'] },
-  { name: '数据层', items: ['SQLite（WAL）', '本地优先同步', '运行指标埋点'] },
+  { name: '桌宠层', items: ['Electron 透明置顶窗口', '鼠标穿透 / 拖动 / 右键菜单', '多表情动画', '托盘 + 全局快捷键'] },
+  { name: '语音层', items: ['Sherpa-ONNX 唤醒词「小伴」（前端 WASM 离线）', 'Vosk 离线 ASR（可切阿里云）', 'edge-tts 语音播报', '音频看门狗自愈'] },
+  { name: '交互层', items: ['Vue 3', 'Element Plus', 'Pinia', 'IndexedDB 本地缓存', 'Electron 桌面端'] },
+  { name: '语义层', items: ['LLM 意图解析', '规则引擎兜底', '模糊事件匹配', '出行领域编排'] },
+  { name: '业务服务层', items: ['FastAPI', '日程 CRUD', '冲突检测', 'SSE 主动提醒', '12306 / 天气 / 地铁 / 高德导航'] },
+  { name: '数据层', items: ['SQLite（WAL）', '本地优先双写同步', '运行指标埋点'] },
 ]
 
 const features = [
   {
     index: 'A',
-    title: '一句话完成日程闭环',
-    desc: 'ASR → LLM 意图解析 → 模糊匹配 → 前端确认，单接口返回可直接使用的结构化参数，减少多次交互。',
+    title: '桌面宠物「小伴」：常驻桌面，喊一声就办事',
+    desc: '一个透明、置顶、不挡鼠标操作的小窗常驻桌面——能拖动、有表情、带右键菜单。无需打开 App、不用点按钮，喊一声「小伴」立刻唤醒开始聆听，说完自动识别并语音播报结果。唤醒词在前端用 WASM 离线运行，断网也能喊。',
   },
   {
     index: 'B',
-    title: '本地优先，弱网可用',
-    desc: '前端 IndexedDB 缓存与后端 SQLite 双写，后端不可用时仍能查看与编辑本地日程。',
+    title: '全语音闭环，看不见也能独立完成',
+    desc: '从唤醒、说话到结果播报全链路语音，不依赖看屏幕或点击——链接自动打开、日程自动写入、回复自动念出来。开车、做饭、双手被占用时一句话办完；对视障与操作不便用户，从「依赖他人协助」变为「自己就能办妥」。',
   },
   {
     index: 'C',
-    title: '日程与出行自动串联',
-    desc: '识别出行意图后联动车站数据、12306 车次、天气与地铁信息，直接生成行程计划。',
+    title: '不是「问答」，是「代办」',
+    desc: '一句「明天去上海出差」，自动连续完成查票、比价、看天气、定位、写入日程并打开导航，全程不必再切 App、再点按钮。通用 AI 一问一答，这串流程得你自己串、自己收尾。',
   },
   {
     index: 'D',
-    title: '主动提醒与语音播报',
-    desc: '后台轮询 + SSE 实时推送，配合 TTS 播报，提醒不依赖页面常驻。',
+    title: '端侧整合，够得到你电脑里的东西',
+    desc: '真实读取本机定位并做坐标纠偏（街道级，而非 IP 猜城市）、读写本地日程、真正在你机器上打开购票与导航页面；云端聊天框式 agent 够不到这些本机能力，看得见却点不到。',
+  },
+  {
+    index: 'E',
+    title: '本地优先，断网不断服务、数据不出本机',
+    desc: '前端 IndexedDB 与后端 SQLite 双写，断网仍可查看和编辑日程，联网后自动同步；唤醒词与语音识别均可离线运行，定位与日程数据默认不上传云端。',
+  },
+  {
+    index: 'F',
+    title: '领域确定性编排，稳定不漏步',
+    desc: '出行预置固定闭环，不靠模型每次临场决定下一步，因此不漏步、不断链、响应更稳；音频链路带看门狗，被其他应用抢占麦克风或音频服务崩溃后能自动重启恢复。',
   },
 ]
 
 const values = [
-  '面向校园与个人场景，降低日程记录门槛，帮助时间管理困难群体（含适老化场景）更轻松地使用数字工具。',
-  '本地优先架构在弱网、断网环境下仍可工作，适合教室、地铁、会议室等网络不稳定场景。',
-  '语音交互 + 主动提醒可作为无障碍辅助能力，为视障或操作不便用户提供替代入口。',
-  '技术栈通用、部署成本低，可迁移到企业会议管理、社区养老服务等场景。',
+  '视障与操作不便用户：全语音闭环 + 结果自动播报与入库，从「依赖他人协助」变为「独立完成查票、排程、导航」。',
+  '普通用户：开车、做饭、双手被占用时，喊一声「小伴」把「查票—比价—订票页—日程—导航」整串办完，而不只是查个信息。',
+  '把通用 AI 的「最后一公里」补上：从「能聊、能搜」推进到「能把整件事替你办成」。',
+  '技术栈通用、部署成本低，可迁移到企业会务、社区养老、无障碍服务等场景。',
 ]
 
 const intentLabels = [
@@ -266,6 +288,20 @@ onMounted(loadStats)
   margin: 0 0 14px;
   font-size: 14px;
   opacity: 0.9;
+}
+.hero-highlight {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-bottom: 16px;
+}
+.hero-highlight span {
+  font-size: 12.5px;
+  padding: 5px 12px;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.16);
+  border: 1px solid rgba(255, 255, 255, 0.28);
+  white-space: nowrap;
 }
 .hero-tags {
   display: flex;

@@ -1,0 +1,734 @@
+// 声行 Electron 主进程
+// 职责：启动本地后端（FastAPI + 本地 Vosk ASR），创建桌面窗口，关窗即停服。
+// 本机专用：后端通过项目内的 .venv Python 运行（不重新 PyInstaller 打包）。
+const { app, BrowserWindow, shell, ipcMain, session, screen, Tray, Menu, nativeImage, globalShortcut } = require('electron')
+const path = require('path')
+const fs = require('fs')
+const { spawn, exec } = require('child_process')
+const http = require('http')
+
+// ── 崩溃诊断：定位静默退出 ────────────────────────────────────────
+let crashLog = null
+try { crashLog = fs.createWriteStream('D:\\timeplay\\crash.log', { flags: 'a' }) } catch (e) {}
+function diag(s) { try { if (crashLog) crashLog.write(`[${new Date().toISOString()}] ${s}\n`) } catch (e) {} }
+diag('==== main 启动 ====')
+process.on('uncaughtException', (e) => diag('uncaughtException: ' + (e && e.stack ? e.stack : e)))
+process.on('unhandledRejection', (e) => diag('unhandledRejection: ' + (e && e.stack ? e.stack : e)))
+app.on('render-process-gone', (_e, _wc, details) => diag('render-process-gone: ' + JSON.stringify(details)))
+app.on('child-process-gone', (_e, details) => diag('child-process-gone: ' + JSON.stringify(details)))
+app.on('will-quit', () => { try { globalShortcut.unregisterAll() } catch (e) {} diag('app will-quit') })
+app.on('window-all-closed', () => diag('app window-all-closed'))
+
+// 让 AppData 目录、任务栏等显示为中文产品名（须在 ready 前设置）
+app.setName('声行')
+// 统一 AppUserModelID：让 Windows 把主窗口和桌宠窗口正确归到同一个声行分组，
+// 配合桌宠的 skipTaskbar，避免桌宠在任务栏悬停预览里露出一块"网页"缩略图。
+app.setAppUserModelId('com.shengxing.desktop')
+
+const isDev = !app.isPackaged || !!process.env.ELECTRON_DEV
+
+// ── 后端位置（可被环境变量覆盖）──────────────────────────────────────
+// 主进程位于 frontend/electron/，项目根 = 上两级；不硬编码盘符，项目整体搬迁后自动适配
+const PROJECT_ROOT = path.join(__dirname, '..', '..')
+const BACKEND_DIR =
+  process.env.VOICE_CALENDAR_BACKEND_DIR ||
+  path.join(PROJECT_ROOT, 'calendar_backend')
+const PYTHON =
+  process.env.VOICE_CALENDAR_PYTHON ||
+  path.join(BACKEND_DIR, '.venv', 'Scripts', 'python.exe')
+const BACKEND_PORT = 8000
+const BACKEND_HOST = '127.0.0.1'
+
+let mainWindow = null
+let petWindow = null
+let backendProc = null
+let backendLogStream = null
+let registeredHotkey = ''   // 实际注册成功的全局快捷键（切换桌宠），供托盘菜单/提示展示
+let tray = null            // 系统托盘：关主窗口后驻留入口
+let isQuitting = false     // true 时 close 事件不再拦截，真正退出
+
+// ── ffmpeg 目录（pydub 依赖）────────────────────────────────────────
+function getFfmpegDir() {
+  const candidates = [
+    'C:\\Users\\Loen\\AppData\\Local\\Microsoft\\WinGet\\Packages\\Gyan.FFmpeg_Microsoft.Winget.Source_8wekyb3d8bbwe\\ffmpeg-9.1-full_build\\bin',
+    'C:\\Program Files\\ffmpeg\\bin',
+    'C:\\ffmpeg\\bin',
+  ]
+  for (const dir of candidates) {
+    if (fs.existsSync(path.join(dir, 'ffmpeg.exe'))) return dir
+  }
+  // 退而求其次：从 PATH 里找
+  const p = process.env.PATH || ''
+  for (const seg of p.split(';')) {
+    if (seg && fs.existsSync(path.join(seg, 'ffmpeg.exe'))) return seg
+  }
+  return null
+}
+
+function buildBackendEnv() {
+  const env = { ...process.env }
+  const ffmpegDir = getFfmpegDir()
+  if (ffmpegDir) env.PATH = ffmpegDir + ';' + (env.PATH || '')
+  env.PYTHONIOENCODING = 'utf-8'
+  env.PYTHONUTF8 = '1'
+  // 数据库持久化到 userData：避免 electron-builder 重新打包时把 resources/ 里的库覆盖成空库，
+  // 导致用户日程数据丢失。首次运行若 userData 无库但后端目录有现成库，则迁移过去。
+  try {
+    const userDb = path.join(app.getPath('userData'), 'calendar.db')
+    if (!fs.existsSync(userDb)) {
+      const srcDb = path.join(BACKEND_DIR, 'calendar.db')
+      if (fs.existsSync(srcDb)) {
+        try { fs.copyFileSync(srcDb, userDb); diag('首次迁移 calendar.db → userData: ' + userDb) } catch (e) { diag('迁移 calendar.db 失败: ' + e) }
+      }
+    }
+    env.DB_PATH = userDb
+  } catch (e) { diag('设置 DB_PATH 失败: ' + e) }
+  return env
+}
+
+function openBackendLog() {
+  try {
+    const logDir = app.getPath('userData')
+    if (!fs.existsSync(logDir)) fs.mkdirSync(logDir, { recursive: true })
+    const file = path.join(logDir, 'backend.log')
+    backendLogStream = fs.createWriteStream(file, { flags: 'a' })
+  } catch (e) {
+    /* ignore */
+  }
+}
+
+function logBackend(chunk) {
+  const text = chunk.toString()
+  if (isDev) process.stdout.write('[backend] ' + text)
+  if (backendLogStream) {
+    try { backendLogStream.write(text) } catch (e) {}
+  }
+}
+
+// ── 探测后端端口是否已通 ────────────────────────────────────────────
+function isPortOpen(port) {
+  return new Promise((resolve) => {
+    const req = http.get({ host: BACKEND_HOST, port, path: '/', timeout: 800 }, (res) => {
+      res.resume()
+      resolve(true)
+    })
+    req.on('error', () => resolve(false))
+    req.on('timeout', () => { req.destroy(); resolve(false) })
+  })
+}
+
+async function waitBackend(timeoutMs = 90000) {
+  const start = Date.now()
+  while (Date.now() - start < timeoutMs) {
+    if (await isPortOpen(BACKEND_PORT)) return true
+    await new Promise((r) => setTimeout(r, 500))
+  }
+  return false
+}
+
+// ── 启动后端 ────────────────────────────────────────────────────────
+async function startBackend() {
+  openBackendLog()
+  if (await isPortOpen(BACKEND_PORT)) {
+    logBackend('端口已在监听，复用现有后端\n')
+    return true
+  }
+  if (!fs.existsSync(PYTHON)) {
+    logBackend(`未找到 Python 解释器：${PYTHON}\n`)
+    return false
+  }
+  const args = ['-m', 'uvicorn', 'main:app', '--host', BACKEND_HOST, '--port', String(BACKEND_PORT)]
+  logBackend(`启动后端：${PYTHON} ${args.join(' ')}\n`)
+  backendProc = spawn(PYTHON, args, {
+    cwd: BACKEND_DIR,
+    env: buildBackendEnv(),
+    windowsHide: true,
+  })
+  backendProc.stdout.on('data', logBackend)
+  backendProc.stderr.on('data', logBackend)
+  backendProc.on('exit', (code) => {
+    logBackend(`后端进程退出，code=${code}\n`)
+    backendProc = null
+  })
+  return waitBackend()
+}
+
+// ── 关闭后端（杀进程树）────────────────────────────────────────────
+function killBackend() {
+  if (backendProc) {
+    const pid = backendProc.pid
+    try { backendProc.kill() } catch (e) {}
+    if (pid) {
+      exec(`taskkill /PID ${pid} /T /F`, () => {})
+    }
+    backendProc = null
+  }
+  if (backendLogStream) {
+    try { backendLogStream.end() } catch (e) {}
+    backendLogStream = null
+  }
+}
+
+// ── 系统托盘：关主窗口后驻留托盘，小伴保留桌面，托盘可唤回/退出 ──────
+function resolveTrayIcon() {
+  // 候选：开发态 electron/ 目录、打包后 asar 内、项目根 assets
+  const candidates = [
+    path.join(__dirname, 'app-icon.ico'),
+    path.join(__dirname, '..', '..', 'assets', 'app-icon.ico'),
+  ]
+  for (const p of candidates) {
+    try {
+      if (fs.existsSync(p)) {
+        const img = nativeImage.createFromPath(p)
+        if (img && !img.isEmpty()) return img
+      }
+    } catch (e) {}
+  }
+  return nativeImage.createEmpty()
+}
+function buildTrayMenu() {
+  return Menu.buildFromTemplate([
+    { label: '打开主窗口', click: () => showMain() },
+    { label: '显示/隐藏桌宠' + (registeredHotkey ? `（${registeredHotkey}）` : ''), click: () => togglePet() },
+    { type: 'separator' },
+    { label: '退出声行', click: () => quitApp() },
+  ])
+}
+function createTray() {
+  if (tray) return tray
+  try {
+    tray = new Tray(resolveTrayIcon())
+    tray.setToolTip('声行')
+    tray.setContextMenu(buildTrayMenu())
+    tray.on('click', () => {
+      if (mainWindow && !mainWindow.isDestroyed()) {
+        if (mainWindow.isVisible() && !mainWindow.isMinimized()) mainWindow.hide()
+        else showMain()
+      } else {
+        createWindow()
+      }
+    })
+    diag('tray created')
+  } catch (e) { diag('createTray err: ' + e) }
+  return tray
+}
+function showMain() {
+  if (!mainWindow || mainWindow.isDestroyed()) { createWindow(); return }
+  if (mainWindow.isMinimized()) mainWindow.restore()
+  mainWindow.show()
+  mainWindow.focus()
+}
+/** 显示/隐藏桌宠（右键菜单 / 托盘 / 全局快捷键共用）。隐藏时暂停唤醒，显示时恢复。 */
+function togglePet() {
+  if (!petWindow || petWindow.isDestroyed()) { createPetWindow(); return }
+  if (petWindow.isVisible()) {
+    petWindow.hide()
+    stopPetHitPoll()
+    petMouseOver = false; petMenuOpen = false; petDragging = false; lastPetIgnore = null   // 重置，下次显示默认穿透
+    try { petWindow.webContents.send('pet:wake-pause') } catch (e) {}
+    diag('桌宠已隐藏')
+  } else {
+    petMouseOver = false; lastPetIgnore = null   // 显示时先按穿透处理，主进程命中轮询会按实际悬停修正
+    applyPetClickThrough()
+    startPetHitPoll()
+    petWindow.show()
+    try { petWindow.webContents.send('pet:wake-resume') } catch (e) {}
+    try { petWindow.webContents.send('pet:shown') } catch (e) {}   // 召唤出来 → 桌宠挥手打招呼
+    diag('桌宠已显示')
+  }
+}
+function quitApp() {
+  isQuitting = true
+  diag('quitApp: 退出应用，关闭主窗口与桌宠')
+  try { if (petWindow && !petWindow.isDestroyed()) petWindow.close() } catch (e) {}
+  try { if (mainWindow && !mainWindow.isDestroyed()) mainWindow.close() } catch (e) {}
+  killBackend()
+  app.quit()
+}
+
+// ── 创建窗口 ────────────────────────────────────────────────────────
+function createWindow() {
+  mainWindow = new BrowserWindow({
+    width: 1100,
+    height: 760,
+    minWidth: 900,
+    minHeight: 600,
+    title: '声行',
+    icon: path.join(__dirname, 'app-icon.ico'),
+    backgroundColor: '#f5f7fa',
+    autoHideMenuBar: true,
+    webPreferences: {
+      contextIsolation: true,
+      nodeIntegration: false,
+      sandbox: true,
+      preload: path.join(__dirname, 'preload.cjs'),
+      // 允许提醒播报等无用户手势场景直接播放音频
+      autoplayPolicy: 'no-user-gesture-required',
+      // 关键：盲人切到浏览器（12306/携程/高德）时主窗口退到后台，
+      // 若被节流，唤醒词监听的音频处理会停掉 → 喊「小伴」无反应。关闭后台节流，唤醒零阻碍。
+      backgroundThrottling: false,
+    },
+  })
+
+  // 诊断：主窗口渲染进程 console 转发到 crash.log（排查唤醒/语音）
+  mainWindow.webContents.on('console-message', (_e, level, message) => {
+    diag(`main-wc[${level}] ${message}`)
+  })
+
+  if (process.env.ELECTRON_DEV) {
+    mainWindow.loadURL(process.env.ELECTRON_RENDERER_URL || 'http://127.0.0.1:5173')
+    mainWindow.webContents.openDevTools({ mode: 'detach' })
+  } else {
+    mainWindow.loadFile(path.join(__dirname, '..', 'dist', 'index.html'))
+  }
+
+  // 关主窗口 = 隐藏到托盘（不销毁、不退出），小伴继续在桌面；仅 isQuitting 时真正关闭
+  mainWindow.on('close', (e) => {
+    if (!isQuitting) {
+      e.preventDefault()
+      mainWindow.hide()
+      if (!tray) createTray()
+    }
+  })
+  mainWindow.on('closed', () => { mainWindow = null })
+  mainWindow.webContents.on('render-process-gone', (_e, details) => diag('main wc render-gone: ' + JSON.stringify(details)))
+  mainWindow.webContents.on('unresponsive', () => diag('main wc unresponsive'))
+  mainWindow.webContents.on('crashed', (_e, killed) => diag('main wc crashed killed=' + killed))
+  mainWindow.on('closed', () => diag('mainWindow closed'))
+
+  // 外链交给默认浏览器，不在应用内打开
+  mainWindow.webContents.setWindowOpenHandler(({ url }) => {
+    if (/^https?:\/\//i.test(url)) {
+      shell.openExternal(url)
+      notifyPageEntered(url, false)   // 主窗口点开的链接：桌宠静默进入页面模式，不重复问候
+      return { action: 'deny' }
+    }
+    return { action: 'allow' }
+  })
+}
+
+// ── 给桌宠窗口加 WS_EX_TOOLWINDOW：从任务栏 / Dock / Alt-Tab 的窗口枚举里隐藏 ──
+// Electron 的 skipTaskbar 只去掉任务栏按钮；Lume Dock 等第三方 Dock 直接枚举系统可见窗口，
+// 仍会把小伴当成普通窗口，在悬停预览里显示成一块"网页"。加 WS_EX_TOOLWINDOW(0x80) 后，
+// 标准任务栏、Alt-Tab 以及大多数 Dock 都会按惯例过滤掉它。
+let applyToolWindow = () => {}
+// 取鼠标左键状态原始值（GetAsyncKeyState；koffi 加载失败时为 null，菜单外部关闭自动降级，不影响窗口内关闭）
+let getLButtonState = null
+try {
+  const koffi = require('koffi')
+  const user32 = koffi.load('user32.dll')
+  const GetWindowLongPtrW = user32.func('GetWindowLongPtrW', 'int64', ['intptr', 'int'])
+  const SetWindowLongPtrW = user32.func('SetWindowLongPtrW', 'int64', ['intptr', 'int', 'int64'])
+  const SetWindowPos = user32.func('SetWindowPos', 'int', ['intptr', 'intptr', 'int', 'int', 'int', 'int', 'uint'])
+  const GetAsyncKeyState = user32.func('GetAsyncKeyState', 'short', ['int'])
+  const VK_LBUTTON = 0x01
+  getLButtonState = () => { try { return GetAsyncKeyState(VK_LBUTTON) } catch { return 0 } }
+  const GWL_EXSTYLE = -20
+  const WS_EX_TOOLWINDOW = 0x80n
+  applyToolWindow = (win) => {
+    try {
+      if (!win || win.isDestroyed()) return
+      const hwnd = win.getNativeWindowHandle().readBigUInt64LE(0)
+      const ex = BigInt(GetWindowLongPtrW(hwnd, GWL_EXSTYLE))
+      if (!(ex & WS_EX_TOOLWINDOW)) {
+        SetWindowLongPtrW(hwnd, GWL_EXSTYLE, ex | WS_EX_TOOLWINDOW)
+        // 刷新帧使样式立即生效：NOMOVE|NOSIZE|NOZORDER|NOACTIVATE|FRAMECHANGED
+        SetWindowPos(hwnd, 0n, 0, 0, 0, 0, 0x0001 | 0x0002 | 0x0004 | 0x0010 | 0x0020)
+        diag('pet: applied WS_EX_TOOLWINDOW, ex=0x' + GetWindowLongPtrW(hwnd, GWL_EXSTYLE).toString(16))
+      }
+    } catch (e) { diag('applyToolWindow err: ' + e) }
+  }
+} catch (e) { diag('koffi init failed: ' + e) }
+
+// ── 右键菜单「点窗口外自动关闭」监视 ───────────────────────────────
+// 桌宠窗口 focusable:false（不抢用户正在输入的窗口焦点），右键不会让它成为前台窗口，
+// 因此不能用 GetForegroundWindow / window.blur 判断「是否点了别处」。
+// 改用：菜单打开期间，鼠标移出窗口矩形 且 检测到左键点击 → 通知渲染层关菜单。
+// 点击判定 = 当前按下(0x8000) 或 自上次轮询以来按过(0x0001 低位)，覆盖快速点击；
+// 鼠标只是移出窗口但没点击不会关，避免误关。仅菜单打开时运行，关闭即停。
+let menuCloseTimer = null
+function stopMenuCloseWatch() {
+  if (menuCloseTimer) { clearInterval(menuCloseTimer); menuCloseTimer = null }
+}
+function startMenuCloseWatch() {
+  stopMenuCloseWatch()
+  if (!getLButtonState || !petWindow || petWindow.isDestroyed()) return
+  getLButtonState()  // 清掉「自上次调用以来按过」的低位
+  let prevDown = false
+  menuCloseTimer = setInterval(() => {
+    try {
+      if (!petWindow || petWindow.isDestroyed()) { stopMenuCloseWatch(); return }
+      const cursor = screen.getCursorScreenPoint()
+      const b = petWindow.getBounds()
+      const inWindow = cursor.x >= b.x && cursor.x < b.x + b.width &&
+                       cursor.y >= b.y && cursor.y < b.y + b.height
+      if (!inWindow) {
+        const st = getLButtonState()
+        const down = (st & 0x8000) !== 0          // 当前按下
+        const pressedSince = (st & 0x0001) !== 0  // 自上次轮询以来按过（覆盖极快点击）
+        if (down || pressedSince || (!prevDown && down)) {
+          petWindow.webContents.send('pet:hide-menu')
+          stopMenuCloseWatch()
+          return
+        }
+      }
+      prevDown = (getLButtonState() & 0x8000) !== 0
+    } catch (e) { diag('menu watch err: ' + e) }
+  }, 40)
+}
+
+// ── 桌宠「小伴」：透明置顶无边框小窗口，应用后台运行时也在桌面 ──────
+// 鼠标穿透：transparent 窗口的透明矩形仍会拦截 OS 鼠标事件（挡住控制中心/任务栏等系统 UI），
+// 默认整窗穿透到桌面，仅当鼠标落在小伴头像/气泡/右键菜单上时才切回接收鼠标事件。
+// 命中判定放在【主进程】：用全局鼠标位置轮询 + 渲染层上报的交互区矩形做 hit-test。
+// 不能只依赖渲染层 mousemove——setIgnoreMouseEvents({forward:true}) 转发的事件在控制中心/任务栏
+// 等系统浮层出现后会停摆，导致 petMouseOver 卡死、拖不动小伴；主进程轮询不依赖转发，可自愈。
+let petMouseOver = false
+let petMenuOpen = false
+let petDragging = false
+let petHitRects = []            // 渲染层上报的交互区矩形（CSS px，相对窗口客户区）：头像/气泡/菜单
+let petHitPoll = null           // 主进程命中轮询定时器
+let lastPetIgnore = null        // 去重：状态没变就不重复调 setIgnoreMouseEvents，避免抖动
+function applyPetClickThrough() {
+  if (!petWindow || petWindow.isDestroyed()) return
+  // 拖动中 / 菜单打开 → 必须接收鼠标；否则按命中判定
+  const passthrough = !petDragging && !petMenuOpen && !petMouseOver
+  if (passthrough === lastPetIgnore) return
+  lastPetIgnore = passthrough
+  try { petWindow.setIgnoreMouseEvents(passthrough, { forward: true }) } catch (e) { diag('pet setIgnoreMouseEvents err ' + e) }
+}
+function startPetHitPoll() {
+  stopPetHitPoll()
+  petHitPoll = setInterval(() => {
+    if (!petWindow || petWindow.isDestroyed() || !petWindow.isVisible() || petDragging) return
+    try {
+      const cursor = screen.getCursorScreenPoint()       // 全局鼠标位置（DIP）
+      const [wx, wy] = petWindow.getPosition()           // 窗口左上（DIP，无边框=客户区原点）
+      let hit = false
+      for (const r of petHitRects) {
+        if (cursor.x >= wx + r.x && cursor.x < wx + r.x + r.width &&
+            cursor.y >= wy + r.y && cursor.y < wy + r.y + r.height) { hit = true; break }
+      }
+      if (hit !== petMouseOver) { petMouseOver = hit; applyPetClickThrough() }
+    } catch (e) { /* ignore */ }
+  }, 50)
+}
+function stopPetHitPoll() {
+  if (petHitPoll) { clearInterval(petHitPoll); petHitPoll = null }
+}
+function createPetWindow() {
+  const DIST = path.join(__dirname, '..', 'dist')
+  petWindow = new BrowserWindow({
+    width: 210,
+    height: 290,
+    frame: false,
+    transparent: true,
+    alwaysOnTop: true,
+    skipTaskbar: true,
+    // 桌面宠物不抢焦点：点小伴/右键菜单时不抢走用户正在输入的窗口焦点；
+    // 鼠标事件（点击/拖拽/右键）不受 focusable 影响，桌宠全程无键盘输入需求。
+    focusable: false,
+    resizable: false,
+    movable: true,
+    hasShadow: false,
+    show: false,
+    webPreferences: {
+      contextIsolation: true,
+      nodeIntegration: false,
+      sandbox: true,
+      preload: path.join(__dirname, 'preload.cjs'),
+      autoplayPolicy: 'no-user-gesture-required',
+      // 桌宠始终在桌面：后台节流会让它的续听定时器/音频处理变慢，关闭以保证响应即时
+      backgroundThrottling: false,
+    },
+  })
+
+  // 默认位置：屏幕右下角偏上；启动即显式锁定尺寸，防止高 DPI 漂移从一开始累积
+  try {
+    const { width: sw, height: sh } = screen.getPrimaryDisplay().workAreaSize
+    petCurH = PET_NORMAL_H
+    petWindow.setBounds({ width: PET_W, height: PET_NORMAL_H })
+    const [px, py] = clampPetToScreen(sw - 230, sh - 330)
+    petWindow.setPosition(px, py)
+    diag(`pet init pos=(${px},${py}) size locked ${PET_W}x${PET_NORMAL_H} wa=${sw}x${sh}`)
+  } catch (e) { /* ignore */ }
+
+  // 诊断：桌宠渲染进程 console 转发到 crash.log（排查唤醒/语音）
+  petWindow.webContents.on('console-message', (_e, level, message) => {
+    diag(`pet-wc[${level}] ${message}`)
+  })
+
+  if (process.env.ELECTRON_DEV) {
+    petWindow.loadURL((process.env.ELECTRON_RENDERER_URL || 'http://127.0.0.1:5173') + '/pet.html')
+  } else {
+    petWindow.loadFile(path.join(DIST, 'pet.html'))
+  }
+
+  petWindow.once('ready-to-show', () => {
+    diag('pet ready-to-show')
+    petWindow.show()
+    // 显示后再显式剔一次任务栏：确保连任务栏悬停预览的缩略图（peek）里也不出现小伴
+    petWindow.setSkipTaskbar(true)
+    // 加 WS_EX_TOOLWINDOW：让 Lume Dock 等第三方 Dock 也不再枚举到小伴窗口
+    applyToolWindow(petWindow)
+    // 默认鼠标穿透：透明区不挡控制中心/任务栏；主进程命中轮询会按实际悬停切回接收
+    applyPetClickThrough()
+    startPetHitPoll()
+  })
+  petWindow.webContents.on('render-process-gone', (_e, details) => diag('pet wc render-gone: ' + JSON.stringify(details)))
+  petWindow.webContents.on('crashed', (_e, killed) => diag('pet wc crashed killed=' + killed))
+  petWindow.on('closed', () => { diag('petWindow closed'); stopPetHitPoll(); petWindow = null })
+}
+
+// ── 进入服务页自动问候 + 导航态：12306 / 携程 / 飞猪 / 去哪儿 / 高德 ──
+// 盲人进入这些页面后自己操作不了，一进来就让桌宠主动问一句并进入"页面模式"持续听指令。
+// 防抖：同一类页面 30s 内只问候一次，避免连开多个链接反复播报。
+const lastPageGreetAt = {}
+const PAGE_GREET_COOLDOWN = 30000
+const PAGE_GREETINGS = {
+  navigation: '你好，目的地已经设好，正在为你导航。需要我做什么，直接说就行。',
+  amap: '你好，我已经帮你打开了高德地图，请问需要帮忙吗？',
+  train12306: '你好，我已经帮你打开了12306，请问需要帮忙吗？',
+  trip: '你好，我已经帮你打开了订票页面，请问需要帮忙吗？',
+}
+function classifyPage(url) {
+  if (typeof url !== 'string') return null
+  if (/uri\.amap\.com\/navigation/i.test(url)) return { page: 'navigation', navigating: true }
+  if (/amap|gaode/i.test(url)) return { page: 'amap', navigating: false }
+  if (/12306/i.test(url)) return { page: 'train12306', navigating: false }
+  if (/ctrip|fliggy|qunar/i.test(url)) return { page: 'trip', navigating: false }
+  return null
+}
+// 判断外链是不是桌宠自己打开的（vs 主窗口智能助手）。
+function senderIsPet(sender) {
+  return !!(petWindow && !petWindow.isDestroyed() && sender === petWindow.webContents)
+}
+// fromPet=true（桌宠自己打开的）才让桌宠出声问候；主窗口智能助手打开时助手已自己播报，
+// 桌宠只静默进入页面模式，避免两层语音重叠。
+function notifyPageEntered(url, fromPet) {
+  const info = classifyPage(url)
+  if (!info) return
+  const now = Date.now()
+  if (lastPageGreetAt[info.page] && now - lastPageGreetAt[info.page] < PAGE_GREET_COOLDOWN) return
+  lastPageGreetAt[info.page] = now
+  if (petWindow && !petWindow.isDestroyed()) {
+    petWindow.webContents.send('pet:page-entered', {
+      page: info.page,
+      navigating: !!info.navigating,
+      greeting: fromPet ? (PAGE_GREETINGS[info.page] || '') : '',
+      url,
+    })
+  }
+}
+
+// ── 携程航班：交给系统默认浏览器打开 ──────────────────────────────
+// 说明：携程 whaleguard 风控会拦截 Electron 内嵌窗口（返回白屏 blockId），
+// 反检测也无法稳定绕过，因此直接用系统默认浏览器打开航线+日期预填好的携程列表页，确保能正常查看。
+// 携程当前有效深链：/online/list/oneway-{机场码小写}0-{机场码小写}0（旧 /oneway/城市码-城市码 已失效会重定向到首页）
+function ctripListUrl(from, to, date) {
+  const f = String(from || '').toLowerCase()
+  const t = String(to || '').toLowerCase()
+  return `https://flights.ctrip.com/online/list/oneway-${f}0-${t}0?depdate=${date}&cabin=y_s_c_f&adult=1&child=0&infant=0`
+}
+function openCtripWindow({ from, to, date } = {}, fromPet = false) {
+  const f = String(from || '').toUpperCase()
+  const t = String(to || '').toUpperCase()
+  const d = String(date || '')
+  if (!f || !t || !d) return false
+  const url = ctripListUrl(f, t, d)
+  shell.openExternal(url)
+  notifyPageEntered(url, fromPet)   // 进入订票页 → 桌宠自动问候 / 进入页面模式
+  return true
+}
+
+ipcMain.handle('open-ctrip-window', (evt, payload) => openCtripWindow(payload, senderIsPet(evt.sender)))
+
+// ── 通用外链打开：agent 播报里出现的 12306/携程/高德等链接，盲人看不见也复制不了，
+//    直接帮用户用系统默认浏览器打开（查看 / 付款 / 导航都在浏览器或官方 App 完成）。──
+ipcMain.handle('open-external-url', (evt, url) => {
+  if (typeof url === 'string' && /^https?:\/\//i.test(url)) {
+    shell.openExternal(url)
+    notifyPageEntered(url, senderIsPet(evt.sender))   // 服务页 → 桌宠自动问候 / 进入页面模式
+    return true
+  }
+  return false
+})
+
+// ── 桌宠状态转发：主窗口语音状态 → pet 切形象状态 ─────────────────
+ipcMain.on('pet:set-state', (_evt, state) => {
+  if (petWindow && !petWindow.isDestroyed()) petWindow.webContents.send('pet:state', state)
+})
+// 桌宠被点击 → 通知主窗口触发语音唤醒
+ipcMain.on('pet:clicked', () => {
+  if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send('pet:wake')
+})
+// 桌宠窗口尺寸（固定常量，绝不从 win.getSize() 读）。
+// 【关键 bug 修复】Electron + Windows 高 DPI（scaleFactor=1.5）下，每次 setPosition
+// 后 win.getSize() 会因 DPI 取整漂移 +1px。旧代码把漂移后的假宽度喂给了两处：
+//   ① clamp 算 maxX（宽度算大→右边界算小→拖不到屏幕最右）；
+//   ② pet:bubble-hover 的 setBounds({width: 漂移值}) 把假宽度物理写回窗口，
+//      窗口真被拉宽到上千 px → 头像在宽窗口里居中、#menu(right:2px) 跑到窗口最右端，
+//      于是「右键菜单离头像很远」+「拖不到最右」两个症状同时出现。
+// 现统一用固定常量，主进程自己维护当前高度（bubble-hover 切换时更新），彻底斩断漂移反馈回路。
+const PET_W = 210
+const PET_NORMAL_H = 290
+const PET_EXPANDED_H = 480
+let petCurH = PET_NORMAL_H   // 主进程维护的当前窗口高度
+
+// 桌宠窗口位置钳制：拖动/伸缩时始终留在当前显示器工作区内
+function clampPetToScreen(x, y, h = petCurH) {
+  try {
+    const w = PET_W
+    const display = screen.getDisplayNearestPoint({ x: Math.round(x + w / 2), y: Math.round(y + h / 2) })
+    const wa = display.workArea
+    const minX = wa.x
+    const maxX = wa.x + wa.width - w
+    const minY = wa.y
+    const maxY = wa.y + wa.height - h
+    const ox = x, oy = y
+    x = Math.max(minX, Math.min(maxX, x))
+    y = Math.max(minY, Math.min(maxY, y))
+    diag(`clamp in=(${Math.round(ox)},${Math.round(oy)}) ${w}x${h} wa.w=${wa.width} wa.h=${wa.height} sf=${display.scaleFactor} → out=(${Math.round(x)},${Math.round(y)})`)
+  } catch (e) { diag('clampPetToScreen err: ' + e) }
+  return [Math.round(x), Math.round(y)]
+}
+// 桌宠 → 主进程：拖动窗口（渲染层算好增量，主进程执行 setPosition；用 IPC 而非 CSS app-region，避免与点击冲突）
+ipcMain.on('pet:move', (_evt, dx, dy) => {
+  if (petWindow && !petWindow.isDestroyed()) {
+    const [x, y] = petWindow.getPosition()
+    const [nx, ny] = clampPetToScreen(x + (dx || 0), y + (dy || 0))
+    diag(`pet:move dx=${dx} dy=${dy} cur=(${x},${y}) → set(${nx},${ny})`)
+    // 漂移防御：高 DPI 下 getSize 可能持续漂大，一旦实际尺寸偏离固定值 >2px 就掰回，
+    // 避免越拖窗口越大（旧 bug 就是这样把窗口拉到上千 px 宽的）。
+    let aw = PET_W, ah = petCurH
+    try { [aw, ah] = petWindow.getSize() } catch {}
+    if (Math.abs(aw - PET_W) > 2 || Math.abs(ah - petCurH) > 2) {
+      petWindow.setBounds({ x: nx, y: ny, width: PET_W, height: petCurH })
+    } else {
+      petWindow.setPosition(nx, ny)
+    }
+  }
+})
+// 桌宠 → 主进程：气泡悬停看长文时，把窗口向上临时加高（底部锚定，头像不动）；离开缩回
+ipcMain.on('pet:bubble-hover', (_evt, active) => {
+  if (!petWindow || petWindow.isDestroyed()) return
+  const targetH = active ? PET_EXPANDED_H : PET_NORMAL_H
+  if (targetH === petCurH) return
+  const [x, y] = petWindow.getPosition()
+  const bottom = y + petCurH          // 保持底部不动，向上长 / 向下缩
+  petCurH = targetH
+  const [nx, ny] = clampPetToScreen(x, bottom - targetH, targetH)
+  petWindow.setBounds({ x: nx, y: ny, width: PET_W, height: targetH })   // 宽度固定，绝不写漂移值
+})
+// 主窗口 → 桌宠：显示气泡文本（聊天朗读同步）
+ipcMain.on('pet:show-bubble', (_evt, text) => {
+  if (petWindow && !petWindow.isDestroyed()) petWindow.webContents.send('pet:bubble', text)
+})
+// 主窗口 → 桌宠：唤醒后让桌宠开始桌面语音流程（不打开聊天页）
+ipcMain.on('pet:start-voice', () => {
+  if (petWindow && !petWindow.isDestroyed()) petWindow.webContents.send('pet:start-voice')
+})
+// 桌宠 → 主窗口：右键菜单动作
+ipcMain.on('pet:menu-action', (_evt, action) => {
+  if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send('pet:menu-action', action)
+})
+// 桌宠 → 主进程：渲染层检测鼠标是否悬停在小伴交互区（头像/气泡/菜单）→ 切换鼠标穿透
+// （这是 forward 事件正常时的快速通道；主进程命中轮询是系统浮层后转发停摆时的兜底，两者写同一标志）
+ipcMain.on('pet:mouse-over', (_evt, over) => {
+  petMouseOver = !!over
+  applyPetClickThrough()
+})
+// 桌宠 → 主进程：上报交互区矩形（头像/气泡/菜单，CSS px 相对窗口客户区），供主进程全局命中轮询用
+ipcMain.on('pet:rects', (_evt, rects) => {
+  if (Array.isArray(rects)) petHitRects = rects
+})
+// 桌宠 → 主进程：拖动开始/结束。拖动期间强制接收鼠标，避免光标移出头像矩形时被切回穿透导致拖动中断
+ipcMain.on('pet:drag-start', () => { petDragging = true; applyPetClickThrough() })
+ipcMain.on('pet:drag-end', () => { petDragging = false; applyPetClickThrough() })
+// 桌宠 → 主进程：右键菜单已显示 / 已关闭 → 启停「点窗口外自动关菜单」监视
+// 菜单打开期间强制接收鼠标（否则穿透会让菜单点不到），关闭后恢复按悬停判定
+ipcMain.on('pet:menu-shown', () => { petMenuOpen = true; applyPetClickThrough(); startMenuCloseWatch() })
+ipcMain.on('pet:menu-hidden', () => { petMenuOpen = false; applyPetClickThrough(); stopMenuCloseWatch() })
+// 桌宠 → 主窗口：语音流程结束，恢复唤醒
+ipcMain.on('pet:voice-end', () => {
+  if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send('pet:voice-end')
+})
+// 桌宠 → 主窗口：唤醒状态变化（唤醒监听已移到桌宠，主窗口仅用于首页文案显示）
+ipcMain.on('pet:wake-state', (_evt, state) => {
+  if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send('pet:wake-state', state)
+})
+// 主窗口 → 桌宠：暂停/恢复唤醒（日程/对话录音时让麦，结束后恢复）
+ipcMain.on('pet:wake-pause', () => {
+  if (petWindow && !petWindow.isDestroyed()) petWindow.webContents.send('pet:wake-pause')
+})
+ipcMain.on('pet:wake-resume', () => {
+  if (petWindow && !petWindow.isDestroyed()) petWindow.webContents.send('pet:wake-resume')
+})
+// 桌宠 → 主窗口：打开并聚焦主窗口
+ipcMain.on('pet:open-main', () => {
+  if (mainWindow && !mainWindow.isDestroyed()) {
+    if (mainWindow.isMinimized()) mainWindow.restore()
+    mainWindow.show()
+    mainWindow.focus()
+  }
+})
+// 桌宠 → 主进程：退出整个应用（桌宠右键菜单「退出声行」）
+ipcMain.on('pet:quit', () => { quitApp() })
+// 桌宠 → 主进程：右键菜单「隐藏桌宠」
+ipcMain.on('pet:hide', () => {
+  if (petWindow && !petWindow.isDestroyed()) {
+    petWindow.hide()
+    stopPetHitPoll()
+    petMouseOver = false; petMenuOpen = false; petDragging = false; lastPetIgnore = null
+    try { petWindow.webContents.send('pet:wake-pause') } catch (e) {}
+    diag('桌宠已隐藏（右键菜单）')
+  }
+})
+
+// ── 单实例锁：重复启动只聚焦已有窗口 ───────────────────────────────
+const gotLock = app.requestSingleInstanceLock()
+if (!gotLock) {
+  app.quit()
+} else {
+  app.on('second-instance', () => {
+    showMain()   // 重复启动 → 唤回主窗口（可能正被 hide 到托盘）
+  })
+
+  app.whenReady().then(async () => {
+    // 放行权限：定位（附近搜索/导航）+ 麦克风/摄像头（语音输入）。
+    // 桌面应用不弹系统授权框，直接放行；file:// 下 getUserMedia 也必须经此放行。
+    session.defaultSession.setPermissionRequestHandler((_wc, permission, callback) => {
+      callback(
+        permission === 'geolocation' ||
+        permission === 'media' ||
+        permission === 'microphone' ||
+        permission === 'camera'
+      )
+    })
+    await startBackend()
+    createWindow()
+    createPetWindow()
+    createTray()   // 启动即建托盘，关主窗口后随时可唤回/退出
+    // 全局快捷键：切换桌宠显示/隐藏。逐个尝试，自动选第一个未被其它应用占用的组合，避免冲突。
+    const HOTKEY_CANDIDATES = ['Control+Alt+H', 'Control+Shift+H', 'Alt+H', 'Super+H', 'Control+Alt+Shift+H']
+    for (const acc of HOTKEY_CANDIDATES) {
+      try {
+        if (globalShortcut.register(acc, () => togglePet())) { registeredHotkey = acc; break }
+      } catch (e) { diag('注册快捷键异常 ' + acc + ': ' + e) }
+    }
+    diag('全局快捷键注册结果: ' + (registeredHotkey || '全部失败'))
+    if (tray) {
+      tray.setToolTip('声行 · ' + (registeredHotkey || '无快捷键') + ' 切换桌宠')
+      try { tray.setContextMenu(buildTrayMenu()) } catch (e) {}
+    }
+    app.on('activate', () => {
+      showMain()
+    })
+  })
+
+  app.on('window-all-closed', () => {
+    killBackend()
+    app.quit()
+  })
+  app.on('before-quit', () => killBackend())
+}

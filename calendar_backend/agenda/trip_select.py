@@ -159,7 +159,7 @@ def explain_selection(selected_train: Optional[Dict[str, Any]],
     不改车次、不选车次（决策已由 select_outbound 完成）。
     """
     fallback = _explain_fallback(selected_train, weather, event)
-    key = os.environ.get("DASHSCOPE_API_KEY") or os.environ.get("OPENAI_API_KEY")
+    key = os.environ.get("QWEN_API_KEY") or os.environ.get("DASHSCOPE_API_KEY") or os.environ.get("OPENAI_API_KEY")
     if not key:
         return {"text": fallback, "method": "fallback"}
     try:
@@ -204,7 +204,7 @@ def explain_for_date(date: str, weather: Optional[Dict[str, Any]],
     系统 prompt 限定：基于该日天气+车次给建议，不要建议换日期（因为用户已手动选了这天）。
     """
     fallback = _explain_for_date_fallback(date, weather, trains, trip)
-    key = os.environ.get("DASHSCOPE_API_KEY") or os.environ.get("OPENAI_API_KEY")
+    key = os.environ.get("QWEN_API_KEY") or os.environ.get("DASHSCOPE_API_KEY") or os.environ.get("OPENAI_API_KEY")
     if not key:
         return {"text": fallback, "method": "fallback"}
     try:

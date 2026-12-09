@@ -5,22 +5,44 @@ DashScope TTS 语音合成模块。
 支持 qwen3-tts-flash / cosyvoice-v3-flash 等模型。
 """
 
+import asyncio
 from typing import Optional
 from loguru import logger
 import httpx
+import edge_tts
 
 from config import DASHSCOPE_API_KEY, TTS_MODEL, TTS_VOICE, TTS_FORMAT
 
-DASHSCOPE_TTS_URL = "https://dashscope.aliyuncs.com/api/v1/services/audio/tts/speech"
+DASHSCOPE_TTS_URL = "https://dashscope.aliyuncs.com/api/v1/services/aigc/multimodal-generation/generation"
 
-# ── 音色列表（中文为主）────────────────────────────────────────────
+# ── 音色列表（qwen3-tts 系列）────────────────────────────────────
 VOICES = {
-    "longxiaochun": "龙小春（女声·通用）",
-    "longxiaoxia":  "龙小夏（女声·温柔）",
-    "longyuxuan":   "龙雨轩（女声·活泼）",
-    "longlaotie":   "龙老铁（男声·沉稳）",
-    "longbobo":     "龙波波（男声·亲切）",
+    "Cherry":   "晓晓（女声·温柔自然，推荐）",
+    "Serena":   "晓伊（女声·活泼）",
+    "Ethan":    "云希（男声·阳光）",
+    "Dylan":    "云扬（男声·沉稳新闻）",
 }
+
+# edge-tts 音色 id 映射（微软神经网络语音，免费无需 key，国内可直连）
+EDGE_VOICE_MAP = {
+    "Cherry":  "zh-CN-XiaoxiaoNeural",
+    "Serena": "zh-CN-XiaoyiNeural",
+    "Ethan":  "zh-CN-YunxiNeural",
+    "Dylan":  "zh-CN-YunyangNeural",
+}
+
+
+def _synthesize_edge(text: str, voice_id: str, rate_percent: str = "+0%") -> bytes:
+    """用 edge-tts（微软神经网络语音，免费）合成，返回 mp3 字节。"""
+    async def _run() -> bytes:
+        communicate = edge_tts.Communicate(text, voice_id, rate=rate_percent)
+        chunks: list[bytes] = []
+        async for chunk in communicate.stream():
+            if chunk["type"] == "audio":
+                chunks.append(chunk["data"])
+        return b"".join(chunks)
+
+    return asyncio.run(_run())
 
 
 def synthesize(
@@ -53,17 +75,26 @@ def synthesize(
 
     text = text.strip()[:1000]  # 限制长度
 
+    # 1) edge-tts（免费、微软神经网络音色、无需 key）—— 主路径
+    try:
+        voice_id = EDGE_VOICE_MAP.get(
+            voice, voice if str(voice).startswith("zh-") else "zh-CN-XiaoxiaoNeural"
+        )
+        rate_pct = f"{int(round((rate - 1.0) * 100)):+d}%"
+        audio = _synthesize_edge(text, voice_id, rate_pct)
+        if audio:
+            logger.info(f"TTS(edge) 成功: {len(audio)} bytes voice={voice_id} rate={rate_pct}")
+            return audio
+    except Exception as e:
+        logger.warning(f"edge-tts 失败，回退 DashScope: {e}")
+
+    # 2) DashScope 兜底（需有效 DASHSCOPE_API_KEY，当前 key 无效时不会走到这里）
     payload = {
         "model": model,
         "input": {
             "text": text,
-        },
-        "parameters": {
-            "voice":      voice,
-            "format":     fmt,
-            "sample_rate": 22050,
-            "rate":       rate,
-            "volume":     volume,
+            "voice": voice,
+            "language_type": "Chinese",
         },
     }
 
@@ -78,10 +109,24 @@ def synthesize(
         with httpx.Client(timeout=30.0) as client:
             resp = client.post(DASHSCOPE_TTS_URL, json=payload, headers=headers)
 
-        # 成功：返回音频二进制
-        if resp.status_code == 200 and resp.headers.get("content-type", "").startswith("audio/"):
-            logger.info(f"TTS 成功: {len(resp.content)} bytes")
-            return resp.content
+            if resp.status_code == 200:
+                data = resp.json()
+                audio = ((data.get("output") or {}).get("audio") or {})
+                url = audio.get("url")
+                b64 = audio.get("data")
+                if url:
+                    # qwen3-tts 返回的是临时音频 URL，需再下载一次
+                    audio_resp = client.get(url)
+                    if audio_resp.status_code == 200:
+                        logger.info(f"TTS 成功: {len(audio_resp.content)} bytes")
+                        return audio_resp.content
+                    raise RuntimeError(f"音频下载失败: HTTP {audio_resp.status_code}")
+                if b64:
+                    import base64
+                    raw = base64.b64decode(b64)
+                    logger.info(f"TTS 成功: {len(raw)} bytes")
+                    return raw
+                raise RuntimeError(f"语音合成返回缺少音频: {str(data)[:200]}")
 
         # 失败：尝试解析错误 JSON
         try:
