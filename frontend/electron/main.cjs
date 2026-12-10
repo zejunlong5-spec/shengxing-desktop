@@ -6,6 +6,7 @@ const path = require('path')
 const fs = require('fs')
 const { spawn, exec } = require('child_process')
 const http = require('http')
+const { toClipboardText, extractHttpUrl } = require('./clipboardText.cjs')
 
 // ── 崩溃诊断：定位静默退出 ────────────────────────────────────────
 let crashLog = null
@@ -971,7 +972,7 @@ ipcMain.handle('app:get-hotkey', () => ({ ok: true, hotkey: registeredHotkey || 
 
 // ── 剪贴板：盲人复制网址后说「读一下」，前端取剪贴板里的 URL，不用念网址 ──
 ipcMain.handle('clipboard:read-text', () => {
-  try { return { ok: true, text: clipboard.readText() || '' } } catch (e) { return { ok: false, error: String(e) } }
+  try { return { ok: true, text: toClipboardText(clipboard.readText()) } } catch (e) { return { ok: false, error: String(e) } }
 })
 
 // 剪贴板监听：盲人复制了网址，桌宠主动语音提醒「说读一下即可」，
@@ -983,9 +984,7 @@ function startClipboardWatch() {
   if (_clipWatchTimer) return
   _clipWatchTimer = setInterval(() => {
     try {
-      const text = String(clipboard.readText() || '')
-      const m = text.match(/https?:\/\/[^\s"'<>，。、）)\]]+/i)
-      const url = m ? m[0].replace(/[。，、）)\]]+$/, '') : ''
+      const url = extractHttpUrl(clipboard.readText())
       // 空或与上次已提醒的相同 → 跳过；_lastClipUrl 只在真正推送后更新，
       // 这样桌宠隐藏时复制的网址，等桌宠重新显示后仍会补提醒一次。
       if (!url || url === _lastClipUrl) return
