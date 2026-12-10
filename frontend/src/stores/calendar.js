@@ -23,6 +23,8 @@ import {
 // 议程请求序号：快速切换日期区间时，只让最后一次请求写入结果，避免旧响应覆盖新选择
 let _agendaReqSeq = 0
 let _agendaLastRange = ''   // 上次分析范围；范围变化时清掉旧简报，避免显示上一区间内容
+let _syncInFlight = false   // 启动/上线补同步防重入
+let _onlineUnsub = null     // 「后端上线后补同步」一次性订阅的取消函数
 
 // ── 本地事件工厂：统一补齐三个口子字段 ──────────────────────
 function nowISO() { return new Date().toISOString() }
@@ -155,28 +157,43 @@ export const useCalendarStore = defineStore('calendar', {
   actions: {
     // ─── 数据库同步 ──────────────────────────────────────────
 
-    /** 启动同步：后端在线则合并拉取，离线则直接用本地 */
+    /** 启动同步：后端在线则合并拉取，离线则直接用本地。
+     *  Electron 现在让窗口先显示、后端后台慢启动，因此首次离线时注册一次性
+     *  「上线后补同步」，避免后端就绪后仍停留在纯本地状态。 */
     async syncDatabase() {
       this.synced = false
       this.syncError = null
       const backend = useBackend()
       await backend.probe()                       // 探活
       if (!backend.online.value) {
-        // 离线：直接加载本地，照常用
+        // 离线：直接加载本地，照常用；等后端后台启动完成后自动补一次同步
+        if (!_onlineUnsub) {
+          _onlineUnsub = backend.onOnline(() => {
+            try { _onlineUnsub?.() } catch { /* ignore */ }
+            _onlineUnsub = null
+            if (!_syncInFlight) this.syncDatabase()
+          })
+        }
         await this.fetchDayEvents(this.selectedDate)
         await this.fetchMonthEvents()
         return { success: false, offline: true, count: await calendarDB.count() }
       }
-      const result = await syncFromBackend()      // 在线：按 updated_at 合并
-      if (result.success) {
-        this.synced = true
-        this.fetchDayEvents(this.selectedDate)
-        this.fetchMonthEvents()
-        this.fetchEnrichment()
-      } else {
-        this.syncError = result.error?.message || '同步失败'
+      if (_syncInFlight) return { success: false, skipped: true }
+      _syncInFlight = true
+      try {
+        const result = await syncFromBackend()      // 在线：按 updated_at 合并
+        if (result.success) {
+          this.synced = true
+          this.fetchDayEvents(this.selectedDate)
+          this.fetchMonthEvents()
+          this.fetchEnrichment()
+        } else {
+          this.syncError = result.error?.message || '同步失败'
+        }
+        return result
+      } finally {
+        _syncInFlight = false
       }
-      return result
     },
 
     // ─── 数据加载（从本地 IndexedDB 读取） ──────────────────
