@@ -21,6 +21,7 @@ import { usePageReader } from '../composables/usePageReader'
 import { wgs84ToGcj02 } from '../utils/geo'
 import { stripUrls, decodePct } from '../utils/text'
 import { applyEventChanges } from '../utils/eventChanges'
+import { matchStopPhrase, stripTrailingStopPhrase } from './stopPhrases'
 
 const IMGS = { idle, listening, speaking, confirm, gesture, puzzled,
   recording, thinking, welcome, reminder, navigate, located, error, goodbye, hover, dragging }
@@ -534,38 +535,10 @@ function isExitPhrase(text){
 }
 
 // ── 结束短语检测（录音中途说一句即停录开始思考）──────────────────────────
-// 设计要点（防「我说完了演讲」这类内容自带的短语误触发）：
-//   ① 后缀匹配：短语必须出现在转写文本最末尾；
-//   ② 停顿确认：必须同时满足 VAD 已检测到能量回落的停顿（见 recordUntilSilence）；
-//   ③ 命中后把末尾短语从最终文本剥掉，不作为内容送给大模型。
-// 想加新短语直接往 STOP_PHRASES 里追加即可（长词放前/自动取最长命中）。
-const STOP_PHRASES = [
-  '我说完了', '说完了', '我讲完了', '讲完了',
-  '就这些', '就这些吧', '没别的了', '没有别的了',
-  '好了就这样', '就这样吧', '就这样', '可以了就这些',
-]
-function _normTail(s){ return String(s || '').replace(/[\s，。！？、,.!?~～…]+$/u, '') }
-// 返回命中的结束短语（取最长匹配），未命中返回 null
-function matchStopPhrase(text){
-  const t = _normTail(text)
-  if(!t) return null
-  let best = null
-  for(const p of STOP_PHRASES){
-    if(t.endsWith(p) && (!best || p.length > best.length)) best = p
-  }
-  return best
-}
-// 剥掉文本末尾的结束短语（控制信号，不是内容）；最多剥 3 层防重复。
-// 注意：必须先归一化再切片，否则末尾带标点时 t.length 与匹配所见不一致，会错位残留字符。
-function stripTrailingStopPhrase(text){
-  let t = _normTail(String(text || ''))
-  for(let i = 0; i < 3; i++){
-    const p = matchStopPhrase(t)
-    if(!p) break
-    t = _normTail(t.slice(0, t.length - p.length))
-  }
-  return t.trim()
-}
+// 纯函数在 ./stopPhrases.js，便于 Node 自动回归；这里只保留调用：
+//   ① 后缀匹配，避免「我说完了演讲」误触发；
+//   ② 停顿确认由 recordUntilSilence 的 VAD 负责；
+//   ③ 命中后剥掉末尾短语，不作为内容送给大模型。
 async function endPageMode(){
   const wasNav = navigating
   pageActive = false
