@@ -17,6 +17,10 @@ const DEFAULTS = {
   quickActions: false,       // 常用需求大按钮
   errorSuggestions: false,   // 出错给可点的下一步
   reminderRepeat: false,     // 提醒应答才停 + 重复提醒
+  // 每日简报是独立项，不随标准/安心模式预设切换；默认关闭主动定时。
+  briefingEnabled: false,
+  briefingTime: '08:30',
+  briefingLastAutoDate: null, // 最近一次自动播报日期 YYYY-MM-DD，用于跨天去重
 }
 
 // 安心模式预设：所有便捷项打开
@@ -89,8 +93,17 @@ export const useSettingsStore = defineStore('settings', {
           quickActions: this.quickActions,
           errorSuggestions: this.errorSuggestions,
           reminderRepeat: this.reminderRepeat,
+          briefingEnabled: this.briefingEnabled,
+          briefingTime: this.briefingTime,
+          briefingLastAutoDate: this.briefingLastAutoDate,
         }))
       } catch { /* ignore */ }
+    },
+    _broadcast() {
+      try {
+        const plain = JSON.parse(JSON.stringify(this.$state))
+        window.electron?.settingsChanged?.(plain)
+      } catch { /* 非 Electron 环境或克隆失败 */ }
     },
     /** 切换模式：应用对应预设（会覆盖各独立开关）。 */
     setMode(mode) {
@@ -108,6 +121,34 @@ export const useSettingsStore = defineStore('settings', {
     set(key, val) {
       if (!TOGGLE_KEYS.includes(key)) return
       this[key] = !!val
+      this._persist()
+    },
+    /** 每日简报设置（独立于模式预设）；只接受合法字段，避免损坏 localStorage。 */
+    setBriefing(patch = {}) {
+      if (typeof patch.enabled === 'boolean') this.briefingEnabled = patch.enabled
+      if (typeof patch.time === 'string' && /^([01]\d|2[0-3]):[0-5]\d$/.test(patch.time)) {
+        this.briefingTime = patch.time
+      }
+      if (patch.lastAutoDate === null || /^\d{4}-\d{2}-\d{2}$/.test(patch.lastAutoDate || '')) {
+        this.briefingLastAutoDate = patch.lastAutoDate
+      }
+      this._persist()
+      this._broadcast()
+    },
+    /** 接收另一个窗口的设置；只落本地，不再次广播，避免 IPC 来回循环。 */
+    syncFromRemote(payload) {
+      if (!payload || !['standard', 'care'].includes(payload.mode)) return
+      this.mode = payload.mode
+      for (const k of TOGGLE_KEYS) {
+        if (typeof payload[k] === 'boolean') this[k] = payload[k]
+      }
+      if (typeof payload.briefingEnabled === 'boolean') this.briefingEnabled = payload.briefingEnabled
+      if (typeof payload.briefingTime === 'string' && /^([01]\d|2[0-3]):[0-5]\d$/.test(payload.briefingTime)) {
+        this.briefingTime = payload.briefingTime
+      }
+      if (payload.briefingLastAutoDate === null || /^\d{4}-\d{2}-\d{2}$/.test(payload.briefingLastAutoDate || '')) {
+        this.briefingLastAutoDate = payload.briefingLastAutoDate
+      }
       this._persist()
     },
   },

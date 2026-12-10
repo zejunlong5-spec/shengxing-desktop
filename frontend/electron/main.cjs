@@ -1254,6 +1254,14 @@ ipcMain.on('chat:sessions-changed', (evt) => {
 ipcMain.on('events:changed', (evt, payload) => {
   broadcastToOthers(evt.sender, 'events:changed', payload)
 })
+// 无障碍设置在主窗口 / 桌宠之间同步；发送端已更新，故只转发给其它窗口
+ipcMain.on('settings:changed', (evt, payload) => {
+  broadcastToOthers(evt.sender, 'settings:changed', payload)
+})
+// 新窗口启动后请求其它窗口的当前设置，避免 file:// 下 localStorage 不共享
+ipcMain.on('settings:request', (evt) => {
+  broadcastToOthers(evt.sender, 'settings:request', null)
+})
 
 // ── 单实例锁：重复启动只聚焦已有窗口 ───────────────────────────────
 const gotLock = app.requestSingleInstanceLock()

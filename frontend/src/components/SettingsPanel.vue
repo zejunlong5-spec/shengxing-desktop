@@ -38,6 +38,28 @@
       </div>
     </div>
 
+    <div class="divider">每日简报（独立于模式预设）</div>
+    <div class="toggle-row">
+      <div class="toggle-info">
+        <div class="toggle-title">主动播报今日简报</div>
+        <div class="toggle-desc">开启后，桌宠在设定时间播报一次当日日程；正在录音、阅读或导航时自动延后。仅桌宠常驻时生效，默认关闭。</div>
+      </div>
+      <div class="briefing-controls">
+        <el-time-picker
+          :model-value="settings.briefingTime"
+          format="HH:mm"
+          value-format="HH:mm"
+          :clearable="false"
+          size="small"
+          placeholder="时间"
+          aria-label="每日简报时间"
+          @update:model-value="changeBriefingTime"
+        />
+        <el-switch :model-value="settings.briefingEnabled" @change="flipBriefing" />
+      </div>
+    </div>
+    <div class="briefing-hint">想立刻收听：右键桌宠 →「听今日简报」，或对小伴说「今日简报」。</div>
+
     <template #footer>
       <el-button type="primary" @click="$emit('update:modelValue', false)">完成</el-button>
     </template>
@@ -64,6 +86,13 @@ function chooseMode(mode) {
 function flip(key) {
   settings.toggle(key)
   if (settings.auditoryFeedback) cue.tick()
+}
+function flipBriefing(enabled) {
+  settings.setBriefing({ enabled: !!enabled })
+  if (settings.auditoryFeedback) cue.tick()
+}
+function changeBriefingTime(time) {
+  if (time) settings.setBriefing({ time })
 }
 </script>
 
@@ -109,7 +138,13 @@ function flip(key) {
   border-bottom: 1px solid #f0f2f5;
 }
 .toggle-row:last-child { border-bottom: none; }
-.toggle-info { flex: 1; padding-right: 16px; }
+.toggle-info { flex: 1; padding-right: 16px; min-width: 0; }
 .toggle-title { font-size: 15px; font-weight: 600; color: #303133; }
 .toggle-desc { font-size: 12.5px; color: #8a94a6; margin-top: 3px; line-height: 1.5; }
+.briefing-controls { display: flex; align-items: center; gap: 10px; flex-shrink: 0; }
+.briefing-hint { margin-top: 8px; font-size: 12.5px; color: #8a94a6; line-height: 1.6; }
+@media (max-width: 600px) {
+  .toggle-row { flex-wrap: wrap; gap: 10px; }
+  .briefing-controls { width: 100%; justify-content: flex-end; }
+}
 </style>

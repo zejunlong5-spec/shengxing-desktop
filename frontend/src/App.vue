@@ -279,6 +279,11 @@ onMounted(async () => {
     Notification.requestPermission().catch(() => {})
   }
 
+  // 设置监听必须在 await 后端初始化之前注册，并主动推送给后启动的桌宠。
+  window.electron?.onSettingsChanged?.((payload) => settings.syncFromRemote(payload))
+  window.electron?.onSettingsRequest?.(() => settings._broadcast())
+  settings._broadcast()
+
   // 智能助手会话：拉取当前活跃会话 + 列表 + 消息，并注册跨窗口实时同步
   // （桌宠说的话实时进消息流；在助手页发的内容桌宠也接着同一会话聊）
   try {

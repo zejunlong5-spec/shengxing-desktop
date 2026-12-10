@@ -22,6 +22,19 @@ import { wgs84ToGcj02 } from '../utils/geo'
 import { stripUrls, decodePct } from '../utils/text'
 import { applyEventChanges } from '../utils/eventChanges'
 import { matchStopPhrase, stripTrailingStopPhrase } from './stopPhrases'
+import { createPinia, setActivePinia } from 'pinia'
+import { useSettingsStore } from '../stores/settings'
+import { createBriefingScheduler, todayKey, isBriefingCommand } from './briefingScheduler'
+import { calendarDB } from '../db'
+
+// 桌宠是独立 renderer，没有 createApp；手动激活 Pinia 以共享同一份本地设置。
+setActivePinia(createPinia())
+const settings = useSettingsStore()
+try {
+  window.electron?.onSettingsChanged?.((payload) => settings.syncFromRemote(payload))
+  // 主窗口是设置权威；桌宠只请求/接收，避免两个窗口同时响应启动请求而互相覆盖。
+  window.electron?.settingsRequest?.()
+} catch (_) { /* 非 Electron 环境 */ }
 
 const IMGS = { idle, listening, speaking, confirm, gesture, puzzled,
   recording, thinking, welcome, reminder, navigate, located, error, goodbye, hover, dragging }
@@ -71,6 +84,7 @@ let lastStopPhrase = null   // 本轮录音是否被「结束短语」提前终�
 const ASR_CONFIRM_THRESHOLD = 0.5
 let audioCtx = null, energyActive = false
 let rafId = null, currentAudio = null
+let briefingGen = 0   // 简报播报代次：取消后旧 Promise 的 finally 不得清掉新一轮语音状态
 
 // 网页阅读器：与 AgentChat 同能力，桌宠语音触发也能读网页；播报走桌宠 TTS，气泡显示文本
 const pageReader = usePageReader({
@@ -78,6 +92,87 @@ const pageReader = usePageReader({
   stop: () => { cancelRequested = true; if (currentAudio) { try { currentAudio.pause() } catch (_) {} currentAudio = null }; try { if (typeof window !== 'undefined' && window.speechSynthesis) window.speechSynthesis.cancel() } catch (_) {} },
   pushMsg: (_role, text) => { showBubble(stripMarkers(text), 0) }
 })
+
+// 每日简报调度器：常驻桌宠渲染层，30s 检查一次；设置走共享 settings store，
+// 主窗口设置页改动会经 IPC 同步。默认关闭、08:30、当天自动一次。
+const briefingScheduler = createBriefingScheduler({
+  getSettings: async () => ({
+    enabled: settings.briefingEnabled === true,
+    time: settings.briefingTime || '08:30',
+    lastAutoDate: settings.briefingLastAutoDate || null,
+  }),
+  saveState: async (next) => {
+    settings.setBriefing({
+      enabled: next.enabled,
+      time: next.time,
+      lastAutoDate: next.lastAutoDate,
+    })
+  },
+  fetchBriefing: fetchDailyBriefing,
+  speak: speakBriefingText,
+  isBusy: () => {
+    // 用户在取数期间单击取消：第二次忙碌检查据此放弃播报，避免取消后又突然开口。
+    if (briefingActive && briefingWasCancelled()) return true
+    if (briefingActive) {
+      // 自己已持有 voiceBusy（或外层 startVoiceFlow 持有），不能把自己判忙。
+      return Boolean(inRecording || navigating || pageReader.isActive())
+    }
+    return Boolean(voiceBusy || inRecording || navigating || pageReader.isActive())
+  },
+  onReady: async () => {
+    briefingActive = true
+    briefingRunEpoch = briefingEpoch
+    briefingRunFromVoice = briefingFromVoice
+    if (briefingRunFromVoice) return   // 语音指令路径由 startVoiceFlow 持锁
+    if (voiceBusy) {
+      const err = new Error('voice became busy before briefing lock')
+      err.code = 'BRIEFING_CANCELLED'
+      throw err
+    }
+    briefingOwnsVoice = true
+    voiceBusy = true
+    cancelRequested = false
+    clearTimeout(continueTimer)
+    if (wake) { try { wake.pause() } catch (_) {} }
+  },
+  onEnd: async () => {
+    briefingActive = false
+    // 取消时 cancelVoiceFlow 会把所有权置 false；此后旧请求的 onEnd 不得
+    // 再 cleanupMedia/清 voiceBusy，否则会杀掉用户新发起的一轮语音。
+    if (briefingRunFromVoice || !briefingOwnsVoice) return
+    briefingOwnsVoice = false
+    voiceBusy = false
+    if (!navigating && !pageReader.isActive()) cleanupMedia()
+    finishVoiceRound()
+  },
+  speakError: async (message, context) => {
+    // 取消后由网络错误等触发的提示也必须静默，不能在用户已开始新任务时补播。
+    if (briefingActive && briefingWasCancelled()) return
+    // 自动轮询失败不反复出声（后端没起时每 30s 一次会骚扰）；限频气泡提示。
+    if (context && context.manual) { await speakBriefingText(message); return }
+    const now = Date.now()
+    if (now - _lastAutoBriefErrorAt > 10 * 60 * 1000) {
+      _lastAutoBriefErrorAt = now
+      showBubble(message, 3500)
+    }
+    log('auto briefing error:', message, context && context.stage)
+  },
+})
+let _lastAutoBriefErrorAt = 0
+let briefingFromVoice = false     // 触发前的来源标记（语音指令时外层 startVoiceFlow 已持锁）
+let briefingRunFromVoice = false  // 本次 onReady 固定下来的来源，避免下一次触发改写影响释放
+let briefingOwnsVoice = false     // 自动/菜单简报通过 onReady 自己持有 voiceBusy；取消后立即失效
+let briefingActive = false      // 本次简报从 onReady 到 onEnd 都为 true，取消后仍用于阻止旧请求继续播报
+let briefingEpoch = 0           // 每次取消递增；旧简报即使遇到新一轮 cancelRequested=false 也保持失效
+let briefingRunEpoch = 0
+function briefingWasCancelled(){
+  return cancelRequested || briefingEpoch !== briefingRunEpoch
+}
+function cancelledBriefingError(){
+  const err = new Error('briefing cancelled')
+  err.code = 'BRIEFING_CANCELLED'
+  return err
+}
 
 // ── 项3/项2 测试支撑（仅 DevTools / 自检用，正常用户零影响）─────────
 let _injectedAsr = []        // 免麦注入的 ASR 结果队列，doAsr 依次消费
@@ -215,6 +310,9 @@ function init(){
     window.electron?.onChatActiveSessionChanged?.((id) => { if(id) activeSessionId = id })
   })()
   setupTestHarness()   // 项3/项2 测试入口（控制台调用 + 环境变量自启自检，正常用户零影响）
+
+  // 主动简报常驻调度：默认关闭；到点后若忙碌会在下个 30s 轮询重试，当天成功后去重。
+  try { briefingScheduler.start() } catch (e) { log('briefing scheduler start failed', e) }
 }
 
 // ── 状态切换 ────────────────────────────────────────────
@@ -260,6 +358,7 @@ function resetImgStyle(){ if(curImg){ curImg.style.transform=''; curImg.style.an
 // ── 右键菜单 ───────────────────────────────────────────
 const MENU_ITEMS = [
   { label:'今天有什么安排',  action:'today',   state:'reminder' },
+  { label:'听今日简报',      action:'daily-briefing', state:'speaking' },
   { label:'今天天气怎么样',  action:'weather', state:'thinking' },
   { label:'附近有什么好吃的', action:'food',    state:'located' },
   { label:'帮我订火车票/机票', action:'ticket', state:'navigate' },
@@ -316,6 +415,7 @@ function onMenuAction(action, state){
   if(action === 'hide-pet'){ window.electron?.petHide?.(); return }
   if(action === 'quit'){ setTimeout(()=>{ window.electron?.petQuit?.() }, 350); return }
   if(action === 'today'){ answerQuestion('今天有什么安排？'); return }
+  if(action === 'daily-briefing'){ answerDailyBriefing(); return }
   if(action === 'weather'){ answerQuestion('今天天气怎么样？'); return }
   if(action === 'food'){ answerQuestion('附近有什么好吃的？'); return }
   if(action === 'ticket'){ answerQuestion('帮我订一张火车票'); return }
@@ -640,6 +740,11 @@ function getLocation(){
 // 录音/思考/播报中再点一下：取消本轮语音，立刻回到待机并恢复唤醒监听（不识别、不重听）
 function cancelVoiceFlow(){
   cancelRequested = true
+  briefingEpoch++   // 旧简报请求永久失效（即使紧接着开始新一轮语音、cancelRequested 被重置）
+  briefingGen++   // 使进行中的简报播报 finally 失效，避免清掉取消后的待机/新轮次状态
+  const releasedBriefing = briefingOwnsVoice
+  briefingOwnsVoice = false   // 旧简报请求的 onEnd 此后变为 no-op
+  if (releasedBriefing) voiceBusy = false
   clearTimeout(continueTimer)   // 停掉续听计时，避免取消后 650ms 反弹又开始听
   pageActive = false            // 单击取消即退出页面/导航模式，用户明确想停
   navigating = false
@@ -734,6 +839,11 @@ async function startVoiceFlow(){
     // 3/4. 助手对话（可调用项目工具办事）→ TTS 能量驱动播报
     const finalText = (pendingPrefix || '') + text
     pendingPrefix = ''
+    // 「今日简报」是本地确定性子任务：直接取日程/简报并朗读，不走通用 LLM
+    if(isBriefingCommand(finalText)){
+      await answerDailyBriefing({ fromVoice: true })
+      return   // finally 收尾：voiceBusy=false + finishVoiceRound
+    }
     // 阅读器激活时，「继续/不念了/再读一遍」本地处理，不走 agent
     if(pageReader.tryHandleCommand(finalText)){
       setState('speaking')
@@ -884,6 +994,97 @@ async function answerQuestion(q){
     voiceBusy = false
     cleanupMedia()
     finishVoiceRound()   // 页面/导航模式自动续听，否则恢复唤醒监听
+  }
+}
+
+// ── 每日简报：取真实本地日程 → 后端生成简报 → 气泡 + TTS ──────────────
+async function fetchDailyBriefing(){
+  const today = todayKey()
+  let events = null   // null=读取失败/未知，请求时不传，允许后端用 SQLite 兜底；[] 才是真实的零日程
+  try {
+    events = (await calendarDB.getAllEvents())
+      .filter(ev => ev && ev.event_date === today)
+  } catch (e) {
+    log('briefing: read IndexedDB failed', e)
+  }
+  const ctrl = new AbortController()
+  const timer = setTimeout(() => ctrl.abort(), 20000)
+  try {
+    const r = await fetch(API + '/agenda/analyze', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        start_date: today,
+        end_date: today,
+        ...(events ? { events } : {}),   // 成功读到（含空数组）才显式传，避免后端旧副本污染
+        sections: ['briefing'],
+      }),
+      signal: ctrl.signal,
+    })
+    let payload = null
+    try { payload = await r.json() } catch (_) { /* 非 JSON 错误页 */ }
+    if (!r.ok) {
+      const msg = payload?.detail?.message || payload?.message || `HTTP ${r.status}`
+      const err = new Error(msg)
+      err.status = r.status
+      throw err
+    }
+    return payload
+  } finally {
+    clearTimeout(timer)
+  }
+}
+
+async function speakBriefingText(text){
+  if (briefingWasCancelled()) throw cancelledBriefingError()
+  const gen = ++briefingGen
+  const manageWake = !briefingRunFromVoice   // 语音指令路径由 startVoiceFlow 统一暂停/恢复
+  if (manageWake && wake) { try { wake.pause() } catch (_) {} }
+  showBubble(text, 0)
+  setState('speaking')
+  try {
+    await speakOut(text)
+    // 中途被取消：不能让调度器把这次简报记为「今日已成功」。
+    if (briefingWasCancelled() || gen !== briefingGen) throw cancelledBriefingError()
+  } finally {
+    if (gen === briefingGen) {
+      hideBubble()
+      setState('idle')
+      if (manageWake && wake) { try { wake.resume() } catch (_) {} }
+    }
+  }
+}
+
+// 菜单/手动指令：与 answerQuestion 相同的锁与收尾。
+// fromVoice=true 时外层 startVoiceFlow 已持有 voiceBusy，不能重复加锁。
+async function answerDailyBriefing({ fromVoice = false } = {}){
+  if (!fromVoice && voiceBusy) return
+  // 自动/上一次简报仍在取数或播报：不要改写全局来源标记，直接提示稍后再试。
+  if (briefingScheduler.getState().running) {
+    if (!fromVoice) showBubble('今日简报正在播报中，请稍等', 2500)
+    return
+  }
+  if (navigating || pageReader.isActive()) {
+    if (!fromVoice) showBubble('请先结束当前页面朗读或导航，再听今日简报', 2600)
+    return
+  }
+  briefingFromVoice = fromVoice
+  hideMenu()
+  avatar.classList.remove('hover')
+  try {
+    const result = await briefingScheduler.triggerManual()
+    if (result?.status === 'busy' && !fromVoice) {
+      showBubble('我现在有点忙，稍后再试', 2500)
+    }
+  } catch (e) {
+    log('manual briefing error', e)
+    showBubble('今日简报暂时不可用，请稍后再试', 3000)
+    setState('error')
+    setTimeout(() => { if (currentState === 'error') setState('idle') }, 1800)
+  } finally {
+    // 菜单/自动路径的 voiceBusy 与唤醒由调度器 onEnd 统一释放；
+    // fromVoice 路径仍由 startVoiceFlow 的 finally 负责。
+    briefingFromVoice = false
   }
 }
 
