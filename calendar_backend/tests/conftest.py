@@ -15,6 +15,14 @@ os.environ.setdefault(
     "DB_PATH", os.path.join(tempfile.gettempdir(), "shengxing_test.db")
 )
 
+# 单元/路由测试绝不依赖真实的本地学生服务（8001）：.env 可能开启了
+# SHENGXING_LOCAL_ROUTER_ENABLED，若不强制关闭，首轮请求会真实访问模型，
+# 既拖慢测试，也会改变工具调用与回复（如 search_poi 追加地图链接），
+# 还会干扰并发时序断言。需要测试本地路由的用例自行 monkeypatch 为 1。
+# 用 "0" 而不是 setdefault：必须压过 shell 与 .env 的开启值；
+# 后续 load_dotenv() 默认 override=False，不会覆盖这里已存在的 0。
+os.environ["SHENGXING_LOCAL_ROUTER_ENABLED"] = "0"
+
 import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
