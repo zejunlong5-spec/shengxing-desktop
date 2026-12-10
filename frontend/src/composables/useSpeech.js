@@ -4,14 +4,7 @@
 import { synthesizeSpeech, tryNvdaSpeak } from '../api'
 import { useSettingsStore } from '../stores/settings'
 import { humanizeSpeech } from '../utils/humanizeSpeech'
-
-// 解码文本中残留的 URL 百分号编码（如 12306 页面的「武汉%2CWHN」）。
-// 仅当存在 %XX（百分号+两位十六进制）模式且解码成功时才替换，
-// 避免误伤「优惠5%」「进度80%」等正常百分号用法。
-function decodePct(text) {
-  if (typeof text !== 'string' || !/%[0-9A-Fa-f]{2}/.test(text)) return text
-  try { return decodeURIComponent(text) } catch { return text }
-}
+import { decodePct } from '../utils/text'
 
 let currentAudio = null
 let currentUrl = null

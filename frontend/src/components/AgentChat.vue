@@ -204,6 +204,7 @@ import { ElMessage } from 'element-plus'
 import { agentChat, getLlmStatus, switchLlm, readScreen } from '@/api'
 import { useSpeech } from '@/composables/useSpeech'
 import { wgs84ToGcj02 } from '@/utils/geo'
+import { extractUrls, stripUrls, replaceUrls, decodePct } from '@/utils/text'
 import { usePageReader } from '@/composables/usePageReader'
 import { useRecorder } from '@/composables/useRecorder'
 import assistantAvatar from '@/assets/assistant-avatar.png'
@@ -377,7 +378,7 @@ function pushMsg(role, text, steps = []) {
 const _openedLinks = new Set()
 function openBookingLinks(text) {
   if (!text) return false
-  const urls = text.match(/https?:\/\/[^\s，。、）)\]]+/g) || []
+  const urls = extractUrls(text)
   let opened = false
   let openedThisTurn = 0
   for (const u of urls) {
@@ -395,16 +396,7 @@ function openBookingLinks(text) {
   }
   return opened
 }
-// 去掉 URL，避免语音读出一堆字母；直接删除（不替换成"相关页面"，避免与前端追加提示重复）
-function stripUrls(text) {
-  return (text || '').replace(/https?:\/\/[^\s，。、）)\]]+/g, '')
-}
-// 解码文本中残留的 URL 百分号编码（如 12306 的「武汉%2CWHN」），
-// 仅当存在 %XX 模式且解码成功时替换，避免误伤「优惠5%」等正常百分号。
-function decodePct(text) {
-  if (typeof text !== 'string' || !/%[0-9A-Fa-f]{2}/.test(text)) return text
-  try { return decodeURIComponent(text) } catch { return text }
-}
+
 function escapeHtml(s) {
   return String(s).replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]))
 }
@@ -414,7 +406,7 @@ function highlightMarkers(text) {
 }
 function linkify(text) {
   text = decodePct(text)   // 气泡展示前解码百分号编码，避免界面显示「武汉%2CWHN」
-  return highlightMarkers(escapeHtml(text)).replace(/(https?:\/\/[^\s，。、）)\]]+)/g, '<a href="$1" target="_blank" rel="noopener" class="bubble-link">$1</a>')
+  return replaceUrls(highlightMarkers(escapeHtml(text)), '<a href="$1" target="_blank" rel="noopener" class="bubble-link">$1</a>')
 }
 // 朗读用：】→ 短停顿（逗号）、去掉【，让关键数据念完自然停顿一下以示强调
 function markersToSpeech(text) {
@@ -426,7 +418,7 @@ function extractLinks(text) {
   if (!text) return []
   const seen = new Set()
   const out = []
-  const urls = text.match(/https?:\/\/[^\s，。、）)\]]+/g) || []
+  const urls = extractUrls(text)
   for (const u of urls) {
     if (seen.has(u)) continue
     seen.add(u)
