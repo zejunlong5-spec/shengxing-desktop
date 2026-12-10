@@ -925,6 +925,19 @@ async def run_agent(
                 )
         except Exception as e:
             logger.exception(f"agent 第 {round_idx} 轮 LLM 调用失败")
+            # 云端超时/连接失败且尚未执行任何工具：降级到确定性离线路径。
+            # 已有工具结果或已进入后续轮次时不重试写操作，避免重复执行。
+            if round_idx == 0 and not steps:
+                try:
+                    offline = await asyncio.to_thread(
+                        _try_offline_path, effective_text, session_id,
+                        confirm_gate=confirm_gate,
+                    )
+                    if offline is not None:
+                        offline["cloud_fallback"] = True
+                        return offline
+                except Exception:
+                    logger.exception("云端失败后的离线路径也异常")
             return {
                 "reply": f"抱歉，我这边出了点问题：{e}。请稍后再试。",
                 "steps": steps,
