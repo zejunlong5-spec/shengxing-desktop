@@ -29,6 +29,31 @@ app.setAppUserModelId('com.shengxing.desktop')
 // 会拖垮 Electron 的 GPU 进程，引发 renderer/network/audio 连锁崩溃、整个进程树
 // 以 exitCode -1 被杀，导致页面白屏。禁用 GPU 走软件渲染可彻底规避（不影响日历/语音功能）。
 app.disableHardwareAcceleration()
+// 注：曾尝试追加 disable-gpu-compositing，但桌宠是 transparent 透明窗口，在 Windows
+// 上依赖 DWM/合成器，禁用合成会导致主进程启动后秒崩且无任何崩溃日志，已回退。
+// 也试过 disable-features=AudioServiceOutOfProcess（音频进程内运行），但音频一旦崩会直接
+// 拖垮主进程（比进程外崩渲染更糟），也回退。仅保留 disable-gpu 绕开 D3D 设备；
+// 渲染进程崩溃由下面的 attachCrashRecovery 自动 reload 兜底。
+app.commandLine.appendSwitch('disable-gpu')
+// 崩溃自动恢复：TDR/音频服务崩溃导致渲染进程 exitCode -1 时，窗口会白屏但主进程仍在，
+// 自动 reload 让页面复活（带冷却防崩溃-重载死循环）。主进程若也被 TDR 拖垮则由外部重启兜底。
+const _reloadCooldown = {}
+function attachCrashRecovery(win, name) {
+  win.webContents.on('render-process-gone', (_e, details) => {
+    diag(`${name} wc render-gone: ` + JSON.stringify(details))
+    if (details && details.reason === 'crashed' && win && !win.isDestroyed()) {
+      const now = Date.now()
+      const last = _reloadCooldown[name] || 0
+      if (now - last > 8000) {
+        _reloadCooldown[name] = now
+        diag(`${name} 渲染进程崩溃，8s 冷却内首次 → 自动 reload 恢复`)
+        try { win.webContents.reload() } catch (e) { diag(`${name} reload 失败: ${e}`) }
+      } else {
+        diag(`${name} 渲染进程崩溃过于频繁（距上次 < 8s），跳过 reload 防死循环`)
+      }
+    }
+  })
+}
 
 const isDev = !app.isPackaged || !!process.env.ELECTRON_DEV
 
@@ -48,6 +73,64 @@ let backendLogStream = null
 let registeredHotkey = ''   // 实际注册成功的全局快捷键（切换桌宠），供托盘菜单/提示展示
 let tray = null            // 系统托盘：关主窗口后驻留入口
 let isQuitting = false     // true 时 close 事件不再拦截，真正退出
+
+// ── 外部看门狗：主进程被 TDR/原生崩溃整进程拖垮时自动重启 ──────────────
+// 原理：以 ELECTRON_RUN_AS_NODE 启动独立 watchdog.cjs，父 pid 传当前进程；
+// 主进程消失后 watchdog 检查「正常退出标记」，无标记则清后端、等端口释放、重启 exe。
+let watchdogStateFile = null
+let watchdogStopFile = null
+function watchdogDir() {
+  try {
+    const dir = path.join(app.getPath('userData'), 'watchdog')
+    fs.mkdirSync(dir, { recursive: true })
+    return dir
+  } catch (e) {
+    return require('os').tmpdir()
+  }
+}
+function writeWatchdogState() {
+  if (!watchdogStateFile) return
+  try {
+    fs.writeFileSync(watchdogStateFile, JSON.stringify({
+      parentPid: process.pid,
+      stopFile: watchdogStopFile,
+      logFile: 'D:\\timeplay\\crash.log',
+      appExe: process.execPath,
+      appArgs: app.isPackaged ? [] : [path.join(__dirname, '..')],
+      backendPid: backendProc ? backendProc.pid : null,
+      backendPort: BACKEND_PORT,
+    }), 'utf8')
+  } catch (e) { diag('watchdog 状态写入失败: ' + e) }
+}
+function startWatchdog() {
+  try {
+    const dir = watchdogDir()
+    watchdogStateFile = path.join(dir, 'state.json')
+    watchdogStopFile = path.join(dir, 'normal-stop.flag')
+    try { fs.unlinkSync(watchdogStopFile) } catch (e) {}   // 新一次运行：清掉上次的正常退出标记
+    writeWatchdogState()
+    // 打包后脚本在 resources/watchdog.cjs（extraResources，真实文件）；开发态在 electron/ 下
+    const candidates = app.isPackaged
+      ? [path.join(process.resourcesPath, 'watchdog.cjs'), path.join(__dirname, 'watchdog.cjs')]
+      : [path.join(__dirname, 'watchdog.cjs')]
+    const script = candidates.find((p) => { try { return fs.existsSync(p) } catch (e) { return false } })
+    if (!script) { diag('watchdog 脚本不存在: ' + candidates.join(' | ')); return }
+    const env = { ...process.env, ELECTRON_RUN_AS_NODE: '1' }
+    const child = spawn(process.execPath, [script, '--state', watchdogStateFile], {
+      detached: true,
+      stdio: 'ignore',
+      env,
+      windowsHide: true,
+    })
+    child.unref()
+    diag(`watchdog 已启动 pid=${child.pid}`)
+  } catch (e) { diag('watchdog 启动失败: ' + e) }
+}
+function markNormalStop() {
+  try {
+    if (watchdogStopFile) fs.writeFileSync(watchdogStopFile, String(Date.now()), 'utf8')
+  } catch (e) {}
+}
 
 // ── 智能助手会话跨窗口同步：主进程持有「当前活跃会话 id」真相，桌宠/助手共用 ──
 let activeSessionId = null
@@ -324,9 +407,11 @@ async function startBackend() {
   })
   backendProc.stdout.on('data', logBackend)
   backendProc.stderr.on('data', logBackend)
+  writeWatchdogState()   // 把后端 pid 同步给 watchdog，主进程崩后好清理残留
   backendProc.on('exit', (code) => {
     logBackend(`后端进程退出，code=${code}\n`)
     backendProc = null
+    writeWatchdogState()
   })
   // uv 首次运行需下载解释器 + 安装依赖，给更长超时；其它走默认 90s
   return waitBackend(launcher.label.startsWith('uv') ? 150000 : 90000)
@@ -470,7 +555,7 @@ function createWindow() {
     }
   })
   mainWindow.on('closed', () => { mainWindow = null })
-  mainWindow.webContents.on('render-process-gone', (_e, details) => diag('main wc render-gone: ' + JSON.stringify(details)))
+  attachCrashRecovery(mainWindow, 'main')
   mainWindow.webContents.on('unresponsive', () => diag('main wc unresponsive'))
   mainWindow.webContents.on('crashed', (_e, killed) => diag('main wc crashed killed=' + killed))
   mainWindow.on('closed', () => diag('mainWindow closed'))
@@ -491,8 +576,9 @@ function createWindow() {
 // 仍会把小伴当成普通窗口，在悬停预览里显示成一块"网页"。加 WS_EX_TOOLWINDOW(0x80) 后，
 // 标准任务栏、Alt-Tab 以及大多数 Dock 都会按惯例过滤掉它。
 let applyToolWindow = () => {}
-// 取鼠标左键状态原始值（GetAsyncKeyState；koffi 加载失败时为 null，菜单外部关闭自动降级，不影响窗口内关闭）
+// 取鼠标左键 / Esc 状态原始值（GetAsyncKeyState；koffi 加载失败时为 null，菜单外部关闭自动降级，不影响窗口内关闭）
 let getLButtonState = null
+let getEscState = null
 try {
   const koffi = require('koffi')
   const user32 = koffi.load('user32.dll')
@@ -501,7 +587,10 @@ try {
   const SetWindowPos = user32.func('SetWindowPos', 'int', ['intptr', 'intptr', 'int', 'int', 'int', 'int', 'uint'])
   const GetAsyncKeyState = user32.func('GetAsyncKeyState', 'short', ['int'])
   const VK_LBUTTON = 0x01
+  const VK_ESCAPE = 0x1B
   getLButtonState = () => { try { return GetAsyncKeyState(VK_LBUTTON) } catch { return 0 } }
+  // 高位=当前按下；低位=自上次调用以来按过（覆盖极快的一次点按）
+  getEscState = () => { try { return GetAsyncKeyState(VK_ESCAPE) } catch { return 0 } }
   const GWL_EXSTYLE = -20
   const WS_EX_TOOLWINDOW = 0x80n
   applyToolWindow = (win) => {
@@ -533,10 +622,21 @@ function startMenuCloseWatch() {
   stopMenuCloseWatch()
   if (!getLButtonState || !petWindow || petWindow.isDestroyed()) return
   getLButtonState()  // 清掉「自上次调用以来按过」的低位
+  if (getEscState) getEscState()   // 同上，清掉 Esc 历史位，避免菜单刚打开就被旧按键关掉
   let prevDown = false
   menuCloseTimer = setInterval(() => {
     try {
       if (!petWindow || petWindow.isDestroyed()) { stopMenuCloseWatch(); return }
+      // Esc 关闭菜单：桌宠 focusable:false 永远拿不到键盘焦点，渲染层 keydown 不会触发，
+      // 因此在菜单打开期间用 GetAsyncKeyState 检测（菜单关闭即停，不做全局键盘钩子）。
+      if (getEscState) {
+        const esc = getEscState()
+        if ((esc & 0x8000) !== 0 || (esc & 0x0001) !== 0) {
+          petWindow.webContents.send('pet:hide-menu')
+          stopMenuCloseWatch()
+          return
+        }
+      }
       const cursor = screen.getCursorScreenPoint()
       const b = petWindow.getBounds()
       const inWindow = cursor.x >= b.x && cursor.x < b.x + b.width &&
@@ -663,7 +763,7 @@ function createPetWindow() {
       }, 6000)
     }
   })
-  petWindow.webContents.on('render-process-gone', (_e, details) => diag('pet wc render-gone: ' + JSON.stringify(details)))
+  attachCrashRecovery(petWindow, 'pet')
   petWindow.webContents.on('crashed', (_e, killed) => diag('pet wc crashed killed=' + killed))
   petWindow.on('closed', () => { diag('petWindow closed'); stopPetHitPoll(); petWindow = null })
 }
@@ -866,6 +966,9 @@ ipcMain.handle('read:close', () => {
   return true
 })
 
+// 当前实际注册成功的全局快捷键（可能因占用回退）；作品介绍页据此显示，避免文档写死误导
+ipcMain.handle('app:get-hotkey', () => ({ ok: true, hotkey: registeredHotkey || '' }))
+
 // ── 剪贴板：盲人复制网址后说「读一下」，前端取剪贴板里的 URL，不用念网址 ──
 ipcMain.handle('clipboard:read-text', () => {
   try { return { ok: true, text: clipboard.readText() || '' } } catch (e) { return { ok: false, error: String(e) } }
@@ -880,7 +983,7 @@ function startClipboardWatch() {
   if (_clipWatchTimer) return
   _clipWatchTimer = setInterval(() => {
     try {
-      const text = clipboard.readText() || ''
+      const text = String(clipboard.readText() || '')
       const m = text.match(/https?:\/\/[^\s"'<>，。、）)\]]+/i)
       const url = m ? m[0].replace(/[。，、）)\]]+$/, '') : ''
       // 空或与上次已提醒的相同 → 跳过；_lastClipUrl 只在真正推送后更新，
@@ -1061,6 +1164,10 @@ ipcMain.on('chat:append-message', (evt, payload) => {
 ipcMain.on('chat:sessions-changed', (evt) => {
   broadcastToOthers(evt.sender, 'chat:sessions-changed', null)
 })
+// 日程被 agent 增删改 → 把变更带给其它窗口回写各自的 IndexedDB 并刷新日历
+ipcMain.on('events:changed', (evt, payload) => {
+  broadcastToOthers(evt.sender, 'events:changed', payload)
+})
 
 // ── 单实例锁：重复启动只聚焦已有窗口 ───────────────────────────────
 const gotLock = app.requestSingleInstanceLock()
@@ -1072,6 +1179,7 @@ if (!gotLock) {
   })
 
   app.whenReady().then(async () => {
+    startWatchdog()   // 主进程被 TDR 整崩时自动重启（须在 userData 可用后）
     // 放行权限：定位（附近搜索/导航）+ 麦克风/摄像头（语音输入）。
     // 桌面应用不弹系统授权框，直接放行；file:// 下 getUserMedia 也必须经此放行。
     session.defaultSession.setPermissionRequestHandler((_wc, permission, callback) => {
@@ -1108,5 +1216,5 @@ if (!gotLock) {
     killBackend()
     app.quit()
   })
-  app.on('before-quit', () => killBackend())
+  app.on('before-quit', () => { markNormalStop(); killBackend() })
 }

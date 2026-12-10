@@ -15,6 +15,9 @@ extraMetadata:
 asar: true
 # 把后端 calendar_backend 拷到 resources/calendar_backend，打包版才能找到 python 解释器与后端代码
 extraResources:
+  # watchdog 必须是真实文件：它由 ELECTRON_RUN_AS_NODE 独立进程执行，不能放在 app.asar 内
+  - from: electron/watchdog.cjs
+    to: watchdog.cjs
   - from: ../calendar_backend
     to: calendar_backend
     filter:

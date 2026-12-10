@@ -18,6 +18,8 @@ contextBridge.exposeInMainWorld('electron', {
   // ── 屏幕读取：截主屏 → 后端视觉模型提取关键信息 ────────────────
   /** 截取当前主屏，返回 {ok, image(base64)} 或 {ok:false,error} */
   screenCapture: () => ipcRenderer.invoke('screen:capture'),
+  /** 当前实际生效的全局快捷键（如 Control+Shift+H）→ {ok,hotkey} */
+  getActiveHotkey: () => ipcRenderer.invoke('app:get-hotkey'),
   /** 读系统剪贴板文本（盲人复制网址后朗读用）→ {ok,text} 或 {ok:false,error} */
   readClipboardText: () => ipcRenderer.invoke('clipboard:read-text'),
   /** 桌宠监听：主进程检测到剪贴板出现新网址 → 主动提醒盲人说「读一下」→ {url} */
@@ -114,4 +116,10 @@ contextBridge.exposeInMainWorld('electron', {
   onChatMessageAppended: (cb) => ipcRenderer.on('chat:message-appended', (_e, p) => cb(p)),
   /** 监听：另一端改了会话列表 → 刷新 */
   onChatSessionsChanged: (cb) => ipcRenderer.on('chat:sessions-changed', () => cb()),
+
+  // ── 日程跨窗口同步（agent 在桌宠/助手窗口写库后，通知主窗口回写并刷新）──
+  /** 把 agent 日程变更转发给其它窗口 */
+  eventsChanged: (payload) => ipcRenderer.send('events:changed', payload),
+  /** 监听其它窗口的 agent 日程变更 */
+  onEventsChangedIpc: (cb) => ipcRenderer.on('events:changed', (_e, payload) => cb(payload)),
 })
