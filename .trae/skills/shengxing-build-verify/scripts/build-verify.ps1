@@ -10,10 +10,27 @@ $EXE = "$BUILD_DIR\win-unpacked\声行.exe"
 
 function Step($n, $msg) { Write-Host ""; Write-Host "==> [$n] $msg" -ForegroundColor Cyan }
 
-Step 1/4 '停止旧进程（声行 / electron / python）'
-Get-Process | Where-Object { $_.ProcessName -match '声行|electron|python' } | Stop-Process -Force -ErrorAction SilentlyContinue
+Step 1/4 '停止旧进程（声行 / electron / 后端，不碰训练 python）'
+# 说明：
+#  - 只清理 electron/声行 与 端口 8000 上的 uvicorn main:app；绝不误杀 v12 训练等其它 python。
+#  - 后端用 taskkill /T /F（退出码=1），与真实崩溃的 0xFFFFFFFF 可区分，便于排查；
+#    之前用 Stop-Process -Force 会产生 0xFFFFFFFF，和原生崩溃在 backend.log 里无法区分。
+$killed = @()
+Get-Process | Where-Object { $_.ProcessName -match '声行|electron' } | ForEach-Object {
+  try { Stop-Process -Id $_.Id -Force -ErrorAction Stop; $killed += "$($_.ProcessName)($($_.Id))" } catch {}
+}
+$listenerPids = @(Get-NetTCPConnection -LocalPort 8000 -State Listen -ErrorAction SilentlyContinue |
+  Select-Object -ExpandProperty OwningProcess -Unique)
+foreach ($bp in $listenerPids) {
+  if (-not $bp -or $bp -eq 0) { continue }
+  $proc = Get-CimInstance Win32_Process -Filter "ProcessId = $bp" -ErrorAction SilentlyContinue
+  if ($proc -and $proc.CommandLine -match 'uvicorn' -and $proc.CommandLine -match 'main:app') {
+    & taskkill.exe /PID $bp /T /F 2>&1 | Out-Null
+    $killed += "backend($bp)"
+  }
+}
 Start-Sleep -Seconds 1
-Write-Host '旧进程已清理' -ForegroundColor DarkGray
+Write-Host ("已清理: " + ($(if ($killed.Count) { $killed -join ', ' } else { '无' }))) -ForegroundColor DarkGray
 
 Step 2/4 '前端 vite build'
 $env:PATH = "$NODE_DIR;$env:PATH"
