@@ -103,6 +103,9 @@ CREATE INDEX IF NOT EXISTS idx_chat_messages_session
 
 def init_db():
     with get_db() as conn:
+        # journal_mode=WAL 是数据库级持久化设置，只需在此设一次；
+        # 若放在 get_db() 里每连接都设，会反复抢写锁，高并发下可能阻塞。
+        conn.execute("PRAGMA journal_mode=WAL")
         conn.executescript(_DDL)
         # 兼容旧库：为已存在的 stations 表补 country 列（旧版本没有该字段）
         cols = {r["name"] for r in conn.execute("PRAGMA table_info(stations)").fetchall()}
@@ -119,7 +122,7 @@ def init_db():
 def get_db():
     conn = sqlite3.connect(str(DB_PATH))
     conn.row_factory = sqlite3.Row
-    conn.execute("PRAGMA journal_mode=WAL")
+    # foreign_keys 是非持久化的，必须每连接开启；WAL 已在 init_db() 设过一次（持久化）。
     conn.execute("PRAGMA foreign_keys=ON")
     try:
         yield conn
