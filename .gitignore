@@ -42,6 +42,8 @@ Thumbs.db
 *.done
 # Temp network test artifact in training workspace (not source)
 calendar_backend/training/net_test.txt
+# Training outputs (model checkpoints, trainer logs) - regenerated, not source
+calendar_backend/training/saves/
 
 # Snapshot files
 db_snapshot.json
