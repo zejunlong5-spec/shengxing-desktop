@@ -31,6 +31,24 @@ def unit():
     print(f"unit {ok}/{len(cases)}")
     return ok == len(cases)
 
+def stats_unit():
+    R.reset_stats()
+    R._stats.record_attempt()
+    R._stats.record_hit("query_weather", 12.0)
+    R._stats.record_attempt()
+    R._stats.record_fallback("no_tool", 8.0)
+    snap = R.get_stats_snapshot()
+    ok = (snap["attempted"] == 2 and snap["hit_total"] == 1
+          and snap["fallback_total"] == 1
+          and snap["hits_by_tool"].get("query_weather") == 1
+          and snap["fallbacks_by_reason"].get("no_tool") == 1
+          and snap["avg_latency_ms"] == 10.0)
+    snap_after = R.get_stats_snapshot()  # 读不应改变计数
+    ok = ok and snap_after["attempted"] == 2
+    R.reset_stats()
+    print(f"  stats_unit {'PASS' if ok else 'FAIL'} snap={snap}")
+    return ok
+
 async def live():
     os.environ["SHENGXING_LOCAL_ROUTER_ENABLED"] = "1"
     os.environ["SHENGXING_LOCAL_ROUTER_URL"] = "http://127.0.0.1:8001/v1"
@@ -40,6 +58,7 @@ async def live():
             print(f"  {text!r} -> {resp.tool_calls[0]['name']} {resp.tool_calls[0]['arguments']}")
         else:
             print(f"  {text!r} -> None（回退老师/无工具）")
+    print("  stats snapshot:", R.get_stats_snapshot())
 
 async def agent_e2e():
     os.environ["SHENGXING_LOCAL_ROUTER_ENABLED"] = "1"
@@ -58,6 +77,7 @@ async def agent_e2e():
 
 if __name__ == "__main__":
     assert unit(), "unit failed"
+    assert stats_unit(), "stats_unit failed"
     if "--live" in sys.argv:
         asyncio.run(live())
     if "--agent" in sys.argv:

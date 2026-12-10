@@ -19,8 +19,10 @@ from __future__ import annotations
 import json
 import os
 import re
+import threading
 import time
 import uuid
+from collections import Counter
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, Dict, Optional
@@ -82,8 +84,151 @@ _prompt_cache: Optional[Dict[str, str]] = None
 _last_warn_ts = 0.0
 
 
+class _RouterStats:
+    """进程内线程安全的本地路由埋点（重启清零，可经端点 reset）。
+
+    只统计 first_tool_response 真正被调用的次数（即已启用且首轮），不统计未启用。
+    hit = 本地给出合格工具并被采信；fallback = 本地返回 None 走回退老师。
+    """
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self.reset()
+
+    def reset(self) -> None:
+        with self._lock:
+            self.window_start = time.time()
+            self.attempted = 0
+            self.hits: Counter = Counter()
+            self.fallbacks: Counter = Counter()
+            self.latency_ms_sum = 0.0
+            self.latency_count = 0
+            self.last_error: Optional[str] = None
+
+    def record_attempt(self) -> None:
+        with self._lock:
+            self.attempted += 1
+
+    def record_hit(self, tool: str, latency_ms: float) -> None:
+        with self._lock:
+            self.hits[tool] += 1
+            self.latency_ms_sum += latency_ms
+            self.latency_count += 1
+
+    def record_fallback(self, reason: str, latency_ms: float, error: Optional[str] = None) -> None:
+        with self._lock:
+            self.fallbacks[reason] += 1
+            self.latency_ms_sum += latency_ms
+            self.latency_count += 1
+            if error is not None:
+                self.last_error = error
+
+    def snapshot(self) -> Dict[str, Any]:
+        with self._lock:
+            avg = self.latency_ms_sum / self.latency_count if self.latency_count else 0.0
+            hit_total = sum(self.hits.values())
+            fb_total = sum(self.fallbacks.values())
+            return {
+                "enabled": is_enabled(),
+                "window_seconds": int(time.time() - self.window_start),
+                "attempted": self.attempted,
+                "hit_total": hit_total,
+                "fallback_total": fb_total,
+                "hit_rate": round(hit_total / self.attempted * 100, 1) if self.attempted else 0.0,
+                "avg_latency_ms": round(avg, 1),
+                "hits_by_tool": dict(self.hits),
+                "fallbacks_by_reason": dict(self.fallbacks),
+                "last_error": self.last_error,
+            }
+
+
+_stats = _RouterStats()
+
+# 健康状态短缓存：避免每次状态查询/路由前都真实探测 8001（5s TTL）
+_HEALTH_CACHE: Dict[str, Any] = {"value": None, "ts": 0.0}
+_HEALTH_LOCK = threading.Lock()
+_HEALTH_TTL = 5.0
+_HEALTH_TIMEOUT = 3.0
+
+
+def get_stats_snapshot() -> Dict[str, Any]:
+    return _stats.snapshot()
+
+
+def reset_stats() -> None:
+    _stats.reset()
+
+
 def is_enabled() -> bool:
     return os.getenv("SHENGXING_LOCAL_ROUTER_ENABLED", "").strip().lower() in {"1", "true", "yes", "on"}
+
+
+def _config_url() -> str:
+    return os.getenv("SHENGXING_LOCAL_ROUTER_URL", "http://127.0.0.1:8001/v1").strip() or "http://127.0.0.1:8001/v1"
+
+
+def _config_model() -> str:
+    return os.getenv("SHENGXING_LOCAL_ROUTER_MODEL", "gpt-3.5-turbo").strip() or "gpt-3.5-turbo"
+
+
+def _probe_health() -> Dict[str, Any]:
+    """真实探测 8001 是否健康：GET <url>/models，短超时。返回 {healthy, error_category}。"""
+    models_url = _config_url().rstrip("/") + "/models"
+    try:
+        import urllib.request
+        with urllib.request.urlopen(models_url, timeout=_HEALTH_TIMEOUT) as resp:  # noqa: S310
+            status = getattr(resp, "status", 200)
+            if status == 200:
+                return {"healthy": True, "error_category": None}
+            return {"healthy": False, "error_category": f"http_{status}"}
+    except Exception as e:  # noqa: BLE001
+        return {"healthy": False, "error_category": type(e).__name__}
+
+
+def _reset_health_cache() -> None:
+    with _HEALTH_LOCK:
+        _HEALTH_CACHE["value"] = None
+        _HEALTH_CACHE["ts"] = 0.0
+
+
+def health_status() -> Dict[str, Any]:
+    """本地路由健康状态（带 5s 短缓存）。未启用时 healthy=False 且不探测。
+
+    返回 enabled / healthy / url / model / last_error_category（路由层最近失败类名）/
+    probe_error_category（探测失败类名）/ checked_at / cached。
+    """
+    if not is_enabled():
+        return {
+            "enabled": False, "healthy": False,
+            "url": _config_url(), "model": _config_model(),
+            "last_error_category": None, "probe_error_category": "disabled",
+            "checked_at": None, "cached": False,
+        }
+    now = time.time()
+    with _HEALTH_LOCK:
+        cached_val = _HEALTH_CACHE["value"]
+        if cached_val is not None and (now - _HEALTH_CACHE["ts"]) < _HEALTH_TTL:
+            out = dict(cached_val)
+            out["cached"] = True
+            return out
+    probed = _probe_health()
+    snap = _stats.snapshot()
+    last_err = snap.get("last_error")
+    last_cat = last_err.split(":", 1)[0] if isinstance(last_err, str) and last_err else None
+    result = {
+        "enabled": True,
+        "healthy": bool(probed["healthy"]),
+        "url": _config_url(),
+        "model": _config_model(),
+        "last_error_category": last_cat,
+        "probe_error_category": probed["error_category"],
+        "checked_at": now,
+        "cached": False,
+    }
+    with _HEALTH_LOCK:
+        _HEALTH_CACHE["value"] = result
+        _HEALTH_CACHE["ts"] = now
+    return result
 
 
 def _load_prompt() -> Optional[Dict[str, str]]:
@@ -162,8 +307,13 @@ async def first_tool_response(user_text: str) -> Optional[SimpleNamespace]:
     """调本地学生拿首轮唯一工具调用，返回与 chat() 响应同构的对象；否则 None。"""
     if not is_enabled() or not (user_text or "").strip():
         return None
+    t0 = time.perf_counter()
+    _stats.record_attempt()
+    _ms = lambda: (time.perf_counter() - t0) * 1000.0
+
     prompt = _load_prompt()
     if prompt is None:
+        _stats.record_fallback("prompt_load_fail", _ms())
         return None
 
     base_url = os.getenv("SHENGXING_LOCAL_ROUTER_URL", "http://127.0.0.1:8001/v1")
@@ -176,7 +326,9 @@ async def first_tool_response(user_text: str) -> Optional[SimpleNamespace]:
     try:
         from openai import AsyncOpenAI
     except Exception as e:
+        err = f"{type(e).__name__}: {e}"
         _warn_throttled(f"local_router: openai 未安装，回退老师: {e}")
+        _stats.record_fallback("no_openai", _ms(), error=err)
         return None
 
     client = None
@@ -195,17 +347,21 @@ async def first_tool_response(user_text: str) -> Optional[SimpleNamespace]:
         msg = resp.choices[0].message
         tcs = msg.tool_calls or []
         if len(tcs) != 1:
+            _stats.record_fallback("no_tool" if len(tcs) == 0 else "multi_tool", _ms())
             return None
         tc = tcs[0]
         name = tc.function.name
         if name == "get_current_time" and not _TIME_HINT.search(user_text):
             logger.info("local_router: gct 但句中无时间词（疑似闲聊），回退老师")
+            _stats.record_fallback("gct_no_timehint", _ms())
             return None
         clean = normalize_call(name, tc.function.arguments)
         if clean is None:
             logger.info(f"local_router: {name} 参数不合格/非白名单，回退老师")
+            _stats.record_fallback("bad_args", _ms())
             return None
         logger.info(f"local_router: 命中 {name} {clean}")
+        _stats.record_hit(name, _ms())
         return SimpleNamespace(
             content="",
             tool_calls=[{
@@ -218,7 +374,9 @@ async def first_tool_response(user_text: str) -> Optional[SimpleNamespace]:
             routed_by="local_v10",
         )
     except Exception as e:
-        _warn_throttled(f"local_router: 调用失败，回退老师 ({type(e).__name__}: {e})")
+        err = f"{type(e).__name__}: {e}"
+        _warn_throttled(f"local_router: 调用失败，回退老师 ({err})")
+        _stats.record_fallback("error", _ms(), error=err)
         return None
     finally:
         if client is not None:
