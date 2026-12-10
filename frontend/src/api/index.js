@@ -40,9 +40,11 @@ http.interceptors.response.use(
 
 // ---- 事件接口 ----
 
-/** 获取全部事件（用于数据库同步） */
-export const getAllEvents = () =>
-  http.get('/events')
+/** 获取全部事件（用于数据库同步 / 后端探活）。
+ *  默认 silent：这是后台自动请求，失败由调用方走本地 IndexedDB 兜底，
+ *  不应在后端冷启动/重启时反复弹「网络异常」打扰用户（探活会重试数十次）。 */
+export const getAllEvents = (config = {}) =>
+  http.get('/events', { silent: true, ...config })
 
 /** 查单个事件 */
 export const getEventById = (id) =>
@@ -72,9 +74,9 @@ export const deleteEvent = (id, silent = false) =>
 export const searchEvents = (keyword, date) =>
   http.get('/events', { params: { keyword, date } })
 
-/** 获取某月日历富化数据（农历、节气、节假日） */
+/** 获取某月日历富化数据（农历、节气、节假日）。后台自动加载，失败静默（本地仍可显示日期）。 */
 export const getCalendarEnrichment = (year, month) =>
-  http.get(`/events/enrich/${year}/${month}`)
+  http.get(`/events/enrich/${year}/${month}`, { silent: true })
 
 // ---- 语音接口（Day3 统一管道） ----
 
@@ -208,7 +210,8 @@ export const queryFlightStatusApi = (flightNo, date) =>
 // ---- 参赛成果统计 ----
 
 /** 作品介绍页实时指标（日程、语音、系统规模） */
-export const getStatsOverview = () => http.get('/stats/overview')
+/** 成果统计（作品介绍/实时大屏自动轮询；失败保留旧数据，不弹全局错误） */
+export const getStatsOverview = () => http.get('/stats/overview', { silent: true })
 
 // ---- 智能助手（LLM Agent） ----
 

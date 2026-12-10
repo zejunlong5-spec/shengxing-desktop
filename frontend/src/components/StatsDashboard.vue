@@ -829,14 +829,14 @@ onUnmounted(() => {
 .kpi-grid {
   flex: 0 0 auto;
   display: grid;
-  grid-template-columns: repeat(3, minmax(0, 1fr));
+  grid-template-columns: repeat(6, minmax(0, 1fr));
   gap: clamp(9px, 0.85vw, 15px);
 }
 
 .kpi-card {
   position: relative;
   min-width: 0;
-  min-height: clamp(118px, 14.5vh, 150px);
+  min-height: clamp(108px, 12.5vh, 138px);
   padding: clamp(12px, 1.35vh, 18px) clamp(13px, 1.05vw, 20px);
   overflow: hidden;
   display: flex;
@@ -915,7 +915,7 @@ onUnmounted(() => {
   min-width: 0;
   color: #f2fbff;
   font-family: "DIN Alternate", "Bahnschrift", "Microsoft YaHei", sans-serif;
-  font-size: clamp(36px, 3.25vw, 54px);
+  font-size: clamp(32px, 2.65vw, 48px);
   line-height: 1;
   font-weight: 700;
   letter-spacing: -0.02em;
@@ -1489,7 +1489,7 @@ onUnmounted(() => {
   50% { opacity: 0.55; }
 }
 
-@media (max-width: 1499px) {
+@media (max-width: 1200px) {
   .stats-screen {
     overflow-y: auto;
   }
@@ -1529,9 +1529,9 @@ onUnmounted(() => {
   }
 }
 
-@media (min-width: 1500px) {
+@media (max-width: 1100px) {
   .kpi-grid {
-    grid-template-columns: repeat(6, minmax(0, 1fr));
+    grid-template-columns: repeat(3, minmax(0, 1fr));
   }
 }
 
