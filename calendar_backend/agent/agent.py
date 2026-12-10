@@ -566,6 +566,216 @@ def _try_fast_path(user_text: str, session_id: str) -> Optional[Dict[str, Any]]:
     return None
 
 
+# ════════════════════════════════════════════════════════════════════
+#  Task 2（AC-9/10）：云端不可用时的确定性离线路径
+#  - 只覆盖高频查询（fast_path 已处理）与「槽位完整 + 已确认」的新增
+#  - 缺槽追问、无法识别明确提示；绝不编造、绝不未确认就写日程
+# ════════════════════════════════════════════════════════════════════
+_CN_DIGIT = {"零": 0, "一": 1, "二": 2, "两": 2, "三": 3, "四": 4,
+             "五": 5, "六": 6, "七": 7, "八": 8, "九": 9, "十": 10}
+
+# session_id -> 待确认的新增参数（进程内；确认或取消后立即删除）
+_offline_pending: Dict[str, Dict[str, Any]] = {}
+
+
+def _cn_to_int(s: str) -> Optional[int]:
+    """把「三」「十二」「9」等转成整数；失败返回 None。"""
+    s = (s or "").strip()
+    if not s:
+        return None
+    if s.isdigit():
+        return int(s)
+    if s == "十":
+        return 10
+    if "十" in s:
+        left, _, right = s.partition("十")
+        tens = _CN_DIGIT.get(left, 1) if left else 1
+        ones = _CN_DIGIT.get(right, 0) if right else 0
+        return tens * 10 + ones
+    return _CN_DIGIT.get(s)
+
+
+def _clock_to_hhmm(time_fragment: str) -> str:
+    """「下午三点」「上午9点半」「晚上8点15分」→ 24h HH:MM；失败返回空串。"""
+    import re as _re
+    s = (time_fragment or "").strip()
+    m = _re.search(
+        r"(凌晨|早上|早晨|上午|中午|下午|傍晚|晚上)?\s*"
+        r"([0-9一二两三四五六七八九十]{1,3})\s*[点:：时]\s*(半|[0-9一二两三四五六七八九十]{1,3}\s*分?)?",
+        s,
+    )
+    if not m:
+        return ""
+    period, hour_s, minute_s = m.group(1), m.group(2), m.group(3)
+    hour = _cn_to_int(hour_s)
+    if hour is None or not (0 <= hour <= 23):
+        return ""
+    if period in ("下午", "傍晚", "晚上") and hour < 12:
+        hour += 12
+    elif period == "中午" and hour < 11:
+        hour += 12
+    elif period in ("凌晨", "早上", "早晨", "上午") and hour == 12:
+        hour = 0
+    minute = 0
+    if minute_s:
+        ms = minute_s.strip()
+        if ms == "半":
+            minute = 30
+        else:
+            ms = ms.replace("分", "").strip()
+            v = _cn_to_int(ms)
+            if v is None or not (0 <= v <= 59):
+                return ""
+            minute = v
+    return f"{hour:02d}:{minute:02d}"
+
+
+def _cloud_configured(provider: Optional[str] = None) -> bool:
+    """仅检查 provider 配置（是否有 key），不发网络请求。"""
+    try:
+        from agent.llm import get_provider
+        get_provider(provider)
+        return True
+    except Exception:
+        return False
+
+
+def _offline_finish(session_id: str, reply: str, steps: List[Dict[str, Any]],
+                    event_changes: Optional[List[Dict[str, Any]]] = None) -> Dict[str, Any]:
+    _append_history(session_id, {"role": "assistant", "content": reply})
+    return {
+        "reply": reply,
+        "steps": steps,
+        "usage": {},
+        "highlights": _extract_highlights(reply),
+        "read_pages": [],
+        "event_changes": event_changes or [],
+        "session_id": session_id,
+    }
+
+
+def _create_offline_event(slots: Dict[str, Any], session_id: str):
+    """把已确认的槽位转成 create_event 参数并执行。返回 (reply, event_changes)。"""
+    date_word = slots.get("date") or ""
+    event_date = _day_to_date(date_word)
+    event_time = _clock_to_hhmm(slots.get("time") or "")
+    title = (slots.get("title") or "").strip()
+    if not event_date or not event_time or not title:
+        return "日期、时间或事项不完整，暂时无法创建，请补充后再说一次。", []
+    raw = execute_tool("create_event", {
+        "title": title, "event_date": event_date, "event_time": event_time,
+    }, session_id)
+    envelope = None
+    try:
+        envelope = json.loads(raw)
+    except Exception:
+        envelope = None
+    if not isinstance(envelope, dict) or not envelope.get("ok"):
+        msg = (envelope or {}).get("msg") if isinstance(envelope, dict) else None
+        return f"创建失败：{msg or '工具返回异常'}", []
+    data = envelope.get("data")
+    # 冲突：create_event 会返回 conflict=True 且不创建；离线不擅自 force
+    if isinstance(data, dict) and data.get("conflict"):
+        return (data.get("message") or "该时段已有日程冲突，请换个时间或明确确认强制创建。"), []
+    reply = f"已创建日程：{event_date} {event_time}「{title}」。"
+    changes = [{"action": "create", "event": data, "before": None}] if data else []
+    return reply, changes
+
+
+def _try_offline_path(user_text: str, session_id: str, *,
+                      confirm_gate: bool = True) -> Optional[Dict[str, Any]]:
+    """云端不可用时的确定性兜底；返回完整回复 dict，或 None 表示无法处理。
+
+    注意：QueryWeather/QuerySchedule 已在 _try_fast_path 处理；这里主要负责
+    新增日程的「缺槽追问 → 确认 → 执行」、取消确认，以及无法识别时的明确提示。
+    本函数不调用任何云端 LLM。
+    """
+    try:
+        from intent_parser import parse
+        hit = parse(user_text)
+    except Exception as e:
+        logger.warning(f"offline_path: intent_parser 异常: {e}")
+        hit = None
+
+    steps: List[Dict[str, Any]] = [{
+        "intent": hit.intent if hit else None,
+        "method": "offline",
+        "slots": hit.slots if hit else {},
+    }]
+
+    pending = _offline_pending.get(session_id)
+
+    # 取消待确认的新增
+    if hit is not None and hit.intent == "CancelIntent":
+        if pending is not None:
+            _offline_pending.pop(session_id, None)
+            return _offline_finish(session_id, "好的，已取消这次创建。", steps)
+        return _offline_finish(session_id, "当前没有待确认的操作。", steps)
+
+    # 确认待确认的新增
+    if hit is not None and hit.intent == "ConfirmIntent" and pending is not None:
+        _offline_pending.pop(session_id, None)
+        reply, changes = _create_offline_event(pending, session_id)
+        return _offline_finish(session_id, reply, steps, changes)
+
+    if hit is None:
+        return _offline_finish(
+            session_id,
+            "当前云端服务不可用，我只能处理「查日程/查天气」和「新增日程」这类明确指令；"
+            "这句话我暂时无法离线理解，请稍后再试或换个说法。",
+            steps,
+        )
+
+    if hit.intent == "CreateReminder":
+        missing = list(hit.missing or [])
+        slots = dict(hit.slots or {})
+        # date 也可能来自 hassil 的 day 槽
+        if not slots.get("date") and slots.get("day"):
+            slots["date"] = slots["day"]
+            if "日期" in missing:
+                missing.remove("日期")
+        if missing:
+            return _offline_finish(
+                session_id,
+                "要新增日程，还需要" + "、".join(missing) + "。例如：明天下午三点加个会议。",
+                steps,
+            )
+        if not _clock_to_hhmm(slots.get("time") or ""):
+            return _offline_finish(
+                session_id,
+                "我没听清具体时间（需要像「下午三点」「上午9点半」这样的表达），请补充一下。",
+                steps,
+            )
+        if confirm_gate:
+            _offline_pending[session_id] = slots
+            date_word = slots.get("date") or ""
+            return _offline_finish(
+                session_id,
+                f"请确认：要新增「{slots.get('title')}」，时间为{date_word}{slots.get('time')}。"
+                "回复「确认」创建，回复「取消」放弃。",
+                steps,
+            )
+        reply, changes = _create_offline_event(slots, session_id)
+        return _offline_finish(session_id, reply, steps, changes)
+
+    if hit.intent in ("QueryWeather", "QuerySchedule"):
+        # 正常应已被 fast_path 接走；走到这里说明槽位不全或执行失败
+        return _offline_finish(
+            session_id,
+            "这个查询缺少必要信息（如城市或日期），请补充后再试。", steps,
+        )
+
+    if hit.intent == "ComputerControl":
+        return _offline_finish(
+            session_id, "电脑控制需要桌面端通道，当前离线模式暂未执行。", steps,
+        )
+
+    return _offline_finish(
+        session_id,
+        "当前云端服务不可用，这个操作我暂时无法离线完成，请稍后再试。", steps,
+    )
+
+
 async def run_agent(
     user_text: str,
     session_id: str = "default",
@@ -613,6 +823,15 @@ async def run_agent(
     fast = _try_fast_path(effective_text, session_id)
     if fast is not None:
         return fast
+
+    # Task 2（AC-9）：云端 provider 未配置（无 key / 被禁用）时，不再发必然失败的
+    # LLM 请求，改走确定性离线路径；该路径内部不调用 chat。
+    if not _cloud_configured(provider):
+        logger.info("cloud 未配置，进入确定性离线路径")
+        return await asyncio.to_thread(
+            _try_offline_path, effective_text, session_id,
+            confirm_gate=confirm_gate,
+        )
 
     steps: List[Dict[str, Any]] = []
     event_changes: List[Dict[str, Any]] = []   # 日程写操作 → 前端回写 IndexedDB
