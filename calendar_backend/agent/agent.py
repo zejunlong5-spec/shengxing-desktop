@@ -591,11 +591,26 @@ async def run_agent(
     history = _get_history(session_id)
     # 本地学生只学过「单轮首轮 user -> tool」，因此仅在全新会话第一轮尝试
     first_turn = not any(m.get("role") == "user" for m in history)
+
+    # Task 1（FR-1）：多轮上下文 —— 槽位继承改写 / 缺槽直接追问（纯函数，离线可测，不调 LLM）
+    from agent import dialogue_state
+    ctx = dialogue_state.apply_context(user_text, session_id)
+    if ctx.reply:
+        # 缺槽追问：不调工具/LLM，直接回复；历史照常记录，保持上下文连续
+        _append_history(session_id, {"role": "user", "content": user_text})
+        _append_history(session_id, {"role": "assistant", "content": ctx.reply})
+        return {
+            "reply": ctx.reply, "steps": [], "usage": {},
+            "highlights": [], "read_pages": [], "event_changes": [],
+            "session_id": session_id,
+        }
+    effective_text = ctx.text
+
     _append_history(session_id, {"role": "user", "content": user_text})
 
     # 项5（B档）：高频无歧义指令走确定性快速通道（直调工具、跳过 LLM 省延迟）；
     # 未命中 / 缺槽 / 异常 → 返回 None，静默回退到下面的正常 LLM 流程
-    fast = _try_fast_path(user_text, session_id)
+    fast = _try_fast_path(effective_text, session_id)
     if fast is not None:
         return fast
 
@@ -610,7 +625,7 @@ async def run_agent(
     local_resp = None
     if first_turn:
         try:
-            local_resp = await local_router.first_tool_response(user_text)
+            local_resp = await local_router.first_tool_response(effective_text)
         except Exception as e:
             logger.warning(f"local_router 异常，回退老师: {e}")
             local_resp = None
@@ -633,8 +648,18 @@ async def run_agent(
                 resp = local_resp
                 local_resp = None
             else:
+                # 多轮上下文改写：把本轮 user 替换为补全后的完整查询，让模型看到明确意图。
+                # 这里只构造发给模型的副本，不修改 history 原列表（用户原话保留，便于审计）。
+                if ctx.rewritten:
+                    msgs = list(history)
+                    for i in range(len(msgs) - 1, -1, -1):
+                        if msgs[i].get("role") == "user":
+                            msgs[i] = {**msgs[i], "content": effective_text}
+                            break
+                else:
+                    msgs = history
                 resp = await chat(
-                    history,
+                    msgs,
                     system=system,
                     provider=provider,
                     model=model,
@@ -722,6 +747,18 @@ async def run_agent(
         results = await asyncio.gather(*[_run_one(tc) for tc in resp.tool_calls])
         for (name, args, result, ok), tc in zip(results, resp.tool_calls):
             tool_outputs.append(result)
+            # Task 1：记录查询类工具结果，供下一轮「第N个」序号指代替换使用
+            if ok:
+                try:
+                    _env = json.loads(result)
+                    _data = _env.get("data") if isinstance(_env, dict) else None
+                    if isinstance(_data, dict):
+                        _lst = (_data.get("flights") or _data.get("trains") or
+                                _data.get("events") or _data.get("list"))
+                        if _lst:
+                            dialogue_state.record_results(session_id, name, _lst)
+                except Exception:
+                    pass
             if ok and name in ("create_event", "update_event", "delete_event"):
                 try:
                     envelope = json.loads(result)
@@ -836,6 +873,11 @@ def reset_session(session_id: str) -> None:
     try:
         from agent import chat_store
         chat_store.clear_messages(session_id)
+    except Exception:
+        pass
+    try:
+        from agent import dialogue_state
+        dialogue_state.clear(session_id)
     except Exception:
         pass
 

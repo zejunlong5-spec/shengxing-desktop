@@ -1,0 +1,210 @@
+"""多轮对话上下文状态测试（spec Task 1 / FR-1）。
+
+覆盖：
+- AC-1 出行槽位继承：多轮修正只更新变动槽位，已确认槽位保留
+- AC-2 缺槽补全：缺日期/时间只追问缺失项，回答后合并生成完整请求
+- AC-3 序号指代：查询后用「第N个」改/删/订，定位最近结果第 N 项
+- AC-4 不破坏现有对话：普通对话透传、新会话不串台、取消清空、过期清空
+- TR-1.2 并发安全：多线程同会话读写不崩溃
+"""
+import threading
+import time
+
+from agent import dialogue_state as ds
+
+
+def _run(sid, text):
+    a = ds.apply_context(text, sid)
+    return a
+
+
+# ── AC-1 出行槽位继承 ──────────────────────────────────────────────
+
+def test_trip_slot_inheritance_three_turns():
+    sid = "ac1_trip"
+    ds.clear(sid)
+    # 轮1：建立上下文，原文透传，槽位已记录
+    a = _run(sid, "查明天去北京的火车")
+    assert a.rewritten is False
+    snap = ds.get_state(sid)
+    assert snap["slots"]["to_city"] == "北京"
+    assert snap["slots"]["date"] == "明天"
+    assert snap["slots"]["mode"] == "火车"
+
+    # 轮2：改车型 → 目的地/日期保留，mode 更新，文本改写
+    a = _run(sid, "改成高铁")
+    assert a.rewritten is True
+    assert "北京" in a.text and "高铁" in a.text
+    assert ds.get_state(sid)["slots"]["mode"] == "高铁"
+
+    # 轮3：改日期 → 目的地/车型保留
+    a = _run(sid, "后天的")
+    assert a.rewritten is True
+    assert "北京" in a.text and "后天" in a.text and "高铁" in a.text
+    assert ds.get_state(sid)["slots"]["date"] == "后天"
+
+    # 轮4：加时段 → 全部保留
+    a = _run(sid, "有没有晚上出发的")
+    assert a.rewritten is True
+    assert "北京" in a.text and "后天" in a.text and "高铁" in a.text
+    assert "晚上" in a.text
+
+
+def test_trip_inheritance_from_to_full():
+    sid = "ac1_ft"
+    ds.clear(sid)
+    _run(sid, "查后天从武汉到成都的机票")
+    snap = ds.get_state(sid)
+    assert snap["slots"]["from_city"] == "武汉"
+    assert snap["slots"]["to_city"] == "成都"
+    a = _run(sid, "改成高铁")
+    assert "武汉" in a.text and "成都" in a.text and "高铁" in a.text
+
+
+# ── AC-2 缺槽补全 ──────────────────────────────────────────────────
+
+def test_schedule_create_asks_for_missing_slots():
+    sid = "ac2_missing"
+    ds.clear(sid)
+    a = _run(sid, "帮我加个会")
+    assert a.reply is not None          # 缺槽直接追问，不调下游
+    assert "日期" in a.reply and "时间" in a.reply
+    snap = ds.get_state(sid)
+    assert snap["pending_missing"] == ["date", "time"]
+
+
+def test_schedule_create_merges_answer_and_rewrites():
+    sid = "ac2_merge"
+    ds.clear(sid)
+    _run(sid, "帮我加个会")
+    a = _run(sid, "明天下午3点")
+    assert a.reply is None             # 齐槽，不再追问
+    assert a.rewritten is True
+    assert "明天" in a.text and "15:00" in a.text or "03:00" in a.text
+    assert ds.get_state(sid)["pending_missing"] == []
+
+
+def test_schedule_create_partial_answer_keeps_asking():
+    sid = "ac2_partial"
+    ds.clear(sid)
+    _run(sid, "帮我加个会")
+    a = _run(sid, "明天")               # 只答了日期，还缺时间
+    assert a.reply is not None
+    assert "时间" in a.reply
+
+
+# ── AC-3 序号指代 ──────────────────────────────────────────────────
+
+def _setup_results(sid):
+    ds.clear(sid)
+    _run(sid, "查明天的日程")
+    ds.record_results(sid, "query_events", [
+        {"event_id": "e1", "title": "项目周会", "event_time": "09:00"},
+        {"event_id": "e2", "title": "客户拜访", "event_time": "14:00"},
+        {"event_id": "e3", "title": "健身", "event_time": "19:00"},
+    ])
+
+
+def test_index_reference_modify_second():
+    sid = "ac3_mod"
+    _setup_results(sid)
+    a = _run(sid, "把第二个改到后天")
+    assert a.rewritten is True
+    assert "客户拜访" in a.text and "第2项" in a.text
+
+
+def test_index_reference_delete_first():
+    sid = "ac3_del"
+    _setup_results(sid)
+    a = _run(sid, "删掉第一个")
+    assert a.rewritten is True
+    assert "删除" in a.text and "周会" in a.text
+
+
+def test_index_reference_out_of_range_passthrough():
+    sid = "ac3_range"
+    _setup_results(sid)
+    a = _run(sid, "把第五个删了")     # 只有 3 项
+    assert a.rewritten is False       # 越界 → 透传，不瞎指
+
+
+def test_index_reference_book_first_train():
+    sid = "ac3_book"
+    ds.clear(sid)
+    _run(sid, "查明天去北京的高铁")
+    ds.record_results(sid, "query_trains", [
+        {"train_no": "G71", "depart_time": "07:00"},
+        {"train_no": "G79", "depart_time": "08:00"},
+    ])
+    a = _run(sid, "我要第一个")
+    assert a.rewritten is True
+    assert "G71" in a.text
+
+
+# ── AC-4 不破坏现有对话 ────────────────────────────────────────────
+
+def test_plain_chat_passthrough():
+    sid = "ac4_plain"
+    ds.clear(sid)
+    for text in ["今天天气怎么样", "你好", "讲个笑话", "1+1等于几"]:
+        a = _run(sid, text)
+        assert a.text == text
+        assert a.rewritten is False
+        assert a.reply is None
+
+
+def test_new_session_does_not_leak():
+    ds.clear("sess_a")
+    ds.clear("sess_b")
+    _run("sess_a", "查明天去北京的火车")
+    # sess_b 无上下文，"改成高铁" 应透传（不继承 sess_a）
+    a = _run("sess_b", "改成高铁")
+    assert a.rewritten is False
+    assert ds.get_state("sess_b") is None
+
+
+def test_cancel_clears_context():
+    sid = "ac4_cancel"
+    ds.clear(sid)
+    _run(sid, "查明天去北京的火车")
+    assert ds.get_state(sid) is not None
+    a = _run(sid, "算了")
+    assert a.text == "算了"
+    assert ds.get_state(sid) is None
+
+
+def test_context_expires_after_ttl(monkeypatch):
+    sid = "ac4_ttl"
+    ds.clear(sid)
+    _run(sid, "查明天去北京的火车")
+    # 把 updated_at 改到 TTL 之外
+    monkeypatch.setattr(ds, "_CONTEXT_TTL", 1)
+    st = ds._STATES[sid]
+    st.updated_at = time.time() - 10
+    a = _run(sid, "改成高铁")   # 过期 → 无上下文 → 透传
+    assert a.rewritten is False
+
+
+# ── TR-1.2 并发安全 ────────────────────────────────────────────────
+
+def test_concurrent_same_session_no_crash():
+    sid = "ac4_concurrent"
+    ds.clear(sid)
+    _run(sid, "查明天去北京的火车")
+    errors = []
+
+    def worker(i):
+        try:
+            for _ in range(50):
+                ds.apply_context("改成高铁" if i % 2 else "后天的", sid)
+                ds.record_results(sid, "query_events", [
+                    {"event_id": f"e{i}", "title": f"t{i}"}])
+        except Exception as e:  # noqa: BLE001
+            errors.append(e)
+
+    threads = [threading.Thread(target=worker, args=(i,)) for i in range(8)]
+    for th in threads:
+        th.start()
+    for th in threads:
+        th.join()
+    assert not errors, f"并发出错: {errors[:3]}"
