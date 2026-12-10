@@ -125,7 +125,12 @@ export function useSpeech() {
     try {
       const blob = await synthesizeSpeech(text, voice)
       if (!isLatest()) { superseded(); return }   // 连点时旧请求已过期，丢弃不播
-      const isAudio = blob instanceof Blob && blob.type && blob.type.startsWith('audio')
+      const isAudio = blob instanceof Blob && blob.type && blob.type.startsWith('audio') && blob.size > 1024
+      if (!isAudio && blob instanceof Blob && blob.size > 0 && blob.size <= 1024) {
+        // 后端返回过短音频（如脱离桌面会话时 SAPI 只写了 WAV 头的 46 字节空音频），
+        // 视为无效，不播放静音，改走浏览器语音兜底
+        console.warn('[useSpeech] 后端返回过短音频(' + blob.size + 'B)，视为无效，回退浏览器语音')
+      }
       if (isAudio) {
         const url = URL.createObjectURL(blob)
         if (!isLatest()) { try { URL.revokeObjectURL(url) } catch { /* ignore */ }; superseded(); return }

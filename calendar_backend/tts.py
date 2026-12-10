@@ -251,13 +251,17 @@ def synthesize(
     else:
         logger.info("未配置 DASHSCOPE_API_KEY，跳过 DashScope，回退 SAPI 本地兜底")
 
-    # 3) SAPI 本地兜底（Windows 内置中文语音，无需网络/key）—— 保证「一定有声音」
+    # 3) SAPI 本地兜底（Windows 内置中文语音，无需网络/key）
     audio = _synthesize_sapi(text, rate)
-    if audio:
+    if audio and len(audio) > 1024:
         logger.info(f"TTS(SAPI) 兜底成功: {len(audio)} bytes text={_text_snippet(text)!r}")
         return audio
+    if audio:
+        # 后端若脱离桌面/音频会话运行，SAPI 可能只写出 WAV 头（约 46 字节）而无真实语音；
+        # 这种「空音频」不能算成功，否则前端会播放静音且不再触发浏览器兜底
+        logger.warning(f"TTS(SAPI) 返回音频过短({len(audio)} bytes，疑似未生成有效语音)，视为失败")
 
-    raise RuntimeError("TTS 无可用后端：edge-tts / DashScope / SAPI 均失败（前端将回退浏览器语音）")
+    raise RuntimeError("TTS 无可用后端：edge-tts / DashScope / SAPI 均失败或返回空音频（前端将回退浏览器语音）")
 
 
 def synthesize_safe(
