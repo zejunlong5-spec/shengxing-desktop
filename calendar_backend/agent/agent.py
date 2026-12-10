@@ -265,6 +265,91 @@ def _sanitize_booking_claim(reply: str, steps: List[Dict[str, Any]]) -> str:
     return _BOOKING_CORRECTION + cleaned
 
 
+# ── 查票数据编造护栏 ──────────────────────────────────────────────
+# 廉价模型在工具返回 0 条时，偶尔凭训练记忆编造航班号/车次号/时刻/价格。
+# 只在「本轮查过票且存在返回 0 条的查询」时检测：回复中若出现工具结果里
+# 没有的航班/车次号，且同句带时刻（HH:MM），判定为编造并纠正。
+# 有真实数据时不触发（模型应基于真实结果），避免误伤正常播报。
+_FLIGHT_NO_RE = re.compile(r"\b[A-Z]{2}\d{2,4}\b")      # GJ8129 / CA8261
+_TRAIN_NO_RE = re.compile(r"\b[GDCZTKLY]\d{1,4}\b")      # G71 / D301 / K123
+_TIME_RE = re.compile(r"\d{1,2}:\d{2}")
+_TRIP_FABRICATION_NOTICE = (
+    "抱歉，这次没有查到符合条件的航班/车次，可能是日期、方向或余票的问题。"
+    "你可以换个日期再查，或直接在下方的携程/12306 链接里查看。"
+)
+
+
+def _trip_real_numbers(steps: List[Dict[str, Any]],
+                       tool_outputs: List[str]):
+    """从本轮工具结果里提取真实出现过的航班号/车次号集合，并标记是否有 0 结果查询。"""
+    real_flights: set = set()
+    real_trains: set = set()
+    any_empty = False
+    for i, s in enumerate(steps):
+        name = s.get("tool")
+        if name not in _BOOKING_TOOL_NAMES or i >= len(tool_outputs):
+            continue
+        raw = tool_outputs[i]
+        try:
+            obj = json.loads(raw) if isinstance(raw, str) else raw
+        except Exception:
+            continue
+        data = (obj or {}).get("data") or {}
+        if name == "query_flights":
+            flights = data.get("flights") or []
+            for f in flights:
+                if isinstance(f, dict) and f.get("flightno"):
+                    real_flights.add(str(f["flightno"]).upper())
+            if not flights:
+                any_empty = True
+        elif name == "query_trains":
+            cnt = 0
+            for d in data.get("days") or []:
+                for t in (d or {}).get("trains") or []:
+                    cnt += 1
+                    if isinstance(t, dict) and t.get("train_no"):
+                        real_trains.add(str(t["train_no"]).upper())
+            if cnt == 0:
+                any_empty = True
+    return real_flights, real_trains, any_empty
+
+
+def _is_fabricated_trip_sentence(sent: str, real_flights: set, real_trains: set) -> bool:
+    sent_no_url = re.sub(r"https?://\S+", "", sent)   # 去掉链接避免误判
+    if not _TIME_RE.search(sent_no_url):               # 无时刻 → 不像在报车次，放行
+        return False
+    for m in _FLIGHT_NO_RE.finditer(sent_no_url):
+        if m.group(0).upper() not in real_flights:
+            return True
+    for m in _TRAIN_NO_RE.finditer(sent_no_url):
+        if m.group(0).upper() not in real_trains:
+            return True
+    return False
+
+
+def _sanitize_fabricated_trip(reply: str, steps: List[Dict[str, Any]],
+                              tool_outputs: List[str]) -> str:
+    """工具返回 0 条但回复出现编造的具体车次/时刻 → 纠正为如实表述。"""
+    if not reply:
+        return reply
+    names = {s.get("tool") for s in steps}
+    if not (names & _BOOKING_TOOL_NAMES):
+        return reply
+    real_flights, real_trains, any_empty = _trip_real_numbers(steps, tool_outputs)
+    if not any_empty:
+        return reply   # 有真实数据，不触发
+    parts = re.split(r"(?<=[。！？\n])", reply)
+    bad = [p for p in parts if _is_fabricated_trip_sentence(p, real_flights, real_trains)]
+    if not bad:
+        return reply
+    logger.warning("检测到查票数据编造（工具0结果但回复出现具体车次/时刻），已纠正：{}",
+                   " ".join(bad)[:160])
+    kept = [p for p in parts
+            if p.strip() and not _is_fabricated_trip_sentence(p, real_flights, real_trains)]
+    cleaned = "".join(kept).strip()
+    return _TRIP_FABRICATION_NOTICE + ("\n" + cleaned if cleaned else "")
+
+
 # ── 原始数据转储兜底：廉价模型偶尔把工具返回的 JSON/Python 字典原样抄进回复 ──
 _RAW_DUMP_OK_RE = re.compile(r"['\"]ok['\"]\s*:\s*(true|false|True|False)")
 
@@ -581,6 +666,7 @@ async def run_agent(
             reply = _ensure_links_in_reply(reply, tool_outputs)
             reply = _sanitize_poi_links(reply, steps)
             reply = _sanitize_booking_claim(reply, steps)
+            reply = _sanitize_fabricated_trip(reply, steps, tool_outputs)
             _append_history(session_id, {"role": "assistant", "content": reply})
             return {
                 "reply": reply,

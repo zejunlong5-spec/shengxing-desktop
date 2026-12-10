@@ -214,6 +214,11 @@ def _query_trains(args: Dict) -> str:
                     "date": day.get("date"),
                 })
             slim_days.append({"date": day.get("date"), "trains": trains})
+        total = sum(len(d.get("trains") or []) for d in slim_days)
+        msg = (f"查询完成，数据来源：{result.get('method')}"
+               f"（live=实时12306，fallback=无cookie降级），共 {total} 趟车次。仅查询，未预订。")
+        if total == 0:
+            msg += "未查到任何车次，请明确告诉用户没查到，不要凭记忆编造任何车次号、时刻或票价。"
         return _ok({
             "method": result.get("method"),
             "from": from_station,
@@ -222,7 +227,7 @@ def _query_trains(args: Dict) -> str:
             # 明确告知模型：本工具只查票/给跳转链接，没有也不可能产生订单
             "booking_status": "not_booked",
             "notice": "仅查询结果与12306购票链接，未预订、未下单、未出票；用户选定后只能引导其本人打开链接登录付款。",
-        }, f"查询完成，数据来源：{result.get('method')}（live=实时12306，fallback=无cookie降级）。仅查询，未预订。")
+        }, msg)
     except Exception as e:
         logger.exception("query_trains 失败")
         return _err(f"查火车票失败：{e}")
@@ -312,6 +317,8 @@ def _query_flights(args: Dict) -> str:
         if cached:
             msg += "（命中缓存，未消耗API次数）"
         msg += "。票价和余票实时变动，请以携程为准，已附携程链接"
+        if not slim:
+            msg += "。未查到任何航班，请明确告诉用户没查到，不要凭记忆编造任何航班号、时刻或价格"
         return _ok({
             "from_city": from_city, "from_code": from_code,
             "to_city": to_city, "to_code": to_code,
