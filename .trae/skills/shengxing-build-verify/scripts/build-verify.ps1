@@ -5,7 +5,8 @@ $ErrorActionPreference = 'Stop'
 
 $FRONTEND = 'D:\timeplay\TimePlay\frontend'
 $NODE_DIR = 'D:\libretv\node'
-$EXE = 'D:\timeplay\build\preview\win-unpacked\声行.exe'
+$BUILD_DIR = 'D:\timeplay\build\preview'
+$EXE = "$BUILD_DIR\win-unpacked\声行.exe"
 
 function Step($n, $msg) { Write-Host ""; Write-Host "==> [$n] $msg" -ForegroundColor Cyan }
 
@@ -21,7 +22,13 @@ Set-Location $FRONTEND
 if ($LASTEXITCODE -ne 0) { throw "vite build 失败 (exit code $LASTEXITCODE)" }
 Write-Host 'build 成功' -ForegroundColor Green
 
-Step 3/4 'electron-builder 打包 win 预览版'
+Step 3/4 '清理旧产物 + electron-builder 打包 win 预览版'
+# 先删旧产物：electron-builder 自清理 .venv 深层目录时会报 ENOTEMPTY，手动删干净避免打包失败
+if (Test-Path $BUILD_DIR) {
+  Remove-Item $BUILD_DIR -Recurse -Force -ErrorAction SilentlyContinue
+  if (Test-Path $BUILD_DIR) { throw "旧产物清理失败：$BUILD_DIR 可能被占用，请关闭应用后重试" }
+  Write-Host '旧产物已清理' -ForegroundColor DarkGray
+}
 & npx.cmd electron-builder --config electron-builder.preview.yml --win
 if ($LASTEXITCODE -ne 0) { throw "electron-builder 打包失败 (exit code $LASTEXITCODE)" }
 Write-Host '打包成功' -ForegroundColor Green
