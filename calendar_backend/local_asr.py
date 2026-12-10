@@ -124,3 +124,58 @@ def recognize_audio(audio_bytes: bytes) -> AsrResult:
 
     logger.info(f"本地语音识别结果：{text!r}  conf={confidence:.2f}")
     return AsrResult(text=text, confidence=confidence, raw_text=text)
+
+
+_PARTIAL_MODEL = None
+_PARTIAL_MODEL_LOCK = threading.Lock()
+_PARTIAL_RECOG_LOCK = threading.Lock()   # 部分识别独立锁，不与主链路 vosk 回退互相阻塞
+
+
+def _get_partial_model():
+    """部分识别专用模型：固定用内置小模型。
+
+    绕开可能被 VOSK_MODEL_PATH 环境变量指向的大模型——实测 vosk-model-cn-0.22
+    在本机加载会原生崩溃（进程 exit -1）；生产主链路走 whisper 从不碰它所以没暴露。
+    小模型 vosk-model-small-cn-0.22 加载 ~0.5s、稳定，识别「我说完了」等短语足够。
+    """
+    global _PARTIAL_MODEL
+    if _PARTIAL_MODEL is None:
+        with _PARTIAL_MODEL_LOCK:
+            if _PARTIAL_MODEL is None:
+                from vosk import Model, SetLogLevel
+                small = os.path.join(
+                    os.path.dirname(os.path.abspath(__file__)),
+                    "models", "vosk-model-small-cn-0.22",
+                )
+                model_path = small if os.path.isdir(small) else VOSK_MODEL_PATH
+                SetLogLevel(-1)
+                logger.info(f"加载部分识别模型：{model_path}")
+                _PARTIAL_MODEL = Model(model_path)
+                logger.info("部分识别模型加载完成")
+    return _PARTIAL_MODEL
+
+
+def recognize_partial(audio_bytes: bytes) -> str:
+    """录音中途的部分识别（轻量、低延迟）：返回当前已识别文本，供前端检测结束短语。
+
+    走本地 Vosk 小模型（离线、零成本、低延迟），不受 ASR_BACKEND / VOSK_MODEL_PATH 影响——
+    结束短语检测必须本地实时完成，不能等云端回包，也不能依赖可能崩溃的大模型。
+    输入为前端发来的 16kHz/16bit/单声道 WAV（_to_pcm 走内置 wave 模块直提，无需 ffmpeg）。
+    """
+    from vosk import KaldiRecognizer
+
+    model = _get_partial_model()
+    pcm = _to_pcm(audio_bytes)
+    pcm = webrtc_clean_pcm(pcm)
+    pcm = _normalize_pcm(pcm)
+    if not pcm:
+        return ""
+
+    with _PARTIAL_RECOG_LOCK:
+        rec = KaldiRecognizer(model, 16000)
+        chunk_size = 8000
+        for i in range(0, len(pcm), chunk_size):
+            rec.AcceptWaveform(pcm[i: i + chunk_size])
+        result = json.loads(rec.Result() or "{}")
+
+    return "".join((result.get("text") or "").split())

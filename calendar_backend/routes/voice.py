@@ -520,6 +520,27 @@ async def voice_asr(file: UploadFile = File(...)):
     return _ok({"text": text, "confidence": conf})
 
 
+@router.post("/asr-partial")
+async def voice_asr_partial(file: UploadFile = File(...)):
+    """录音中途的部分识别：返回当前已识别文本，供前端检测「我说完了」等结束短语。
+
+    - 只跑本地 Vosk（离线、低延迟），不做 NLP、不触发全局错误提示；
+    - 空文本 / 失败都返回 status=ok data.text=""，前端轮询时静默忽略；
+    - 前端发 16kHz/16bit/单声道 WAV，_to_pcm 走内置 wave 直提，无需 ffmpeg。
+    """
+    audio_bytes = await file.read()
+    try:
+        from local_asr import recognize_partial
+        text = await asyncio.to_thread(recognize_partial, audio_bytes)
+    except Exception as e:
+        logger.warning(f"asr-partial 失败: {e}")
+        return _ok({"text": ""})
+    text = (text or "").strip()
+    if text:
+        logger.debug(f"asr-partial: {text!r}")
+    return _ok({"text": text})
+
+
 # ════════════════════════════════════════════════════════════════════
 #  核心路由：语音识别 → 结构化参数（一次请求全搞定）
 # ════════════════════════════════════════════════════════════════════
