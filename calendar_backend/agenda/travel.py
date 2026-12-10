@@ -87,8 +87,10 @@ def leftticket_url(from_name: str, from_code: str,
     """
     if not (from_code and to_code):
         return "https://www.12306.cn/"
-    fs = quote(f"{from_name},{from_code}")
-    ts = quote(f"{to_name},{to_code}")
+    # 只对站名编码，逗号与电报码保持原样（与前端 AgendaPanel legDeeplink 对齐）。
+    # 若整串编码，逗号会变成 %2C，12306 页面不还原，站名后多显示 %2C。
+    fs = f"{quote(from_name)},{from_code}"
+    ts = f"{quote(to_name)},{to_code}"
     return ("https://kyfw.12306.cn/otn/leftTicket/init?linktypeid=dc"
             f"&fs={fs}&ts={ts}&date={date}&flag=N,N,Y")
 
