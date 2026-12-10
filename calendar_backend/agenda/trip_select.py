@@ -159,22 +159,17 @@ def explain_selection(selected_train: Optional[Dict[str, Any]],
     不改车次、不选车次（决策已由 select_outbound 完成）。
     """
     fallback = _explain_fallback(selected_train, weather, event)
-    key = os.environ.get("QWEN_API_KEY") or os.environ.get("DASHSCOPE_API_KEY") or os.environ.get("OPENAI_API_KEY")
-    if not key:
-        return {"text": fallback, "method": "fallback"}
     try:
-        from openai import OpenAI
-        client = OpenAI(api_key=key,
-                        base_url="https://dashscope.aliyuncs.com/compatible-mode/v1")
+        from agent.llm import chat_sync
         sys = ("你是出行助手。基于【已选定】的车次、当天天气、关联日程，"
                "写 2-3 句中文说明为什么这趟合适，并给一条软建议（带伞/早点出门等）。"
                "不要建议换车次，不要编造余票或车次。")
         payload = {"train": selected_train, "weather": weather, "event": event}
-        resp = client.chat.completions.create(
-            model="qwen-plus", max_tokens=200,
-            messages=[{"role": "system", "content": sys},
-                      {"role": "user", "content": json.dumps(payload, ensure_ascii=False)}])
-        return {"text": resp.choices[0].message.content.strip(), "method": "llm"}
+        resp = chat_sync(
+            [{"role": "user", "content": json.dumps(payload, ensure_ascii=False)}],
+            system=sys, max_tokens=200,
+        )
+        return {"text": resp.content.strip(), "method": "llm"}
     except Exception:
         return {"text": fallback, "method": "fallback"}
 
@@ -204,13 +199,8 @@ def explain_for_date(date: str, weather: Optional[Dict[str, Any]],
     系统 prompt 限定：基于该日天气+车次给建议，不要建议换日期（因为用户已手动选了这天）。
     """
     fallback = _explain_for_date_fallback(date, weather, trains, trip)
-    key = os.environ.get("QWEN_API_KEY") or os.environ.get("DASHSCOPE_API_KEY") or os.environ.get("OPENAI_API_KEY")
-    if not key:
-        return {"text": fallback, "method": "fallback"}
     try:
-        from openai import OpenAI
-        client = OpenAI(api_key=key,
-                        base_url="https://dashscope.aliyuncs.com/compatible-mode/v1")
+        from agent.llm import chat_sync
         sys = (
             "你是出行助手。用户已手动选定出发日期，请基于该日期的【出发地天气】和【可选车次列表】，"
             "写2-3句中文出行建议。内容：天气注意事项（带伞/保暖/防暑）+ 车次推荐（哪趟时间好/票多）。"
@@ -223,11 +213,11 @@ def explain_for_date(date: str, weather: Optional[Dict[str, Any]],
                         "seats": t.get("seats", {})} for t in trains[:5]],
             "route": f'{trip.get("from_city","")}→{trip.get("to_city","")}',
         }
-        resp = client.chat.completions.create(
-            model="qwen-plus", max_tokens=200,
-            messages=[{"role": "system", "content": sys},
-                      {"role": "user", "content": json.dumps(payload, ensure_ascii=False)}])
-        return {"text": resp.choices[0].message.content.strip(), "method": "llm"}
+        resp = chat_sync(
+            [{"role": "user", "content": json.dumps(payload, ensure_ascii=False)}],
+            system=sys, max_tokens=200,
+        )
+        return {"text": resp.content.strip(), "method": "llm"}
     except Exception:
         return {"text": fallback, "method": "fallback"}
 

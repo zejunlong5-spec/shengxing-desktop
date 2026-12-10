@@ -9,6 +9,7 @@ LLM 主路径复用 nlp_parser 的千问范式（DashScope OpenAI 兼容、qwen-
 
 import json
 import os
+import re
 from datetime import datetime
 from typing import List, Dict, Any, Optional
 
@@ -24,17 +25,8 @@ _SYS = """你是日程简报助手。基于给定的按天分组事件，为每�
 [{"date":"YYYY-MM-DD","summary":"...","tips":["..."]}]"""
 
 
-def _client() -> Optional[Any]:
-    key = os.environ.get("QWEN_API_KEY") or os.environ.get("DASHSCOPE_API_KEY")
-    if not key:
-        return None
-    try:
-        from openai import OpenAI
-        return OpenAI(api_key=key,
-                      base_url="https://dashscope.aliyuncs.com/compatible-mode/v1")
-    except Exception as e:
-        logger.warning(f"简报 LLM 客户端不可用，改用模板: {e}")
-        return None
+# LLM 调用统一走 agent.llm.chat_sync（不传 provider → 跟随运行时/UI 切换的供应商）。
+# 无可用 key 时 get_provider 抛错，由 generate_briefing 的 try/except 降级为模板。
 
 
 def _has_tight(items: List[Dict[str, Any]], minutes: int = 30) -> bool:
@@ -68,6 +60,18 @@ def _fallback(by_day: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
     return out
 
 
+def _parse_json_array(raw: str) -> list:
+    """容忍模型在 JSON 数组前后输出多余文字（如智谱会在数组后追加说明）。
+    先直解，失败则用正则提取首个 [...] 再解；仍失败则抛出让外层降级模板。"""
+    try:
+        return json.loads(raw)
+    except Exception:
+        m = re.search(r"\[.*\]", raw, re.S)
+        if m:
+            return json.loads(m.group(0))
+        raise
+
+
 def generate_briefing(by_day: List[Dict[str, Any]],
                       today: Optional[str] = None) -> Dict[str, Any]:
     """
@@ -75,26 +79,21 @@ def generate_briefing(by_day: List[Dict[str, Any]],
     return: { briefs:[{date, weekday, summary, tips:[...]}], method:"llm"|"fallback" }
     """
     today = today or datetime.now().strftime("%Y-%m-%d")
-    client = _client()
-    if client is None:
-        return {"briefs": _fallback(by_day), "method": "fallback"}
 
     try:
-        resp = client.chat.completions.create(
-            model="qwen-plus",
+        from agent.llm import chat_sync
+        resp = chat_sync(
+            [{"role": "user",
+              "content": json.dumps({"today": today, "days": by_day}, ensure_ascii=False)}],
+            system=_SYS,
             max_tokens=900,
-            messages=[
-                {"role": "system", "content": _SYS},
-                {"role": "user", "content": json.dumps({"today": today, "days": by_day},
-                                                        ensure_ascii=False)},
-            ],
         )
-        raw = resp.choices[0].message.content.strip()
+        raw = resp.content.strip()
         if raw.startswith("```"):
             raw = raw.split("```")[1]
             if raw.startswith("json"):
                 raw = raw[4:]
-        arr = json.loads(raw.strip())
+        arr = _parse_json_array(raw.strip())
 
         # 用 by_day 的 weekday 回填，确保前端能显示星期
         wmap = {d["date"]: d.get("weekday", "") for d in by_day}
