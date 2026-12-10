@@ -1,15 +1,15 @@
 <template>
-  <el-drawer
-    :model-value="modelValue"
-    title="智能助手"
-    direction="rtl"
-    size="520px"
-    :close-on-click-modal="false"
-    @update:model-value="(v) => $emit('update:modelValue', v)"
-  >
-    <div class="chat-root">
+  <div class="chat-page">
+    <div class="chat-shell">
       <!-- 左侧：历史会话列表（新建 / 切换 / 删除，参考主流 AI 多会话侧边栏） -->
-      <div class="sessions-panel">
+      <aside class="sessions-panel">
+        <div class="panel-brand">
+          <img :src="assistantAvatar" alt="" class="brand-avatar" />
+          <div class="brand-text">
+            <div class="brand-name">小伴</div>
+            <div class="brand-sub">智能助手</div>
+          </div>
+        </div>
         <el-button size="small" type="primary" class="new-btn" @click="onNewChat">＋ 新对话</el-button>
         <div class="sessions-list">
           <div
@@ -34,97 +34,142 @@
           </div>
           <div v-if="!store.sessions.length" class="sessions-empty">暂无历史对话</div>
         </div>
-      </div>
+      </aside>
 
-      <div class="chat-wrap">
-      <div class="hint">
-        全程语音交互：按住 🎤 说话，或打字。我会帮你管日程、查票、规划出行，并用语音回复你。
-      </div>
-      <div class="model-bar" v-if="llmInfo.current">
-        <span class="model-label">模型</span>
-        <el-select
-          :model-value="llmInfo.current"
-          size="small"
-          class="model-select"
-          :loading="llmSwitching"
-          placeholder="选择模型"
-          @change="switchModelTo"
-        >
-          <el-option
-            v-for="p in llmInfo.available"
-            :key="p"
-            :label="modelLabel(p)"
-            :value="p"
-          />
-        </el-select>
-        <span class="model-id" v-if="llmInfo.model">{{ llmInfo.model }}</span>
-      </div>
-
-      <div class="msg-list" ref="listRef">
-        <div
-          v-for="m in messages"
-          :key="m.id"
-          class="msg"
-          :class="m.role"
-        >
-          <div class="avatar">
-            <img v-if="m.role === 'assistant'" :src="assistantAvatar" alt="助手" />
-            <span v-else>{{ m.role === 'user' ? '我' : '助手' }}</span>
+      <!-- 右侧：对话区 -->
+      <section class="chat-col">
+        <div class="chat-topbar">
+          <div class="chat-title">
+            <span class="chat-title-main">智能助手</span>
+            <span class="chat-title-sub">声行 · 小伴</span>
           </div>
-          <div class="bubble">
-            <div v-if="m.role === 'assistant' && m.steps && m.steps.length" class="steps">
-              <el-collapse>
-                <el-collapse-item :title="`调用了 ${m.steps.length} 个工具`">
-                  <div v-for="(s, i) in m.steps" :key="i" class="step-line">
-                    <span class="tool-name">{{ s.tool }}</span>
-                    <span class="tool-ok" :class="s.ok ? 'ok' : 'fail'">{{ s.ok ? '成功' : '失败' }}</span>
-                  </div>
-                </el-collapse-item>
-              </el-collapse>
+          <div class="model-bar" v-if="llmInfo.current">
+            <span class="model-label">模型</span>
+            <el-select
+              :model-value="llmInfo.current"
+              size="small"
+              class="model-select"
+              :loading="llmSwitching"
+              placeholder="选择模型"
+              @change="switchModelTo"
+            >
+              <el-option
+                v-for="p in llmInfo.available"
+                :key="p"
+                :label="modelLabel(p)"
+                :value="p"
+              />
+            </el-select>
+            <span class="model-id" v-if="llmInfo.model">{{ llmInfo.model }}</span>
+          </div>
+        </div>
+
+        <div class="hint">
+          全程语音交互：按住 🎤 说话，或打字。我会帮你管日程、查票、规划出行，并用语音回复你。
+        </div>
+
+        <div class="msg-list" ref="listRef">
+          <div
+            v-for="m in messages"
+            :key="m.id"
+            class="msg"
+            :class="m.role"
+          >
+            <div class="avatar">
+              <img v-if="m.role === 'assistant'" :src="assistantAvatar" alt="助手" />
+              <span v-else>{{ m.role === 'user' ? '我' : '助手' }}</span>
             </div>
-            <div class="text" v-html="linkify(m.text)"></div>
+            <div class="bubble">
+              <div v-if="m.role === 'assistant' && m.steps && m.steps.length" class="steps">
+                <el-collapse>
+                  <el-collapse-item :title="`已为你处理（共 ${m.steps.length} 项）`">
+                    <div v-for="(s, i) in m.steps" :key="i" class="step-line">
+                      <span class="tool-name">{{ s.label || s.tool }}</span>
+                      <span class="tool-ok" :class="s.ok ? 'ok' : 'fail'">{{ s.ok ? '完成' : '没成功' }}</span>
+                    </div>
+                  </el-collapse-item>
+                </el-collapse>
+              </div>
+              <div class="text" v-html="displayHtml(m.text)"></div>
+              <!-- 链接下拉框：正文不再堆长链接，需要的用户自行展开点击 -->
+              <div v-if="(linksByMsg.get(m.id) || []).length" class="links-box">
+                <button
+                  type="button"
+                  class="links-toggle"
+                  :class="{ open: openLinkIds.has(m.id) }"
+                  @click.stop="toggleLinks(m.id)"
+                >
+                  <span class="links-toggle-icon">🔗</span>
+                  <span class="links-toggle-label">相关链接（{{ (linksByMsg.get(m.id) || []).length }} 个）</span>
+                  <span class="links-chevron">{{ openLinkIds.has(m.id) ? '收起 ▴' : '展开 ▾' }}</span>
+                </button>
+                <div v-if="openLinkIds.has(m.id)" class="links-list" @click.stop>
+                  <a
+                    v-for="(l, i) in (linksByMsg.get(m.id) || [])"
+                    :key="i"
+                    :href="l.url"
+                    target="_blank"
+                    rel="noopener"
+                    class="link-item"
+                    @click.prevent.stop="openExternal(l.url)"
+                  >
+                    <span class="link-host">{{ l.host }}</span>
+                    <span class="link-url">{{ l.url }}</span>
+                  </a>
+                </div>
+              </div>
+            </div>
+          </div>
+          <div v-if="!messages.length && !loading" class="msg assistant welcome-msg">
+            <div class="avatar"><img :src="assistantAvatar" alt="助手" /></div>
+            <div class="bubble">你好，我是声行助手小伴。想查日程、订票、还是规划出行？直接说就行。</div>
+          </div>
+          <!-- 空状态建议：整页更充实，也帮盲人/老人快速起步 -->
+          <div v-if="!messages.length && !loading" class="suggestions">
+            <div class="suggestions-title">你可以试着对我说：</div>
+            <div class="suggestion-chips">
+              <span class="chip" @click="send('今天有什么安排')">今天有什么安排</span>
+              <span class="chip" @click="send('帮我规划去北京的行程')">帮我规划去北京的行程</span>
+              <span class="chip" @click="send('读一下屏幕上有什么')">读一下屏幕上有什么</span>
+              <span class="chip" @click="send('明天武汉到上海的高铁')">明天武汉到上海的高铁</span>
+            </div>
+          </div>
+          <div v-if="loading" class="msg assistant">
+            <div class="avatar"><img :src="assistantAvatar" alt="助手" /></div>
+            <div class="bubble"><span class="typing">思考中…</span></div>
           </div>
         </div>
-        <div v-if="!messages.length && !loading" class="msg assistant welcome-msg">
-          <div class="avatar"><img :src="assistantAvatar" alt="助手" /></div>
-          <div class="bubble">你好，我是声行助手小伴。想查日程、订票、还是规划出行？直接说就行。</div>
-        </div>
-        <div v-if="loading" class="msg assistant">
-          <div class="avatar"><img :src="assistantAvatar" alt="助手" /></div>
-          <div class="bubble"><span class="typing">思考中…</span></div>
-        </div>
-      </div>
 
-      <div class="input-bar">
-        <el-input
-          v-model="input"
-          placeholder="打字，或点右边麦克风说话"
-          :disabled="loading"
-          @keyup.enter="sendText"
-          clearable
-        />
-        <el-button
-          :type="recording ? 'danger' : 'primary'"
-          :loading="voiceBusy"
-          circle
-          @click="toggleMic"
-          :title="recording ? '停止录音' : '按住/点击说话'"
-        >
-          {{ recording ? '■' : '🎤' }}
-        </el-button>
-        <el-button type="primary" :loading="loading" :disabled="!input.trim()" @click="sendText">
-          发送
-        </el-button>
-      </div>
-      </div>
+        <div class="input-bar">
+          <el-input
+            v-model="input"
+            placeholder="打字，或点右边麦克风说话"
+            :disabled="loading"
+            @keyup.enter="sendText"
+            clearable
+          />
+          <el-button
+            :type="recording ? 'danger' : 'primary'"
+            :loading="voiceBusy"
+            circle
+            @click="toggleMic"
+            :title="recording ? '停止录音' : '按住/点击说话'"
+          >
+            {{ recording ? '■' : '🎤' }}
+          </el-button>
+          <el-button type="primary" :loading="loading" :disabled="!input.trim()" @click="sendText">
+            发送
+          </el-button>
+        </div>
+      </section>
     </div>
-  </el-drawer>
+  </div>
 </template>
 
 <script setup>
 import { ref, computed, nextTick, onMounted, onBeforeUnmount, watch } from 'vue'
 import { ElMessage } from 'element-plus'
-import { agentChat, getLlmStatus, switchLlm } from '@/api'
+import { agentChat, getLlmStatus, switchLlm, readScreen } from '@/api'
 import { useSpeech } from '@/composables/useSpeech'
 import { wgs84ToGcj02 } from '@/utils/geo'
 import { usePageReader } from '@/composables/usePageReader'
@@ -276,6 +321,46 @@ function markersToSpeech(text) {
   return (text || '').replace(/】/g, '，').replace(/【/g, '')
 }
 
+// ── 链接下拉框：把回复里的长链接从正文抽出来，老人可读干净正文，需要时展开自行点击 ──
+function extractLinks(text) {
+  if (!text) return []
+  const seen = new Set()
+  const out = []
+  const urls = text.match(/https?:\/\/[^\s，。、）)\]]+/g) || []
+  for (const u of urls) {
+    if (seen.has(u)) continue
+    seen.add(u)
+    let host = ''
+    try { host = new URL(u).hostname.replace(/^www\./, '') } catch { host = u.slice(0, 28) }
+    out.push({ url: u, host: host || '链接' })
+  }
+  return out
+}
+// 正文展示：去掉链接 + 折叠多余空白，避免长链接干扰老人阅读
+function displayHtml(text) {
+  const t = stripUrls(decodePct(text || '')).replace(/[ \t]{2,}/g, ' ')
+  return highlightMarkers(escapeHtml(t))
+}
+// 每条助手消息的链接（computed 缓存，历史消息也统一生效）
+const linksByMsg = computed(() => {
+  const map = new Map()
+  for (const m of store.messages) {
+    if (m.role !== 'assistant') continue
+    const links = extractLinks(m.text)
+    if (links.length) map.set(m.id, links)
+  }
+  return map
+})
+const openLinkIds = ref(new Set())
+function toggleLinks(id) {
+  const s = new Set(openLinkIds.value)
+  if (s.has(id)) s.delete(id); else s.add(id)
+  openLinkIds.value = s
+}
+function openExternal(url) {
+  try { window.electron?.openExternalUrl?.(url) } catch { /* ignore */ }
+}
+
 // 即时语音应答：盲人说完话立刻听到反馈，消除等待期间的静默焦虑。
 // 走浏览器原生 speechSynthesis（0 网络延迟），只说一两个字，生硬可接受；
 // 完整回复仍走后端 edge-tts（自然音色），speak 时会自动 cancel 掉这句。
@@ -312,11 +397,51 @@ function _scheduleProgress() {
   }, 4500)
 }
 
+// 屏幕读取触发词：用户说「读屏幕/念一下这个页面/现在屏幕上有什么」等时触发
+function _isScreenReadCmd(text) {
+  return /(读|念|看).{0,3}(屏幕|画面|当前页面|这个页面|页面内容)|屏幕上.{0,4}(什么|内容|有啥|显示)|读取屏幕/.test(text || '')
+}
+
+// 截当前主屏 → 后端视觉模型提取关键信息 → 显示并朗读
+async function doReadScreen(content) {
+  input.value = ''
+  store.appendUser(content)
+  loading.value = true
+  stopSpeak()
+  pushMsg('assistant', '好的，我看一下屏幕……')
+  speak('好的，我看一下屏幕')
+  try {
+    if (!window.electron?.screenCapture) {
+      pushMsg('assistant', '当前环境不支持读取屏幕。')
+      speak('当前环境不支持读取屏幕'); return
+    }
+    const cap = await window.electron.screenCapture()
+    if (!cap || !cap.ok) {
+      pushMsg('assistant', '截屏失败了：' + (cap?.error || '未知错误'))
+      speak('截屏失败了'); return
+    }
+    const res = await readScreen(cap.image)
+    const text = (res && res.data && res.data.text) || '没看清屏幕上有什么。'
+    pushMsg('assistant', text)
+    speak(markersToSpeech(text))
+  } catch (e) {
+    console.error('[read-screen]', e)
+    pushMsg('assistant', '读取屏幕时出了点问题，你可以再说一次。')
+    speak('读取屏幕时出了点问题')
+  } finally {
+    _clearProgress()
+    loading.value = false
+    voiceBusy.value = false
+  }
+}
+
 async function send(text) {
   const content = (text || '').trim()
   if (!content || loading.value) return
   // 阅读器激活时，「继续/下一段/不念了」本地处理，不走 agent
   if (pageReader.tryHandleCommand(content)) return
+  // 屏幕读取：读屏幕/念一下这个页面 → 截图给视觉模型，不走 agent、不需要定位
+  if (_isScreenReadCmd(content)) { doReadScreen(content); return }
   await ensureLocation()   // 导航/附近搜索需要新鲜定位；已有 2 分钟内定位则立即返回不卡
   if (!store.activeId) { try { await store.init() } catch { /* 后端未就绪，忽略 */ } }
   input.value = ''
@@ -437,7 +562,7 @@ watch(() => props.initialMessage, (val) => {
   }
 })
 
-// 语音唤醒模式：抽屉打开后自动开始听；关闭时停掉录音与播报
+// 语音唤醒模式：打开后自动开始听；关闭时停掉录音与播报
 watch(() => props.modelValue, (open) => {
   if (open) {
     if (!props.autoRecord) return
@@ -462,7 +587,7 @@ watch(() => props.modelValue, (open) => {
 onMounted(async () => {
   tryLocate()   // 尝试获取定位（供附近搜索/导航，不阻塞）
   refreshLlmStatus()
-  // App 已初始化会话；这里兜底（抽屉可能在 App init 完成前挂载）
+  // App 已初始化会话；这里兜底（组件可能在 App init 完成前挂载）
   try { await store.init() } catch { /* 后端未启动时忽略 */ }
 })
 
@@ -478,23 +603,66 @@ onBeforeUnmount(() => {
 </script>
 
 <style scoped>
-.chat-root {
-  display: flex;
+/* 整页容器：撑满主区域，内容居中不随超宽屏拉伸得太空 */
+.chat-page {
+  width: 100%;
   height: 100%;
+  min-height: 0;
+  display: flex;
+  justify-content: center;
 }
-/* 左侧历史会话面板（参考主流 AI 助手的多会话侧边栏） */
+.chat-shell {
+  display: flex;
+  width: 100%;
+  max-width: 1120px;
+  height: 100%;
+  min-height: 0;
+  background: #fff;
+  border-radius: 14px;
+  box-shadow: 0 2px 12px rgba(0, 0, 0, 0.06);
+  overflow: hidden;
+}
+
+/* 左侧：历史会话面板（参考主流 AI 助手的多会话侧边栏） */
 .sessions-panel {
-  width: 140px;
+  width: 220px;
   flex-shrink: 0;
   border-right: 1px solid #eef1f5;
   display: flex;
   flex-direction: column;
-  padding: 8px 6px;
-  gap: 8px;
+  padding: 14px 10px;
+  gap: 10px;
+  background: #fafbfc;
+}
+.panel-brand {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 4px 6px 10px;
+  border-bottom: 1px solid #eef1f5;
+}
+.brand-avatar {
+  width: 38px;
+  height: 38px;
+  border-radius: 50%;
+  object-fit: cover;
+  box-shadow: 0 1px 4px rgba(0, 0, 0, 0.15);
+}
+.brand-name {
+  font-size: 15px;
+  font-weight: 700;
+  color: #1f2d3d;
+  line-height: 1.2;
+}
+.brand-sub {
+  font-size: 11px;
+  color: #9aa4b2;
+  margin-top: 2px;
 }
 .new-btn { width: 100%; }
 .sessions-list {
   flex: 1;
+  min-height: 0;
   overflow-y: auto;
   display: flex;
   flex-direction: column;
@@ -505,14 +673,14 @@ onBeforeUnmount(() => {
   align-items: center;
   justify-content: space-between;
   gap: 4px;
-  padding: 7px 8px;
-  border-radius: 6px;
+  padding: 8px 10px;
+  border-radius: 7px;
   cursor: pointer;
-  font-size: 12px;
+  font-size: 13px;
   color: #4a5160;
   line-height: 1.4;
 }
-.session-item:hover { background: #f2f5f9; }
+.session-item:hover { background: #eef3fa; }
 .session-item.active { background: #e8f1ff; color: #1f6feb; font-weight: 600; }
 .session-title {
   flex: 1;
@@ -531,67 +699,75 @@ onBeforeUnmount(() => {
 .session-item:hover .session-del { opacity: 1; }
 .session-del:hover { color: #f56c6c; }
 .sessions-empty {
-  font-size: 11px;
+  font-size: 12px;
   color: #b0b6c0;
   text-align: center;
-  padding: 16px 4px;
+  padding: 20px 4px;
 }
-.chat-wrap {
-  display: flex;
-  flex-direction: column;
+
+/* 右侧：对话列 */
+.chat-col {
   flex: 1;
   min-width: 0;
-  height: 100%;
-  padding: 0 8px;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  padding: 16px 22px;
 }
+.chat-topbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding-bottom: 12px;
+  border-bottom: 1px solid #eef1f5;
+}
+.chat-title { display: flex; align-items: baseline; gap: 10px; }
+.chat-title-main { font-size: 17px; font-weight: 700; color: #1f2d3d; }
+.chat-title-sub { font-size: 12px; color: #9aa4b2; }
 .hint {
-  font-size: 12px;
+  font-size: 12.5px;
   color: #9aa4b2;
-  padding: 4px 8px 10px;
+  padding: 10px 2px 6px;
   line-height: 1.6;
 }
 .model-bar {
   display: flex;
   align-items: center;
   gap: 8px;
-  padding: 0 8px 8px;
   font-size: 12px;
   color: #606266;
 }
-.model-label {
-  font-weight: 600;
-  white-space: nowrap;
-}
-.model-select {
-  width: 150px;
-}
+.model-label { font-weight: 600; white-space: nowrap; }
+.model-select { width: 150px; }
 .model-id {
   color: #9aa4b2;
   font-size: 11px;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+  max-width: 160px;
 }
+
 .msg-list {
   flex: 1;
+  min-height: 0;
   overflow-y: auto;
-  padding: 0 4px 12px;
+  padding: 8px 4px 14px;
   display: flex;
   flex-direction: column;
-  gap: 12px;
+  gap: 14px;
 }
 .msg {
   display: flex;
-  gap: 8px;
+  gap: 10px;
   align-items: flex-start;
 }
-.msg.user {
-  flex-direction: row-reverse;
-}
+.msg.user { flex-direction: row-reverse; }
 .avatar {
   flex-shrink: 0;
-  width: 30px;
-  height: 30px;
+  width: 34px;
+  height: 34px;
   border-radius: 50%;
   background: #e8edf3;
   color: #5a6472;
@@ -601,33 +777,20 @@ onBeforeUnmount(() => {
   justify-content: center;
   overflow: hidden;
 }
-.avatar img {
-  width: 100%;
-  height: 100%;
-  object-fit: cover;
-  display: block;
-}
-.msg.user .avatar {
-  background: #409eff;
-  color: #fff;
-}
+.avatar img { width: 100%; height: 100%; object-fit: cover; display: block; }
+.msg.user .avatar { background: #409eff; color: #fff; }
 .bubble {
-  max-width: 78%;
-  padding: 10px 12px;
-  border-radius: 10px;
+  max-width: min(78%, 720px);
+  padding: 11px 14px;
+  border-radius: 12px;
   background: #f5f7fa;
-  font-size: 14px;
-  line-height: 1.65;
+  font-size: 14.5px;
+  line-height: 1.7;
   word-break: break-word;
   white-space: pre-wrap;
 }
-.msg.user .bubble {
-  background: #ecf5ff;
-  color: #1f2d3d;
-}
-.steps {
-  margin-bottom: 8px;
-}
+.msg.user .bubble { background: #ecf5ff; color: #1f2d3d; }
+.steps { margin-bottom: 8px; }
 .step-line {
   font-size: 12px;
   color: #7a8494;
@@ -635,24 +798,56 @@ onBeforeUnmount(() => {
   justify-content: space-between;
   padding: 2px 0;
 }
-.tool-name {
-  font-family: monospace;
-}
+.tool-name { font-family: monospace; }
 .tool-ok.ok { color: #67c23a; }
 .tool-ok.fail { color: #f56c6c; }
-.typing {
-  color: #9aa4b2;
+.typing { color: #9aa4b2; }
+
+/* 空状态建议气泡：整页更充实，帮用户快速起步 */
+.suggestions {
+  margin-top: 4px;
+  padding: 14px 16px;
+  background: #f7f9fc;
+  border: 1px dashed #d8e0ec;
+  border-radius: 12px;
 }
+.suggestions-title {
+  font-size: 12.5px;
+  color: #7a8494;
+  margin-bottom: 10px;
+  font-weight: 600;
+}
+.suggestion-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.chip {
+  padding: 7px 14px;
+  background: #fff;
+  border: 1px solid #dce4f0;
+  border-radius: 18px;
+  font-size: 13px;
+  color: #1f6feb;
+  cursor: pointer;
+  transition: all .15s;
+  user-select: none;
+}
+.chip:hover {
+  background: #1f6feb;
+  color: #fff;
+  border-color: #1f6feb;
+  transform: translateY(-1px);
+}
+
 .input-bar {
   display: flex;
-  gap: 6px;
+  gap: 8px;
   align-items: center;
-  padding-top: 10px;
+  padding-top: 12px;
   border-top: 1px solid #eef1f5;
 }
-.input-bar .el-input {
-  flex: 1;
-}
+.input-bar .el-input { flex: 1; }
 .bubble :deep(.bubble-link) {
   color: #409eff;
   text-decoration: underline;
@@ -665,5 +860,84 @@ onBeforeUnmount(() => {
   background: rgba(230, 162, 60, 0.14);
   padding: 0 3px;
   border-radius: 3px;
+}
+
+/* 链接下拉框：把长链接从正文收起来，老人可读干净正文，需要时展开点击 */
+.links-box { margin-top: 10px; }
+.links-toggle {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  padding: 9px 12px;
+  background: #eef4ff;
+  border: 1px solid #cfe0ff;
+  border-radius: 9px;
+  color: #1f6feb;
+  font-size: 13.5px;
+  font-weight: 600;
+  cursor: pointer;
+  text-align: left;
+  transition: background .15s;
+}
+.links-toggle:hover { background: #dbe8ff; }
+.links-toggle.open {
+  background: #dbe8ff;
+  border-bottom-left-radius: 0;
+  border-bottom-right-radius: 0;
+}
+.links-toggle-icon { font-size: 15px; }
+.links-toggle-label { flex: 1; }
+.links-chevron { font-size: 12px; font-weight: 500; opacity: .8; white-space: nowrap; }
+.links-list {
+  border: 1px solid #cfe0ff;
+  border-top: none;
+  border-bottom-left-radius: 9px;
+  border-bottom-right-radius: 9px;
+  background: #fafcff;
+  overflow: hidden;
+  max-height: 240px;
+  overflow-y: auto;
+}
+.link-item {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: 9px 12px;
+  border-bottom: 1px solid #eaf1fb;
+  text-decoration: none;
+  color: inherit;
+  transition: background .12s;
+}
+.link-item:last-child { border-bottom: none; }
+.link-item:hover { background: #eef4ff; }
+.link-host { font-size: 13px; font-weight: 600; color: #1f6feb; }
+.link-url {
+  font-size: 11.5px;
+  color: #8a93a3;
+  word-break: break-all;
+  line-height: 1.4;
+}
+
+/* 大屏：会话栏略宽，气泡阅读区更舒展 */
+@media (min-width: 1440px) {
+  .chat-shell { max-width: 1200px; }
+  .sessions-panel { width: 240px; }
+  .chat-col { padding: 20px 28px; }
+  .bubble { font-size: 15px; max-width: min(80%, 760px); }
+}
+
+/* 平板：收紧会话栏 */
+@media (max-width: 900px) {
+  .sessions-panel { width: 180px; padding: 12px 8px; }
+  .chat-col { padding: 14px 16px; }
+}
+
+/* 窄屏：隐藏会话栏，对话区铺满，避免太空也避免挤压 */
+@media (max-width: 700px) {
+  .sessions-panel { display: none; }
+  .chat-topbar { flex-wrap: wrap; }
+  .model-bar { width: 100%; justify-content: flex-start; }
+  .bubble { max-width: 86%; font-size: 14px; }
 }
 </style>

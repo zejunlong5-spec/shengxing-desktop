@@ -6,14 +6,15 @@
         <div class="app-subtitle">{{ projectInfo.competition }} · {{ projectInfo.category }}</div>
       </div>
       <div class="header-actions">
-        <!-- 作品介绍 / 答辩页 -->
+        <!-- 作品介绍 / 答辩页 切换（日历 ↔ 作品介绍；原「返回日历」改为「返回首页」） -->
         <el-button
+          v-if="view !== 'chat'"
           :type="view === 'intro' ? 'primary' : 'default'"
           :plain="view === 'intro'"
           @click="toggleView"
           style="margin-right: 8px"
         >
-          {{ view === 'intro' ? '返回日历' : '作品介绍' }}
+          {{ view === 'intro' ? '返回首页' : '作品介绍' }}
         </el-button>
         <template v-if="view === 'calendar'">
           <!-- [Day4] 行程安排按钮：忙碌或分析中禁用 -->
@@ -28,7 +29,7 @@
           </el-button>
           <el-button
             type="success" plain
-            @click="agentOpen = true"
+            @click="openAgent"
             style="margin-right: 8px"
           >
             智能助手
@@ -36,6 +37,14 @@
           <VoiceButton />
           <span class="wake-status" :title="'唤醒词：' + WAKE_WORD">{{ wakeLabel }}</span>
         </template>
+        <!-- 智能助手整页：返回首页 -->
+        <el-button
+          v-if="view === 'chat'"
+          type="primary"
+          @click="goHome"
+        >
+          ← 返回首页
+        </el-button>
       </div>
     </header>
 
@@ -49,8 +58,13 @@
       </section>
     </main>
 
-    <main v-else class="intro-main">
+    <main v-else-if="view === 'intro'" class="intro-main">
       <ProjectIntro />
+    </main>
+
+    <!-- 智能助手：整页（v-show 保持组件挂载，唤醒/待发消息跳转与自动录音逻辑沿用） -->
+    <main v-show="view === 'chat'" class="chat-main">
+      <AgentChat v-model="agentOpen" :initial-message="agentDraft" :auto-record="agentAutoRecord" @consumed="agentDraft = ''" />
     </main>
 
     <EventForm />
@@ -59,9 +73,6 @@
 
     <!-- [Day4] 行程分析抽屉 -->
     <AgendaPanel />
-
-    <!-- 智能助手对话抽屉 -->
-    <AgentChat v-model="agentOpen" :initial-message="agentDraft" :auto-record="agentAutoRecord" @consumed="agentDraft = ''" />
 
     <footer class="app-footer">
       <span>{{ projectInfo.competition }} · {{ projectInfo.stage }} · {{ projectInfo.category }}</span>
@@ -91,8 +102,8 @@ import logoImg from '@/assets/shengxing-logo.png'
 const store = useCalendarStore()
 const convStore = useConversationsStore()   // 智能助手会话（桌宠/助手共用，跨窗口同步）
 const syncStatus = ref('syncing') // syncing | ready | error
-const view = ref('calendar')      // calendar | intro
-const agentOpen = ref(false)      // 智能助手抽屉
+const view = ref('calendar')      // calendar | intro | chat
+const agentOpen = ref(false)      // 智能助手页（true 时 view 切到 chat）
 const agentDraft = ref('')        // 日程麦克风转 AI 对话的待发文本
 const agentAutoRecord = ref(false) // 唤醒打开对话时为 true（自动录音+续听），手动打开为 false
 
@@ -122,11 +133,13 @@ watch(() => store.agentPendingMessage, (val) => {
 
 // 视图切换不再控制唤醒（唤醒已移到桌宠，常驻桌面）
 
-// 对话抽屉：打开暂停桌宠唤醒（让麦给对话录音），关闭恢复
+// 对话页：打开→切到 chat 视图并暂停桌宠唤醒（让麦给对话录音）；关闭→回首页并恢复唤醒
 watch(agentOpen, (open) => {
   if (open) {
+    view.value = 'chat'
     window.electron?.petWakePause?.()
   } else {
+    if (view.value === 'chat') view.value = 'calendar'
     if (store.voiceState !== 'idle') store.setVoiceState('idle')
     window.electron?.petWakeResume?.()
   }
@@ -149,6 +162,18 @@ window.electron?.onPetWakeState?.((s) => { petWakeState.value = s })
 
 function toggleView() {
   view.value = view.value === 'calendar' ? 'intro' : 'calendar'
+}
+
+// 手动点「智能助手」：不自动录音（唤醒打开才自动录）
+function openAgent() {
+  agentAutoRecord.value = false
+  agentOpen.value = true
+}
+
+// 「返回首页」：从对话页/作品介绍页回到日历
+function goHome() {
+  agentOpen.value = false          // 若是从对话页返回，关闭对话（watch 会把 view 切回 calendar）
+  if (view.value !== 'calendar') view.value = 'calendar'
 }
 
 onMounted(async () => {
@@ -250,6 +275,14 @@ body {
 
 .intro-main {
   margin-bottom: 8px;
+}
+
+/* 智能助手整页：定高撑满首屏与页脚之间，内部消息列表自行滚动 */
+.chat-main {
+  display: flex;
+  flex-direction: column;
+  height: calc(100vh - 200px);
+  min-height: 480px;
 }
 
 .app-footer {
