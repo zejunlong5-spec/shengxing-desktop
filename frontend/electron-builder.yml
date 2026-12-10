@@ -3,7 +3,7 @@ appId: com.timeplay.voicecalendar
 productName: 声行
 copyright: Copyright © 2025 TimePlay
 directories:
-  output: D:\timeplay\build\dist-installer
+  output: dist-electron
   buildResources: build
 files:
   - dist/**/*
@@ -20,8 +20,15 @@ extraResources:
     filter:
       - "**/*"
       - "!**/.venv_broken_backup/**"
+      - "!**/.venv/**"
+      - "!**/training/**"
       - "!**/__pycache__/**"
       - "!**/*.pyc"
+      - "!**/*.log"
+      - "!**/*.bak"
+      - "!**/saves/**"
+      - "!**/*.db"
+      - "!**/net_test.txt"
 win:
   target:
     - target: nsis
