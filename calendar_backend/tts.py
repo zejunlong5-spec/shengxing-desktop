@@ -59,8 +59,8 @@ def _synthesize_edge(text: str, voice_id: str, rate_percent: str = "+0%", retrie
     """用 edge-tts（微软神经网络语音，免费）合成，返回 mp3 字节。
 
     微软服务端偶发 close 1006 / 不发音频（限流 / IP 临时封禁 / 单音色抖动 / 网络抖动），
-    一旦失败就会让前端回退到机械的浏览器语音。这里做退避重试（5 次），失败后轮换到其它
-    中文神经音色，并加入随机抖动，显著降低偶发抖动导致无声音的概率。
+    一旦失败就会让前端回退到机械的系统语音。这里用同一音色做退避重试（5 次）并加入
+    随机抖动，既降低偶发抖动导致无声音的概率，也避免重试成功后突然换成另一个发音人。
     失败日志会带上文本片段与长度，便于区分「内容不可读」与「服务端抖动」。
     """
     async def _run(vid: str) -> bytes:
@@ -71,16 +71,12 @@ def _synthesize_edge(text: str, voice_id: str, rate_percent: str = "+0%", retrie
                 chunks.append(chunk["data"])
         return b"".join(chunks)
 
-    # 候选音色：首选目标音色，失败后轮换其它中文神经音色
-    candidates: list[str] = [voice_id]
-    for alt in EDGE_VOICE_MAP.values():
-        if alt not in candidates:
-            candidates.append(alt)
-
+    # 重试始终使用用户选定的同一个音色。
+    # 之前失败后轮换晓伊/云希等发音人，会让用户听到「说着说着突然换人」。
+    vid = voice_id
     snippet = _text_snippet(text)
     last_err: Optional[Exception] = None
     for i in range(retries):
-        vid = candidates[i % len(candidates)]
         try:
             audio = _run_coro(_run(vid))
             if audio:
