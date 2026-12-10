@@ -73,7 +73,7 @@
             v-for="m in messages"
             :key="m.id"
             class="msg"
-            :class="m.role"
+            :class="[m.role, { speaking: isSpeaking(m) }]"
           >
             <div class="avatar">
               <img v-if="m.role === 'assistant'" :src="assistantAvatar" alt="助手" />
@@ -97,13 +97,15 @@
                   type="button"
                   class="links-toggle"
                   :class="{ open: openLinkIds.has(m.id) }"
+                  :aria-expanded="openLinkIds.has(m.id)"
+                  :aria-label="`相关链接，共 ${(linksByMsg.get(m.id) || []).length} 个，${openLinkIds.has(m.id) ? '已展开' : '点击展开'}`"
                   @click.stop="toggleLinks(m.id)"
                 >
                   <span class="links-toggle-icon">🔗</span>
                   <span class="links-toggle-label">相关链接（{{ (linksByMsg.get(m.id) || []).length }} 个）</span>
                   <span class="links-chevron">{{ openLinkIds.has(m.id) ? '收起 ▴' : '展开 ▾' }}</span>
                 </button>
-                <div v-if="openLinkIds.has(m.id)" class="links-list" @click.stop>
+                <div v-if="openLinkIds.has(m.id)" class="links-list" role="list" @click.stop>
                   <a
                     v-for="(l, i) in (linksByMsg.get(m.id) || [])"
                     :key="i"
@@ -118,6 +120,14 @@
                   </a>
                 </div>
               </div>
+              <!-- ② 重听本条（安心模式：消息可回听） -->
+              <button
+                v-if="settings.msgReplay && m.role === 'assistant'"
+                type="button"
+                class="replay-btn"
+                aria-label="朗读这条消息"
+                @click.stop="replayMsg(m)"
+              >🔊 重听</button>
             </div>
           </div>
           <div v-if="!messages.length && !loading" class="msg assistant welcome-msg">
@@ -137,6 +147,28 @@
           <div v-if="loading" class="msg assistant">
             <div class="avatar"><img :src="assistantAvatar" alt="助手" /></div>
             <div class="bubble"><span class="typing">思考中…</span></div>
+          </div>
+        </div>
+
+        <!-- ⑦ 安心模式：常用需求大按钮（零输入，老人/视障点一下就行） -->
+        <div v-if="settings.quickActions" class="quick-actions" role="toolbar" aria-label="常用需求快捷按钮">
+          <button
+            v-for="q in quickActions"
+            :key="q.text"
+            type="button"
+            class="qa-btn"
+            @click="send(q.text)"
+          >{{ q.icon }} {{ q.text }}</button>
+        </div>
+
+        <!-- ⑧ 出错给可点的下一步：把死胡同变成有台阶下 -->
+        <div v-if="settings.errorSuggestions && lastErrorMsg" class="error-suggest" role="region" aria-label="建议操作">
+          <div class="es-title">没查到或出错了，你可以试试：</div>
+          <div class="es-chips">
+            <span class="chip" @click="send('今天有什么安排')">查今天日程</span>
+            <span class="chip" @click="send('明天天气怎么样')">明天天气</span>
+            <span class="chip" @click="send('读一下屏幕上有什么')">读一下屏幕</span>
+            <span class="chip" @click="lastErrorMsg = ''">知道了</span>
           </div>
         </div>
 
@@ -176,6 +208,11 @@ import { usePageReader } from '@/composables/usePageReader'
 import { useRecorder } from '@/composables/useRecorder'
 import assistantAvatar from '@/assets/assistant-avatar.png'
 import { useConversationsStore } from '@/stores/conversations'
+import { useCalendarStore } from '@/stores/calendar'
+import { applyEventChanges } from '@/utils/eventChanges'
+import { useSettingsStore } from '@/stores/settings'
+import { useCue } from '@/composables/useCue'
+import { acknowledgeReminders } from '@/composables/useReminder'
 
 const props = defineProps({
   modelValue: Boolean,
@@ -186,6 +223,68 @@ const props = defineProps({
 const emit = defineEmits(['update:modelValue', 'consumed'])
 
 const { speak, stop: stopSpeak } = useSpeech()
+const settings = useSettingsStore()
+const cue = useCue()
+const _fb = () => settings.auditoryFeedback   // 听觉反馈是否开启
+const lastErrorMsg = ref('')                  // 最近一次错误/没查到，供「出错给建议」展示
+// ⑦ 安心模式常用需求大按钮
+const quickActions = [
+  { icon: '📅', text: '今天有什么安排' },
+  { icon: '☀️', text: '明天天气怎么样' },
+  { icon: '🏠', text: '回家导航' },
+  { icon: '💊', text: '提醒我今晚八点吃药' },
+  { icon: '📖', text: '读一下屏幕上有什么' },
+]
+
+// ─── ② 消息可回听（安心模式默认开）：重播 / 跳读 / 暂停 ────────
+const replayIndex = ref(-1)
+const assistantMsgs = computed(() =>
+  (store.messages || []).filter(m => m.role === 'assistant' && m.text))
+function isSpeaking(m) {
+  return replayIndex.value >= 0 && assistantMsgs.value[replayIndex.value] === m
+}
+function speakMessage(i) {
+  const list = assistantMsgs.value
+  if (!list.length) return
+  if (i < 0) i = 0
+  if (i >= list.length) i = list.length - 1
+  replayIndex.value = i
+  const text = markersToSpeech(stripUrls(cleanRawDump(list[i].text || '')))
+  if (_fb()) cue.tick()
+  speak(text)
+}
+function replayMsg(m) {
+  const i = assistantMsgs.value.findIndex(x => x === m)
+  if (i >= 0) speakMessage(i)
+}
+function replayPrev() {
+  if (!settings.msgReplay) return
+  const list = assistantMsgs.value
+  if (!list.length) return
+  const i = replayIndex.value < 0 ? list.length - 1 : replayIndex.value - 1
+  speakMessage(i)
+}
+function replayNext() {
+  if (!settings.msgReplay) return
+  const list = assistantMsgs.value
+  if (!list.length) return
+  const i = replayIndex.value < 0 ? 0 : Math.min(replayIndex.value + 1, list.length - 1)
+  speakMessage(i)
+}
+function replayStop() {
+  try { window.speechSynthesis?.cancel() } catch { /* ignore */ }
+  stopSpeak()
+  if (_fb()) cue.tick()
+}
+function onReplayKeydown(e) {
+  if (!settings.msgReplay || !props.modelValue) return   // 仅在智能助手页生效（组件常驻挂载，避免首页误触）
+  const tag = (e.target && e.target.tagName) || ''
+  if (tag === 'INPUT' || tag === 'TEXTAREA') return      // 输入框内不拦截方向键/空格/Esc，避免影响打字
+  if (e.altKey || e.ctrlKey || e.metaKey) return         // 不抢 Alt+← 等系统/浏览器快捷键
+  if (e.key === 'ArrowLeft' || e.key === 'j' || e.key === 'J') { e.preventDefault(); replayPrev() }
+  else if (e.key === 'ArrowRight' || e.key === 'k' || e.key === 'K') { e.preventDefault(); replayNext() }
+  else if (e.key === 'Escape' || e.key === ' ') { e.preventDefault(); replayStop() }
+}
 // 网页阅读器：读任意网页 → 抓重点朗读 + 「继续/下一段」本地指令
 const pageReader = usePageReader({ speak, stop: stopSpeak, pushMsg })
 // onResult：VAD 静音自动停止时，识别结果通过回调送达（手动停止仍走 stopRecording 的 Promise）
@@ -208,6 +307,7 @@ function _autoContinueAfterSpeak() {
 }
 
 const store = useConversationsStore()
+const calendarStore = useCalendarStore()
 const messages = computed(() => store.messages)
 const input = ref('')
 const loading = ref(false)
@@ -336,9 +436,20 @@ function extractLinks(text) {
   }
   return out
 }
+// 旧历史里可能存着模型抄回来的整段工具 JSON；展示和朗读都不能把它直接放出来。
+const RAW_DUMP_OK_RE = /['"]ok['"]\s*:\s*(?:true|false)/i
+const RAW_DUMP_REPLY = '我已经帮你查到了，详细内容放在下方的「相关链接」里。需要我把关键信息念给你听吗？'
+function cleanRawDump(text) {
+  const raw = String(text || '')
+  const head = raw.replace(/^\s*```(?:json|python)?\s*/i, '').trimStart()
+  if (/^[[({]/.test(head) && RAW_DUMP_OK_RE.test(raw)) return RAW_DUMP_REPLY
+  return raw
+}
 // 正文展示：去掉链接 + 折叠多余空白，避免长链接干扰老人阅读
 function displayHtml(text) {
-  const t = stripUrls(decodePct(text || '')).replace(/[ \t]{2,}/g, ' ')
+  const t = stripUrls(decodePct(cleanRawDump(text)))
+    .replace(/[ \t]{2,}/g, ' ')
+    .replace(/\n{3,}/g, '\n\n')
   return highlightMarkers(escapeHtml(t))
 }
 // 每条助手消息的链接（computed 缓存，历史消息也统一生效）
@@ -445,15 +556,26 @@ async function send(text) {
   await ensureLocation()   // 导航/附近搜索需要新鲜定位；已有 2 分钟内定位则立即返回不卡
   if (!store.activeId) { try { await store.init() } catch { /* 后端未就绪，忽略 */ } }
   input.value = ''
+  acknowledgeReminders()   // 用户开始说话 → 视为已应答，停止重复提醒
   store.appendUser(content)
+  if (_fb()) cue.tick()
   loading.value = true
   stopSpeak()
   instantAck()   // 立刻给听觉反馈，避免盲人等待时静默焦虑
   _scheduleProgress()   // 等太久就播一句进度提示，避免误以为卡死
   try {
-    const res = await agentChat(content, store.activeId, userLocation.value)
+    const res = await agentChat(content, store.activeId, userLocation.value, settings.confirmGate)
     const data = res.data || {}
-    store.appendAssistant({ reply: data.reply || '（没有回复）', steps: data.steps || [] })
+    const replyTxt = data.reply || ''
+    // agent 直接写了后端 SQLite → 回写 IndexedDB，让主日历立刻可见/可删
+    if (data.event_changes?.length) {
+      const evChanged = await applyEventChanges(data.event_changes)
+      if (evChanged) await calendarStore.reloadEvents()
+    }
+    store.appendAssistant({ reply: replyTxt || '（没有回复）', steps: data.steps || [] })
+    if (_fb()) cue.arrive()
+    // ⑧ 出错给建议：识别「没查到」类回复，展示可点的下一步
+    lastErrorMsg.value = /没查到|查不到|没有找到|暂无|没找到|找不到|没连上/.test(replyTxt) ? 'notfound' : ''
     // 网页朗读：agent 标记了要读的页面 → 阅读器接管（打开页面→抓重点→朗读）
     if (data.read_pages && data.read_pages.length) {
       pageReader.handleReadPages(data.read_pages)
@@ -471,6 +593,8 @@ async function send(text) {
     }
   } catch {
     store.appendError('抱歉，我这边没连上，你再说一次试试。')
+    if (_fb()) cue.fail()
+    lastErrorMsg.value = 'connect'
   } finally {
     _clearProgress()
     loading.value = false
@@ -587,14 +711,19 @@ watch(() => props.modelValue, (open) => {
 onMounted(async () => {
   tryLocate()   // 尝试获取定位（供附近搜索/导航，不阻塞）
   refreshLlmStatus()
+  document.addEventListener('keydown', onReplayKeydown)   // ② 消息回听快捷键
   // App 已初始化会话；这里兜底（组件可能在 App init 完成前挂载）
   try { await store.init() } catch { /* 后端未启动时忽略 */ }
 })
 
 // 切换会话 / 远程追加消息 → 自动滚到底（含桌宠实时同步过来的消息）
-watch(() => [store.activeId, store.messages.length], () => scrollBottom())
+watch(() => [store.activeId, store.messages.length], () => {
+  scrollBottom()
+  replayIndex.value = -1
+})
 
 onBeforeUnmount(() => {
+  document.removeEventListener('keydown', onReplayKeydown)
   try { cancelRecording() } catch { /* ignore */ }   // 释放麦克风，避免卸载后 MediaRecorder 占麦
   if (_progressTimer) { clearTimeout(_progressTimer); _progressTimer = null }
   try { pageReader.deactivate() } catch { /* ignore */ }
@@ -939,5 +1068,53 @@ onBeforeUnmount(() => {
   .chat-topbar { flex-wrap: wrap; }
   .model-bar { width: 100%; justify-content: flex-start; }
   .bubble { max-width: 86%; font-size: 14px; }
+}
+
+/* ── ⑦ 安心模式：常用需求大按钮 ────────────────────────── */
+.quick-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px;
+  padding: 10px 4px 4px;
+}
+.qa-btn {
+  border: none;
+  background: #ecf5ff;
+  color: #2b6cb0;
+  font-size: 16px;
+  font-weight: 600;
+  padding: 12px 18px;
+  border-radius: 12px;
+  cursor: pointer;
+  transition: background 0.12s, transform 0.1s;
+}
+.qa-btn:hover { background: #d6eaff; transform: translateY(-1px); }
+.qa-btn:focus-visible { outline: 2px solid #409eff; outline-offset: 2px; }
+
+/* ── ⑧ 出错给可点的下一步 ─────────────────────────────── */
+.error-suggest {
+  margin: 8px 4px;
+  padding: 12px 14px;
+  background: #fff7e6;
+  border: 1px solid #ffd591;
+  border-radius: 12px;
+}
+.es-title { font-size: 14px; color: #ad6800; margin-bottom: 8px; font-weight: 600; }
+.es-chips { display: flex; flex-wrap: wrap; gap: 8px; }
+
+/* ── ② 消息回听：重听按钮 + 当前朗读高亮 ─────────────────── */
+.replay-btn {
+  margin-top: 6px;
+  border: 1px solid #d6e4ff;
+  background: #fff;
+  color: #409eff;
+  font-size: 13px;
+  padding: 4px 12px;
+  border-radius: 999px;
+  cursor: pointer;
+}
+.replay-btn:hover { background: #ecf5ff; }
+.msg.speaking .bubble {
+  box-shadow: 0 0 0 2px #67c23a, 0 2px 10px rgba(103, 194, 58, 0.25);
 }
 </style>

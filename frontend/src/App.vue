@@ -45,10 +45,34 @@
         >
           ← 返回首页
         </el-button>
+        <el-button class="settings-btn" @click="settingsOpen = true" title="显示与无障碍设置">
+          ⚙️ 设置
+        </el-button>
       </div>
     </header>
 
-    <main v-if="view === 'calendar'" class="app-main">
+    <!-- 安心模式：极简主页，只留两个大入口 + 今日日程 -->
+    <main v-if="view === 'calendar' && settings.minimalHome" class="care-home">
+      <div class="care-cards">
+        <div class="care-card talk" tabindex="0" role="button"
+             @click="openAgent" @keyup.enter="openAgent">
+          <div class="care-card-icon">💬</div>
+          <div class="care-card-title">和小伴说话</div>
+          <div class="care-card-sub">喊一声「小伴」，或点这里告诉我你想办什么</div>
+        </div>
+        <div class="care-card agenda" tabindex="0" role="button"
+             @click="announceToday" @keyup.enter="announceToday">
+          <div class="care-card-icon">📅</div>
+          <div class="care-card-title">我的日程</div>
+          <div class="care-card-sub">今天有 {{ todayCount }} 条安排，点这里念给你听</div>
+        </div>
+      </div>
+      <section class="events-section care-events">
+        <EventList />
+      </section>
+    </main>
+
+    <main v-else-if="view === 'calendar'" class="app-main">
       <section class="calendar-section">
         <CalendarGrid />
       </section>
@@ -74,6 +98,9 @@
     <!-- [Day4] 行程分析抽屉 -->
     <AgendaPanel />
 
+    <!-- 显示与无障碍设置（标准模式 / 安心模式 + 独立开关） -->
+    <SettingsPanel v-model="settingsOpen" />
+
     <footer class="app-footer">
       <span>{{ projectInfo.competition }} · {{ projectInfo.stage }} · {{ projectInfo.category }}</span>
       <span>{{ projectInfo.name }}</span>
@@ -84,9 +111,14 @@
 
 <script setup>
 import { computed, onMounted, onBeforeUnmount, ref, watch } from 'vue'
+import dayjs from 'dayjs'
 import { useCalendarStore } from '@/stores/calendar'
 import { useConversationsStore } from '@/stores/conversations'
+import { useSettingsStore } from '@/stores/settings'
+import { onEventsChanged } from '@/utils/eventChanges'
 import { useReminder } from '@/composables/useReminder'
+import { useSpeech } from '@/composables/useSpeech'
+import { useCue } from '@/composables/useCue'
 import CalendarGrid from '@/components/CalendarGrid.vue'
 import EventList from '@/components/EventList.vue'
 import EventForm from '@/components/EventForm.vue'
@@ -96,11 +128,16 @@ import VoiceButton from '@/components/VoiceButton.vue'
 import AgendaPanel from '@/components/AgendaPanel.vue'        // Day4
 import ProjectIntro from '@/components/ProjectIntro.vue'      // 参赛作品介绍页
 import AgentChat from '@/components/AgentChat.vue'           // 智能助手（LLM agent）
+import SettingsPanel from '@/components/SettingsPanel.vue'   // 显示与无障碍设置
 import projectInfo from '@/config/project'
 import logoImg from '@/assets/shengxing-logo.png'
 
 const store = useCalendarStore()
 const convStore = useConversationsStore()   // 智能助手会话（桌宠/助手共用，跨窗口同步）
+const settings = useSettingsStore()        // 显示与无障碍（标准 / 安心模式 + 独立开关）
+const settingsOpen = ref(false)
+const { speak } = useSpeech()
+const cue = useCue()
 const syncStatus = ref('syncing') // syncing | ready | error
 const view = ref('calendar')      // calendar | intro | chat
 const agentOpen = ref(false)      // 智能助手页（true 时 view 切到 chat）
@@ -176,7 +213,55 @@ function goHome() {
   if (view.value !== 'calendar') view.value = 'calendar'
 }
 
+// ─── 安心模式：极简主页「我的日程」今日条数 ────────────────────
+const todayCount = computed(() => (store.dayEvents || []).length)
+function announceToday() {
+  const evs = store.dayEvents || []
+  if (settings.auditoryFeedback) cue.tick()
+  if (!evs.length) { speak('今天没有安排，你可以跟我说想办什么。'); return }
+  const parts = evs.slice(0, 5).map(e => `${e.event_time}，${e.title}`)
+  speak(`今天有${evs.length}条安排：${parts.join('；')}${evs.length > 5 ? '，还有更多' : ''}`)
+}
+
+// ─── ③「我在哪」上下文语音（安心模式默认开，标准模式可单独开） ──
+const VIEW_LABEL = { calendar: '首页', intro: '作品介绍', chat: '智能助手对话页' }
+function announceContext() {
+  if (!settings.contextVoice) return
+  let txt = `当前是${VIEW_LABEL[view.value] || '首页'}`
+  if (view.value === 'calendar') {
+    txt += `，今天${dayjs().format('M月D号')}，有${todayCount.value}条日程`
+  } else if (view.value === 'chat') {
+    txt += '，跟我说你想办什么'
+  } else if (view.value === 'intro') {
+    txt += '，这里是作品介绍'
+  }
+  speak(txt)
+}
+// 切页：提示音 + 上下文语音
+watch(view, () => {
+  if (settings.auditoryFeedback) cue.tick()
+  announceContext()
+})
+// 模式切换：全局加 / 去 mode-care 类（控制大字等全局样式）
+watch(() => settings.isCare, (v) => {
+  document.body.classList.toggle('mode-care', !!v)
+})
+
+// F1：随时问「我在哪」（焦点在输入框时不拦截，避免影响打字）
+function onGlobalKeydown(e) {
+  if (e.key !== 'F1') return
+  const tag = (e.target && e.target.tagName) || ''
+  if (tag === 'INPUT' || tag === 'TEXTAREA') return
+  e.preventDefault()
+  if (settings.contextVoice) announceContext()
+  else if (settings.auditoryFeedback) cue.tick()
+}
+
 onMounted(async () => {
+  // 应用初始模式对应的全局样式
+  document.body.classList.toggle('mode-care', !!settings.isCare)
+  document.addEventListener('keydown', onGlobalKeydown)
+
   // 先从后端同步数据库到本地 IndexedDB
   const result = await store.syncDatabase()
   syncStatus.value = result.success ? 'ready' : 'error'
@@ -205,7 +290,23 @@ onMounted(async () => {
   syncPetState()
 })
 
+// 桌宠/其他窗口通过 agent 改了日程 → 重新从 IndexedDB 加载，日历立即更新
+let unsubscribeEventsChanged = null
+onMounted(() => {
+  unsubscribeEventsChanged = onEventsChanged(() => {
+    store.reloadEvents().catch(() => {})
+    // 行程分析面板若开着，旧报告会继续显示幽灵数据，按当前区间重算
+    if (store.agendaVisible) {
+      const s = store.agendaReport?.scope?.start_date || store.selectedDate
+      const e = store.agendaReport?.scope?.end_date || s
+      store.runAgenda({ start_date: s, end_date: e })
+    }
+  })
+})
+
 onBeforeUnmount(() => {
+  unsubscribeEventsChanged?.()
+  document.removeEventListener('keydown', onGlobalKeydown)
   try { window.electron?.petSetState?.('goodbye') } catch { /* ignore */ }
 })
 
@@ -378,5 +479,64 @@ body {
 }
 .el-drawer {
   max-width: 100vw;
+}
+
+/* 设置入口按钮 */
+.settings-btn { margin-left: 8px; }
+
+/* ── 安心模式：全局放大字号 ─────────────────────────────── */
+body.mode-care { font-size: 18px; }
+body.mode-care .app-title { font-size: 26px; }
+body.mode-care .app-subtitle { font-size: 13px; }
+
+/* ── 安心模式：极简主页（两大入口） ─────────────────────── */
+.care-home {
+  display: flex;
+  flex-direction: column;
+  gap: 24px;
+}
+.care-cards {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 24px;
+}
+.care-card {
+  background: #fff;
+  border-radius: 18px;
+  padding: 40px 28px;
+  text-align: center;
+  cursor: pointer;
+  box-shadow: 0 2px 10px rgba(0, 0, 0, 0.06);
+  border: 3px solid transparent;
+  transition: transform 0.12s, box-shadow 0.12s, border-color 0.12s;
+  min-height: 200px;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+}
+.care-card:hover,
+.care-card:focus-visible {
+  transform: translateY(-2px);
+  border-color: #409eff;
+  box-shadow: 0 6px 20px rgba(64, 158, 255, 0.2);
+  outline: none;
+}
+.care-card.agenda:hover,
+.care-card.agenda:focus-visible {
+  border-color: #67c23a;
+  box-shadow: 0 6px 20px rgba(103, 194, 58, 0.2);
+}
+.care-card-icon { font-size: 56px; line-height: 1; margin-bottom: 14px; }
+.care-card-title { font-size: 26px; font-weight: 700; color: #303133; margin-bottom: 8px; }
+.care-card-sub { font-size: 16px; color: #6b7a90; line-height: 1.6; }
+.care-events {
+  background: #fff;
+  border-radius: 14px;
+  padding: 18px;
+  box-shadow: 0 1px 4px rgba(0, 0, 0, 0.05);
+}
+@media (max-width: 700px) {
+  .care-cards { grid-template-columns: 1fr; }
 }
 </style>

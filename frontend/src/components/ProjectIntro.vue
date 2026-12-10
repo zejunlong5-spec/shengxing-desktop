@@ -8,6 +8,7 @@
       <div class="hero-highlight">
         <span>🪟 桌面宠物「小伴」常驻桌面</span>
         <span>🎙️ 喊一声即唤醒 · 离线可用</span>
+        <span>📰 复制网址说「读一下」· 网页读给你听</span>
         <span>♿ 全语音闭环 · 视障可独立使用</span>
       </div>
       <div class="hero-tags">
@@ -144,6 +145,50 @@
         <li><strong>数据说话：</strong>停留在本页，展示实时统计与近 7 天趋势。</li>
       </ol>
     </section>
+
+    <!-- ── 07 常用快捷键与语音指令 ─────────────────────────────── -->
+    <section class="intro-block">
+      <h3><span>07</span>常用快捷键与语音指令</h3>
+      <p class="block-text">
+        声行以语音为主、键盘为辅。这里把本作品里所有快捷键，以及朗读网页时的语音指令集中列出来，
+        老人或新用户记不住时，可以随时翻到本页对照。
+      </p>
+      <div class="shortcut-groups">
+        <div class="shortcut-group" v-for="g in shortcutGroups" :key="g.title">
+          <h4>{{ g.title }}</h4>
+          <table class="shortcut-table">
+            <tbody>
+              <tr v-for="r in g.rows" :key="r.key">
+                <td class="sc-key"><kbd>{{ r.key }}</kbd></td>
+                <td class="sc-desc">{{ r.desc }}</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+      <div class="shortcut-group">
+        <h4>阅读器语音指令（正在朗读网页时，直接说这些话即可，不用按键）</h4>
+        <table class="shortcut-table">
+          <tbody>
+            <tr v-for="c in readerVoiceCmds" :key="c.cmd">
+              <td class="sc-key">{{ c.cmd }}</td>
+              <td class="sc-desc">{{ c.desc }}</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+      <div class="shortcut-group">
+        <h4>常用语音说法（不用记快捷键，直接说）</h4>
+        <table class="shortcut-table">
+          <tbody>
+            <tr v-for="c in petVoiceCmds" :key="c.cmd">
+              <td class="sc-key">{{ c.cmd }}</td>
+              <td class="sc-desc">{{ c.desc }}</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+    </section>
   </div>
 </template>
 
@@ -202,6 +247,81 @@ const features = [
     title: '领域确定性编排，稳定不漏步',
     desc: '出行预置固定闭环，不靠模型每次临场决定下一步，因此不漏步、不断链、响应更稳；音频链路带看门狗，被其他应用抢占麦克风或音频服务崩溃后能自动重启恢复。',
   },
+  {
+    index: 'G',
+    title: '网页朗读：复制网址说「读一下」，整篇读给你听',
+    desc: '盲人不用念网址——在浏览器复制网址后，桌宠会主动语音提醒「说读一下即可」；说一声「读一下」，应用内打开页面、用 Readability 提取正文、LLM 提炼要点后逐段朗读，气泡与语音同步播报。阅读中还能说「继续」「再读一遍」「不念了」控制进度。',
+  },
+]
+
+// 常用快捷键：只列代码里真实实现、且标注生效条件的条目（新增快捷键时同步更新此处）
+const activeHotkey = ref('')   // 本机实际注册成功的组合（可能因占用从 Ctrl+Alt+H 回退）
+function hotkeyLabel(acc) {
+  return String(acc || '').replace(/Control/gi, 'Ctrl').replace(/Super/gi, 'Win')
+    .replace(/\+/g, ' + ')
+}
+const hotkeyCandidates = 'Ctrl+Alt+H（首选）；被占用时自动依次尝试 Ctrl+Shift+H → Alt+H → Win+H → Ctrl+Alt+Shift+H'
+
+const shortcutGroups = computed(() => [
+  {
+    title: '全局快捷键（在其他软件里也能用）',
+    rows: [
+      {
+        key: activeHotkey.value ? hotkeyLabel(activeHotkey.value) : '启动后自动选择',
+        desc: '显示 / 隐藏桌宠「小伴」。' + (activeHotkey.value
+          ? '【本机当前实际生效】若换了电脑或重启后被其它软件占用，会按下面顺序自动换一个可用组合：'
+          : '注册成功后这里会显示本机当前实际生效的组合；也可把鼠标移到托盘图标上查看。候选顺序：')
+          + hotkeyCandidates + '。',
+      },
+    ],
+  },
+  {
+    title: '桌宠「小伴」',
+    rows: [
+      { key: 'Esc', desc: '关闭右键菜单（右键菜单打开时按；点菜单以外的地方也能关闭）。' },
+      { key: '鼠标右键', desc: '在小伴头像上打开 / 关闭功能菜单（今日安排、天气、读屏幕、朗读剪贴板网址等）。' },
+      { key: '双击小伴', desc: '空闲时开始语音对话（等同喊一声「小伴」）。' },
+      { key: '说话中单击小伴', desc: '停止并取消本轮录音 / 播报；在网页或导航模式下单击则退出该模式。' },
+      { key: '按住左键拖动', desc: '把小伴移到桌面任意位置。' },
+    ],
+  },
+  {
+    title: '文字输入与对话框',
+    rows: [
+      { key: 'Enter', desc: '仅在对应输入框聚焦时：智能助手输入框发送消息；搜索框执行搜索；航班号框查询航班状态。' },
+      { key: 'Esc', desc: '搜索框聚焦时关闭 / 清空搜索；部分弹窗（如识别确认）按 Esc 关闭。' },
+      { key: 'Tab / Shift+Tab', desc: '在按钮、输入框和列表之间移动焦点（Windows 标准键盘操作）；安心模式主页的两个大卡片也可用 Tab 选中后按 Enter。' },
+    ],
+  },
+  {
+    title: '智能助手页 · 消息回听（需开启「消息可回听」）',
+    rows: [
+      { key: '← 或 J', desc: '朗读上一条助手消息——没听清可以往回翻。仅在智能助手页、且焦点不在输入框时生效。' },
+      { key: '→ 或 K', desc: '朗读下一条助手消息（同上）。' },
+      { key: 'Esc 或 空格', desc: '停止当前朗读（同上；输入框打字时不会拦截）。' },
+      { key: '🔊 重听', desc: '每条助手消息旁的按钮，单独重听这一条；正在朗读的消息会高亮显示。' },
+    ],
+  },
+  {
+    title: '「我在哪」语音（需开启「我在哪」语音）',
+    rows: [
+      { key: 'F1', desc: '语音播报当前在哪个页面、今天有几条日程。焦点在输入框时不触发，以免影响打字。' },
+    ],
+  },
+])
+// 网页阅读器的语音指令（usePageReader 本地拦截，不经大模型；仅在正在朗读网页时有效）
+const readerVoiceCmds = [
+  { cmd: '继续 / 接着 / 往下 / 下一段 / 再读 / 还有呢 / 后面 / 然后呢', desc: '让 AI 补充更多要点（最多补充 2 次，不是逐页念原文）' },
+  { cmd: '再读一遍 / 重读 / 重复 / 再说一遍', desc: '重读最近一次的内容' },
+  { cmd: '不念了 / 停止 / 闭嘴 / 别读了 / 停下 / 不用读了', desc: '停止朗读，退出阅读' },
+]
+// 不依赖键盘的常用语音说法（盲人主要靠说，不必记快捷键）
+const petVoiceCmds = [
+  { cmd: '小伴（唤醒词）', desc: '喊一声后开始说话；也可双击桌宠直接说' },
+  { cmd: '读一下', desc: '复制网址后说「读一下」即可朗读网页；消息里直接带网址也行' },
+  { cmd: '读一下屏幕 / 读取屏幕', desc: '截取当前屏幕并读出关键信息' },
+  { cmd: '确认 / 是的 / 对', desc: '危险操作（如删除、订票）确认闸门的口头确认' },
+  { cmd: '不用了 / 谢谢 / 结束导航 / 先这样', desc: '结束当前对话或导航，恢复唤醒待命' },
 ]
 
 const values = [
@@ -252,7 +372,13 @@ async function loadStats() {
   }
 }
 
-onMounted(loadStats)
+onMounted(() => {
+  loadStats()
+  // 读取本机实际生效的全局快捷键（可能因占用回退），让文档显示真实可用的组合
+  window.electron?.getActiveHotkey?.().then((r) => {
+    if (r && r.ok) activeHotkey.value = r.hotkey || ''
+  }).catch(() => {})
+})
 </script>
 
 <style scoped>
@@ -608,9 +734,60 @@ onMounted(loadStats)
   line-height: 2;
 }
 
+/* shortcut / voice command */
+.shortcut-groups {
+  display: grid;
+  grid-template-columns: repeat(2, 1fr);
+  gap: 14px;
+  margin-top: 12px;
+}
+.shortcut-group {
+  background: #f8fafc;
+  border: 1px solid #edf2f7;
+  border-radius: 10px;
+  padding: 14px 16px;
+  margin-bottom: 14px;
+}
+.shortcut-group h4 {
+  margin: 0 0 10px;
+  font-size: 13.5px;
+  color: #2b6cb0;
+}
+.shortcut-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 13px;
+}
+.shortcut-table td {
+  padding: 8px 6px;
+  border-bottom: 1px dashed #e2e8f0;
+  vertical-align: top;
+}
+.shortcut-table tr:last-child td { border-bottom: none; }
+.sc-key {
+  width: 38%;
+  /* 长语音指令允许换行，避免把说明列挤没 */
+}
+.sc-key kbd {
+  display: inline-block;
+  padding: 2px 8px;
+  font-size: 12px;
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  color: #1d3c78;
+  background: #fff;
+  border: 1px solid #cbd5e0;
+  border-bottom-width: 2px;
+  border-radius: 5px;
+}
+.sc-desc {
+  color: #4a5568;
+  line-height: 1.7;
+}
+
 @media (max-width: 700px) {
   .pain-grid,
-  .feature-grid {
+  .feature-grid,
+  .shortcut-groups {
     grid-template-columns: 1fr;
   }
   .metric-grid {

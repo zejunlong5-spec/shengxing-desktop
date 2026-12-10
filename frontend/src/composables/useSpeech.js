@@ -2,6 +2,8 @@
 // 优先播放后端 TTS（DashScope qwen3-tts）音频；失败时回退浏览器语音合成。
 // Electron 在 Windows 上 speechSynthesis 常拿不到中文音色，所以后端音频是主路径。
 import { synthesizeSpeech, tryNvdaSpeak } from '../api'
+import { useSettingsStore } from '../stores/settings'
+import { humanizeSpeech } from '../utils/humanizeSpeech'
 
 // 解码文本中残留的 URL 百分号编码（如 12306 页面的「武汉%2CWHN」）。
 // 仅当存在 %XX（百分号+两位十六进制）模式且解码成功时才替换，
@@ -88,6 +90,11 @@ export function useSpeech() {
    */
   async function speak(text, voice, onEnd) {
     text = decodePct(text)   // 统一兜底解码，覆盖全部朗读路径与桌宠头顶气泡
+    // ① 人话化朗读：把时间/日期/金额/车次转成自然口语（开关控制，标准模式默认关）
+    try {
+      const st = useSettingsStore()
+      if (st && st.ttsHumanize) text = humanizeSpeech(text)
+    } catch { /* Pinia 未就绪时跳过，不影响朗读 */ }
     if (!text) { onEnd && onEnd(); return }
     // 朗读文本同步到桌宠头顶气泡（仅 Electron 环境有 window.electron）
     try { window.electron?.petShowBubble?.(text) } catch { /* ignore */ }

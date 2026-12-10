@@ -19,6 +19,7 @@ import { watch } from 'vue'
 import { useWakeWord } from '../composables/useWakeWord'
 import { usePageReader } from '../composables/usePageReader'
 import { wgs84ToGcj02 } from '../utils/geo'
+import { applyEventChanges } from '../utils/eventChanges'
 
 const IMGS = { idle, listening, speaking, confirm, gesture, puzzled,
   recording, thinking, welcome, reminder, navigate, located, error, goodbye, hover, dragging }
@@ -150,6 +151,24 @@ function greetSummon(){
   setTimeout(()=>{ if(currentState === 'welcome') setState('idle') }, 1800)
 }
 
+// 主进程检测到剪贴板出现新网址：桌宠主动语音提醒，把「记得先复制」的负担降到最低。
+// 正在交互（voiceBusy）时不打断——剪贴板还在，他之后说「读一下」即可。
+function onClipboardUrlDetected({ url } = {}){
+  if(!url || voiceBusy) return
+  if(document.visibilityState !== 'visible') return
+  hideMenu()
+  const tip = '检测到一个网址，说读一下，我就读给你听。'
+  showBubble('检测到一个网址，说「读一下」我就读给你听', 4500)
+  ;(async () => {
+    try {
+      setState('speaking')
+      const ttsPrefetch = doTts(tip)
+      await speakOut(tip, false, ttsPrefetch)
+    } catch (_) {}
+    finally { if(!voiceBusy) setState('idle') }
+  })()
+}
+
 function init(){
   injectStyles()
   avatar = el('avatar'); bubbleEl = el('bubble'); menuEl = el('menu')
@@ -186,6 +205,8 @@ function init(){
   window.electron?.onPetShown?.(() => greetSummon())
   // 主进程检测到点到窗口外 → 关闭右键菜单（桌宠 focusable:false，不依赖 window.blur）
   window.electron?.onPetHideMenu?.(() => hideMenu())
+  // 主进程检测到剪贴板出现新网址 → 主动提醒盲人说「读一下」（降低复制门槛）
+  window.electron?.onClipboardUrl?.((p) => onClipboardUrlDetected(p))
 
   // 统一会话：拉取当前活跃会话 id（与智能助手共用），并跟随其在助手页的切换
   ;(async () => {
@@ -1197,6 +1218,10 @@ async function doChat(text, sid){
     const j = await r.json().catch(()=>({}))
     const data = (j && j.data) || {}
     const reply = ((data.reply || data.text) || '').trim()
+    // 语音建/改/删日程：回写 IndexedDB（主窗口通过 BroadcastChannel 收到后刷新日历）
+    if (data.event_changes?.length) {
+      try { await applyEventChanges(data.event_changes) } catch (e) { log('event_changes 回写失败', e) }
+    }
     log('chat 回复:', JSON.stringify(reply), 'read_pages=', JSON.stringify(data.read_pages || []))
     return { reply, read_pages: data.read_pages || [], steps: data.steps || [], highlights: data.highlights || [] }
   }catch(e){ log('chat err', e); return '' }

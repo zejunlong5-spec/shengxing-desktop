@@ -213,10 +213,11 @@ export const getStatsOverview = () => http.get('/stats/overview')
 
 /** 跟智能助手对话。响应 data = { reply, steps, usage, session_id }
  *  lat/lon 可选：前端定位后带上，供「附近搜索 / 导航」工具使用（盲人友好，全程语音）。 */
-export const agentChat = (message, sessionId = 'default', location = null) =>
+export const agentChat = (message, sessionId = 'default', location = null, confirmGate = true) =>
   http.post('/agent/chat', {
     message,
     session_id: sessionId,
+    confirm_gate: confirmGate,
     ...(location ? { lat: location.lat, lon: location.lon } : {}),
   }, { timeout: 90000 })
 

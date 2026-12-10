@@ -16,10 +16,16 @@ export function genMsgId() {
 }
 
 function normalize(m) {
+  const role = m.role
+  const text = m.text ?? m.content ?? ''
+  // tool 原始结果、只有 tool_calls 的空 assistant 中间消息只供模型使用，
+  // 不能作为聊天气泡展示（否则会出现大段 JSON 和空气泡）。
+  if (role !== 'user' && role !== 'assistant') return null
+  if (role === 'assistant' && !String(text).trim()) return null
   return {
     id: m.id || genMsgId(),
-    role: m.role,
-    text: m.text ?? m.content ?? '',
+    role,
+    text,
     steps: m.steps || [],
   }
 }
@@ -80,7 +86,7 @@ export const useConversationsStore = defineStore('conversations', {
       try {
         const res = await getAgentMessages(id)
         if (id === this.activeId) {
-          this.messages = ((res && res.data) || []).map(normalize)
+          this.messages = ((res && res.data) || []).map(normalize).filter(Boolean)
         }
       } catch {
         if (id === this.activeId) this.messages = []

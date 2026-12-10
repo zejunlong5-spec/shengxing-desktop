@@ -1238,11 +1238,23 @@ watch(() => store.agendaVisible, async (v) => {
       }
     }
   }
-  if (!store.agendaReport) {
+  if (!selStart.value) {
     selStart.value = today.format('YYYY-MM-DD')
     selEnd.value = today.add(3, 'day').format('YYYY-MM-DD')
-    store.runAgenda({ start_date: selStart.value, end_date: selEnd.value })
   }
+})
+
+// 每次打开面板都基于最新 IndexedDB 重算，避免显示上一次的旧统计/简报
+watch(() => store.agendaVisible, (visible) => {
+  if (!visible) return
+  if (!selStart.value) {
+    selStart.value = today.format('YYYY-MM-DD')
+    selEnd.value = today.add(3, 'day').format('YYYY-MM-DD')
+  }
+  store.runAgenda({
+    start_date: selStart.value,
+    end_date: selEnd.value || selStart.value,
+  })
 })
 </script>
  

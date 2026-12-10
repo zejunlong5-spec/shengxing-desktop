@@ -7,6 +7,7 @@ import {
   createEvent as apiCreateEvent,
   updateEvent as apiUpdateEvent,
   deleteEvent as apiDeleteEvent,
+  getAllEvents as apiGetAllEvents,
   getCalendarEnrichment,
   analyzeAgenda,
   queryTrains,
@@ -37,6 +38,7 @@ function makeLocalEvent(data) {
     reminded:    false,
     created_at:  ts,
     updated_at:  ts,                            // 口子③
+    backend_id:  data.backend_id ?? null,       // 后端 SQLite 自增 id（删除/更新时用）
   }
 }
 
@@ -303,16 +305,19 @@ export const useCalendarStore = defineStore('calendar', {
       await calendarDB.putEvent(event)
       this.fetchDayEvents(this.selectedDate)
       this.fetchMonthEvents()
-      this._pushToBackend('update', event)
+      this._pushToBackend('update', { ...event, _before: cur })
       return { data: event }
     },
 
     /** 删除：先删本地，再尽力推后端 */
     async deleteEvent(id) {
+      const cur = await calendarDB.getEventById(id)
       await calendarDB.removeEvent(id)
       this.fetchDayEvents(this.selectedDate)
       this.fetchMonthEvents()
-      this._pushToBackend('delete', { id })
+      // 用 backend_id 删 SQLite；种子记录的 id 本身就是后端数字 id
+      const backendId = cur?.backend_id ?? (/^\d+$/.test(String(cur?.id ?? '')) ? cur.id : null)
+      this._pushToBackend('delete', { id, backendId, snapshot: cur })
       return { data: { id } }
     },
 
@@ -326,14 +331,64 @@ export const useCalendarStore = defineStore('calendar', {
       }
       try {
         // 本地为真相，后端只是尽力备份：同步失败静默，不弹「网络异常」打扰用户
-        if (op === 'create') await apiCreateEvent(payload, false, true)
-        else if (op === 'update') await apiUpdateEvent(payload.id, payload, false, true)
-        else if (op === 'delete') await apiDeleteEvent(payload.id, true)
+        if (op === 'create') {
+          const res = await apiCreateEvent(payload, false, true)
+          const bid = res?.data?.id
+          if (bid != null && payload.id != null) {
+            const cur = await calendarDB.getEventById(payload.id)
+            if (cur && cur.backend_id !== bid) {
+              await calendarDB.putEvent({ ...cur, backend_id: bid })
+            }
+          }
+        } else if (op === 'update') {
+          const bid = await this._resolveBackendId(payload._before || payload)
+          if (bid != null) {
+            const fields = {
+              title: payload.title,
+              description: payload.description,
+              event_date: payload.event_date,
+              event_time: payload.event_time,
+              category: payload.category,
+              reminder: payload.reminder,
+            }
+            await apiUpdateEvent(bid, fields, false, true)
+          }
+        } else if (op === 'delete') {
+          const bid = payload.backendId ?? await this._resolveBackendId(payload.snapshot)
+          if (bid != null) await apiDeleteEvent(bid, true)
+        }
         this.synced = true
       } catch (err) {
+        // 404：后端已无此记录（可能已被 agent/其他入口删掉），无需重试
+        if (err?.response?.status === 404) { this.synced = true; return }
         this.pendingSync.push({ op, payload })   // 推失败也不影响本地
         this.synced = false
       }
+    },
+
+    /** 解析某条本地事件对应的后端整数 id；老记录无 backend_id 时按内容反查并回填。 */
+    async _resolveBackendId(ev) {
+      if (!ev) return null
+      if (ev.backend_id != null) return ev.backend_id
+      if (/^\d+$/.test(String(ev.id ?? ''))) return Number(ev.id)
+      try {
+        const res = await apiGetAllEvents()
+        const rows = res?.data || []
+        const t = String(ev.event_time || '').slice(0, 5)
+        const hit = rows.find(r =>
+          r.title === ev.title &&
+          r.event_date === ev.event_date &&
+          String(r.event_time || '').slice(0, 5) === t
+        )
+        if (hit?.id != null && ev.id != null) {
+          const cur = await calendarDB.getEventById(ev.id)
+          if (cur && cur.backend_id == null) {
+            await calendarDB.putEvent({ ...cur, backend_id: hit.id })
+          }
+          return hit.id
+        }
+      } catch { /* 后端不可用/查询失败 → 当作无映射，不阻塞本地 */ }
+      return null
     },
 
     // ─── 视图导航 ────────────────────────────────────────────
@@ -508,13 +563,35 @@ export const useCalendarStore = defineStore('calendar', {
       if (!backend.online.value) { this.agendaReport = null; return }
       this.agendaLoading = true
       try {
-        const res = await analyzeAgenda({ start_date, end_date, home_city: this.homeCity })
+        // 日历唯一真相源是 IndexedDB：把区间内事件随请求传给后端，
+        // 避免后端 SQLite 残留副本（如已删除/仅 agent 写过的事件）污染统计与简报。
+        const s = start_date || dayjs().format('YYYY-MM-DD')
+        const e = end_date || s
+        let events = []
+        try {
+          events = (await calendarDB.getAllEvents())
+            .filter(ev => ev && ev.event_date >= s && ev.event_date <= e)
+        } catch (err) {
+          console.error('[store] 读取本地事件用于日程分析失败：', err)
+        }
+        const res = await analyzeAgenda({
+          start_date: s,
+          end_date: e,
+          home_city: this.homeCity,
+          events,
+        })
         this.agendaReport = res.data
       } catch {
         // 拦截器已 toast；保留上一次报告，避免面板闪空
       } finally {
         this.agendaLoading = false
       }
+    },
+
+    /** 从 IndexedDB 重新加载当前选中日/当月（agent 回写或跨窗口变更后调用） */
+    async reloadEvents() {
+      await this.fetchDayEvents(this.selectedDate)
+      await this.fetchMonthEvents()
     },
 
     // ─── [Day4 增强] 火车票查询 ───────────────────────────────
