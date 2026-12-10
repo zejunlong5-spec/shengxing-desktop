@@ -15,7 +15,7 @@ import time
 from datetime import datetime
 from typing import Optional
 
-from fastapi import APIRouter, UploadFile, File
+from fastapi import APIRouter, UploadFile, File, HTTPException
 from fastapi.responses import Response
 from pydantic import BaseModel, Field
 from loguru import logger
@@ -44,8 +44,13 @@ class SynthesizeRequest(BaseModel):
 def _ok(data: dict, message: str = "成功") -> dict:
     return {"status": "ok", "message": message, "data": data}
 
-def _fail(message: str, code: int = 400) -> dict:
-    return {"status": "error", "message": message, "data": None}
+def _fail(message: str, code: int = 400):
+    """与 response.fail 一致：抛 HTTPException，让前端拿到正确的非 2xx 状态码
+    （此前只返回 dict，FastAPI 默认 HTTP 200，语义错误且前端难以区分真失败）。"""
+    raise HTTPException(
+        status_code=code,
+        detail={"status": "error", "message": message, "data": None},
+    )
 
 
 # ── 时间解析辅助（供 LLM 路径使用） ──────────────────────────────
