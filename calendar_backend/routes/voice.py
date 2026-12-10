@@ -10,6 +10,7 @@
 前端只需一个接口、一次请求，按 action 字段展示不同 UI 即可。
 """
 
+import asyncio
 import time
 from datetime import datetime
 from typing import Optional
@@ -498,7 +499,7 @@ async def voice_asr(file: UploadFile = File(...)):
     started = time.perf_counter()
     audio_bytes = await file.read()
     try:
-        asr = recognize_audio(audio_bytes)
+        asr = await asyncio.to_thread(recognize_audio, audio_bytes)
     except Exception as e:
         logger.error(f"ASR(wake) 失败: {e}")
         record_voice_metric("wake_asr", success=False,
@@ -555,7 +556,7 @@ async def voice_recognize(file: UploadFile = File(...)):
     started = time.perf_counter()
     audio_bytes = await file.read()
     try:
-        asr = recognize_audio(audio_bytes)
+        asr = await asyncio.to_thread(recognize_audio, audio_bytes)
     except Exception as e:
         logger.error(f"ASR 失败: {e}")
         record_voice_metric("recognize", success=False,
@@ -751,7 +752,7 @@ async def voice_recognize_trip(file: UploadFile = File(...)):
     started = time.perf_counter()
     audio_bytes = await file.read()
     try:
-        asr = recognize_audio(audio_bytes)
+        asr = await asyncio.to_thread(recognize_audio, audio_bytes)
     except Exception as e:
         logger.error(f"Trip ASR 失败: {e}")
         record_voice_metric("trip", success=False,
