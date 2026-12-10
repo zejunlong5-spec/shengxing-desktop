@@ -1,0 +1,68 @@
+# =====================================================================
+# LLaMA-Factory 训练配置 v7：Qwen2.5-1.5B-Instruct + 4-bit QLoRA
+# v7 修复 v6（37.7%）的根因——训练 target 被 cutoff 切碎：
+#   诊断证据：各首工具类别的 %>1024 截断率与评测失分一一对应
+#   （navigate_to 100%→0/3、recall 93%→0/3、get_location 0%→2/3）。
+# v7 两步压缩：
+#   1. 每条 observation 截到 250 字（杀长尾）。
+#   2. prefix 再砍：去【用户长期记忆】块 + 5 条规则压到 ~130 token + tools 描述缩到 2~3 字。
+#   → prefix median 819→574，>1024 从 61% 降到 1%，target 完整落入 cutoff 1024。
+# 数据复用 v6 的 314 条（含智谱老师增量，类别已平衡）。
+# 用法（cwd = calendar_backend）：
+#   training\.venv\Scripts\llamafactory-cli train training/train_v7_qlora.yaml
+# =====================================================================
+
+### 模型
+model_name_or_path: D:/models/Qwen2.5-1.5B-Instruct
+trust_remote_code: true
+
+### 方法
+stage: sft
+do_train: true
+finetuning_type: lora
+lora_target: all
+lora_rank: 8
+lora_alpha: 16
+lora_dropout: 0.0
+quantization_bit: 4
+quantization_method: bitsandbytes
+quantization_type: nf4
+double_quantization: true
+
+### 数据集
+dataset: shengxing_toolcall_v7
+dataset_dir: training/data
+template: qwen
+cutoff_len: 1024
+overwrite_cache: true
+preprocessing_num_workers: 1
+
+### 输出（新目录，保留 v4/v5/v6 checkpoint 做对比）
+output_dir: training/saves/qwen1.5b-toolcall-v7
+logging_steps: 5
+save_steps: 8
+save_total_limit: 4
+max_steps: 100
+
+### 训练超参（8GB 显存档位）
+per_device_train_batch_size: 1
+gradient_accumulation_steps: 8
+learning_rate: 5.0e-5
+num_train_epochs: 5
+lr_scheduler_type: cosine
+warmup_steps: 8
+bf16: true
+gradient_checkpointing: true
+flash_attn: disabled
+
+### 评测
+val_size: 0.05
+eval_strategy: steps
+eval_steps: 100
+per_device_eval_batch_size: 1
+predict_with_generate: false
+
+### 杂项
+ddp_timeout: 180000000
+report_to: none
+seed: 42

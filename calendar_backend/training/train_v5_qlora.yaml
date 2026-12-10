@@ -1,0 +1,65 @@
+# =====================================================================
+# LLaMA-Factory 训练配置 v5：Qwen2.5-1.5B-Instruct + 4-bit QLoRA
+# v5 相对 v4 的改动：system 加回 5 条路由规则（被 v4 精简删掉、导致老师 92%→75%），
+#   tools 完全复用 v4 极简版，conversations（老师黄金轨迹）不变。
+#   规则压到极简措辞，prefix median ~860（v4 是 711）；cutoff 保持 1024（规则在 prefix 头部
+#   永不被截，长对话仅中间 observation 可能被截，LF 保留 target）。cutoff 1280 会吃满 8GB 显存
+#   导致速度崩到 39s/step 且随时 OOM，故不用。
+# 目标机器：RTX 5070 Laptop 8GB（Blackwell，需 PyTorch cu128）
+# 用法（cwd = calendar_backend）：
+#   training\.venv\Scripts\llamafactory-cli train training/train_v5_qlora.yaml
+# =====================================================================
+
+### 模型
+model_name_or_path: D:/models/Qwen2.5-1.5B-Instruct
+trust_remote_code: true
+
+### 方法
+stage: sft
+do_train: true
+finetuning_type: lora
+lora_target: all
+lora_rank: 8
+lora_alpha: 16
+lora_dropout: 0.0
+quantization_bit: 4
+quantization_method: bitsandbytes
+quantization_type: nf4
+double_quantization: true
+
+### 数据集
+dataset: shengxing_toolcall_v5
+dataset_dir: training/data
+template: qwen
+cutoff_len: 1024          # v5 prefix ~860；规则在 prefix 头部永不被截，LF 保留 target 截 source
+overwrite_cache: true
+preprocessing_num_workers: 4
+
+### 输出（新目录，保留 v4 checkpoint 做对比）
+output_dir: training/saves/qwen1.5b-toolcall-v5
+logging_steps: 5
+save_steps: 50
+save_total_limit: 3
+
+### 训练超参（8GB 显存档位）
+per_device_train_batch_size: 1
+gradient_accumulation_steps: 8
+learning_rate: 5.0e-5
+num_train_epochs: 5
+lr_scheduler_type: cosine
+warmup_steps: 8
+bf16: true
+gradient_checkpointing: true
+flash_attn: disabled
+
+### 评测（用验证集监控）
+val_size: 0.05
+eval_strategy: steps
+eval_steps: 100
+per_device_eval_batch_size: 1
+predict_with_generate: false
+
+### 杂项
+ddp_timeout: 180000000
+report_to: none
+seed: 42

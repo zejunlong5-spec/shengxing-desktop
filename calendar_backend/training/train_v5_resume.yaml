@@ -1,0 +1,66 @@
+# =====================================================================
+# v5 续训：从 checkpoint-50 恢复，跑到 step 100 即停（存 checkpoint-100）。
+# 原因：首轮训练在 step 96 被 Windows TDR 杀掉（无 traceback、exit -1），
+#   但 loss 已收敛到 0.72，checkpoint-50 完整。续训到 100 与 v4 评测基准
+#   （checkpoint-100）对等，且缩短 TDR 暴露窗口。
+# 用法（cwd = calendar_backend）：
+#   training\.venv\Scripts\llamafactory-cli train training/train_v5_resume.yaml
+# =====================================================================
+
+### 模型
+model_name_or_path: D:/models/Qwen2.5-1.5B-Instruct
+trust_remote_code: true
+
+### 方法
+stage: sft
+do_train: true
+finetuning_type: lora
+lora_target: all
+lora_rank: 8
+lora_alpha: 16
+lora_dropout: 0.0
+quantization_bit: 4
+quantization_method: bitsandbytes
+quantization_type: nf4
+double_quantization: true
+
+### 数据集
+dataset: shengxing_toolcall_v5
+dataset_dir: training/data
+template: qwen
+cutoff_len: 1024
+overwrite_cache: false
+preprocessing_num_workers: 4
+
+### 输出（同目录，LF 从 checkpoint-50 自动恢复）
+output_dir: training/saves/qwen1.5b-toolcall-v5
+logging_steps: 5
+save_steps: 50
+save_total_limit: 3
+
+### 续训关键
+resume_from_checkpoint: true
+max_steps: 100          # 从 50 续训，再跑 50 步到 100 即停
+
+### 训练超参（8GB 显存档位）
+per_device_train_batch_size: 1
+gradient_accumulation_steps: 8
+learning_rate: 5.0e-5
+num_train_epochs: 5
+lr_scheduler_type: cosine
+warmup_steps: 8
+bf16: true
+gradient_checkpointing: true
+flash_attn: disabled
+
+### 评测
+val_size: 0.05
+eval_strategy: steps
+eval_steps: 100
+per_device_eval_batch_size: 1
+predict_with_generate: false
+
+### 杂项
+ddp_timeout: 180000000
+report_to: none
+seed: 42

@@ -40,6 +40,24 @@ _API_KEY = os.getenv("STUDENT_API_KEY", "local")
 _REPORT = os.path.join(tempfile.gettempdir(), "student_eval_report.txt")
 
 
+def _compact_prefix():
+    """加载训练时用的精简 system + tools（与训练前缀完全一致）。
+    用环境变量 EVAL_DATASET_VER 切换 v4/v5，默认 v5（含路由规则）。"""
+    ver = os.getenv("EVAL_DATASET_VER", "v5")
+    p = Path(__file__).resolve().parent / "data" / f"shengxing_toolcall_{ver}.jsonl"
+    with open(p, encoding="utf-8") as f:
+        row = json.loads(f.readline())
+    tools = json.loads(row["tools"])
+    # 推理接口要求每个 tool 带 parameters 字段（v4 精简时去掉了），补空 schema
+    for t in tools:
+        fn = t.setdefault("function", {})
+        fn.setdefault("parameters", {"type": "object", "properties": {}})
+    return row["system"], tools
+
+
+_COMPACT_SYSTEM, _COMPACT_TOOLS = _compact_prefix()
+
+
 def first_tool_of(step_tool: str, step_args: dict) -> str | None:
     """与 run_eval 完全一致的首工具归一化逻辑。"""
     if step_tool == "create_event":
@@ -55,10 +73,11 @@ async def one(u: str) -> tuple[str | None, str | None]:
     try:
         resp = await cli.chat.completions.create(
             model=_MODEL,
-            messages=[{"role": "system", "content": SYSTEM_PROMPT},
+            messages=[{"role": "system", "content": _COMPACT_SYSTEM},
                       {"role": "user", "content": u}],
-            tools=get_tools(),
+            tools=_COMPACT_TOOLS,
             temperature=0.0,
+            max_tokens=512,
         )
     except Exception as e:
         return None, f"ERR:{e}"
@@ -83,25 +102,33 @@ async def main() -> None:
 
     t0 = time.time()
     hit, miss = 0, 0
-    lines = [f"学生模型评测  base={_BASE}  model={_MODEL}",
-             f"话术数={len(CASES)}  时间={time.strftime('%Y-%m-%d %H:%M:%S')}", ""]
-    for label, u, expected in CASES:
-        try:
-            got, detail = await asyncio.wait_for(one(u), timeout=90)
-        except asyncio.TimeoutError:
-            got, detail = None, "TIMEOUT"
-        ok = (got == expected)
-        if ok:
-            hit += 1
-        else:
-            miss += 1
-        tag = "OK " if ok else "MISS"
-        lines.append(f"[{tag}] exp={expected:14s} got={str(got):14s} | {u[:30]!r}  {detail}")
-    total = len(CASES)
-    rate = hit / total * 100 if total else 0
-    lines += ["", f"命中 {hit}/{total} = {rate:.1f}%   未命中 {miss}   耗时 {time.time()-t0:.0f}s"]
+    header = [f"学生模型评测  base={_BASE}  model={_MODEL}",
+              f"话术数={len(CASES)}  时间={time.strftime('%Y-%m-%d %H:%M:%S')}", ""]
+    lines = list(header)
+    # 增量写报告：即使中途崩溃也保留已完成的结果
     with open(_REPORT, "w", encoding="utf-8") as f:
-        f.write("\n".join(lines))
+        f.write("\n".join(header) + "\n")
+        f.flush()
+        for label, u, expected in CASES:
+            try:
+                got, detail = await asyncio.wait_for(one(u), timeout=90)
+            except asyncio.TimeoutError:
+                got, detail = None, "TIMEOUT"
+            ok = (got == expected)
+            if ok:
+                hit += 1
+            else:
+                miss += 1
+            tag = "OK " if ok else "MISS"
+            line = f"[{tag}] exp={str(expected):14s} got={str(got):14s} | {u[:30]!r}  {detail}"
+            lines.append(line)
+            f.write(line + "\n")
+            f.flush()
+        total = len(CASES)
+        rate = hit / total * 100 if total else 0
+        summary = f"命中 {hit}/{total} = {rate:.1f}%   未命中 {miss}   耗时 {time.time()-t0:.0f}s"
+        lines += ["", summary]
+        f.write("\n" + summary + "\n")
     print("\n".join(lines))
     print(f"\n报告已写入: {_REPORT}")
 

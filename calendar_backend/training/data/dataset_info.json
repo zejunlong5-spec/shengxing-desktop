@@ -25,5 +25,32 @@
       "system": "system",
       "tools": "tools"
     }
+  },
+  "shengxing_toolcall_v5": {
+    "file_name": "shengxing_toolcall_v5.jsonl",
+    "formatting": "sharegpt",
+    "columns": {
+      "messages": "conversations",
+      "system": "system",
+      "tools": "tools"
+    }
+  },
+  "shengxing_toolcall_v6": {
+    "file_name": "shengxing_toolcall_v6.jsonl",
+    "formatting": "sharegpt",
+    "columns": {
+      "messages": "conversations",
+      "system": "system",
+      "tools": "tools"
+    }
+  },
+  "shengxing_toolcall_v7": {
+    "file_name": "shengxing_toolcall_v7.jsonl",
+    "formatting": "sharegpt",
+    "columns": {
+      "messages": "conversations",
+      "system": "system",
+      "tools": "tools"
+    }
   }
 }
