@@ -16,15 +16,20 @@ import goodbye from '../assets/pet/goodbye.png'
 import hover from '../assets/pet/hover.png'
 import dragging from '../assets/pet/dragging.png'
 import { watch } from 'vue'
+import { createPinia, setActivePinia } from 'pinia'
+import { useSettingsStore } from '../stores/settings'
+import { parseModeCommand, MODE_VOICE_REPLY } from '../utils/modeVoiceCommand'
 import { useWakeWord } from '../composables/useWakeWord'
 import { usePageReader } from '../composables/usePageReader'
 import { wgs84ToGcj02 } from '../utils/geo'
-import { stripUrls, decodePct } from '../utils/text'
+import {
+  stripUrls, decodePct, stripMarkers, markersToSpeech,
+  extractUrl, wantsToRead, splitSentences,
+} from '../utils/text'
 import { applyEventChanges } from '../utils/eventChanges'
 import { matchStopPhrase, stripTrailingStopPhrase } from './stopPhrases'
-import { createPinia, setActivePinia } from 'pinia'
-import { useSettingsStore } from '../stores/settings'
 import { createBriefingScheduler, todayKey, isBriefingCommand } from './briefingScheduler'
+import { runComputerAction } from '../utils/computerAction'
 import { calendarDB } from '../db'
 
 // 桌宠是独立 renderer，没有 createApp；手动激活 Pinia 以共享同一份本地设置。
@@ -685,25 +690,9 @@ function openBookingLinks(text){
   }
   return opened
 }
-// 【】是后端 LLM 标注的关键数据：气泡显示去掉括号，朗读时 】→ 短停顿以示强调
-function stripMarkers(text){ return (text || '').replace(/[【】]/g, '') }
-function markersToSpeech(text){ return (text || '').replace(/】/g, '，').replace(/【/g, '') }
+// 文本标记、网址提取、阅读意图与分句逻辑统一来自 utils/text.js（有 Vitest 回归覆盖）。
 
 // ── 网页阅读：盲人不用念网址，从剪贴板取 ─────────────────────────
-// 从文本提取第一个 http(s) 网址（去掉尾随标点/括号）
-function extractUrl(text){
-  if(!text) return ''
-  const m = String(text).match(/https?:\/\/[^\s"'<>，。、）)\]]+/i)
-  return m ? m[0].replace(/[。，、）)\]]+$/,'') : ''
-}
-// 检测「想读网页」意图：容错，盲人说「读一下」即可；但不误伤「读一下今天安排」
-function wantsToRead(text){
-  if(!text) return false
-  const t = String(text)
-  if(/网页|页面|网址|链接|剪贴板/.test(t) && /读|念|看|朗读/.test(t)) return true
-  if(t.length <= 10 && /^(帮我|请|给我)?(读|念|朗读|看看?)/.test(t)) return true
-  return false
-}
 // 读系统剪贴板文本（主进程 IPC），失败返回空串不阻塞
 async function readClipboardTextSafe(){
   try{
@@ -919,6 +908,19 @@ async function doReadScreenPet(userText){
 
 // 对话 → 气泡 + TTS 播报（菜单快捷问答复用，跳过录音）
 async function runReply(userText){
+  // 模式切换是本地设置指令：不请求大模型、不写日程，立即确认并朗读。
+  const modeCmd = parseModeCommand(userText)
+  if (modeCmd) {
+    const target = modeCmd === 'toggle' ? (settings.isCare ? 'standard' : 'care') : modeCmd
+    settings.setMode(target)
+    const reply = MODE_VOICE_REPLY[target]
+    showBubble(reply, 0)
+    setState('speaking')
+    await speakOut(reply, false)
+    setState('confirm')
+    setTimeout(() => { setState('idle'); hideBubble() }, 800)
+    return
+  }
   setState('thinking')   // 大模型思考中
   showBubble('想一下…', 0)
   const sid = await ensureSessionId()   // 本轮固定一个会话：广播与后端请求共用同一 id，避免切换竞态岔开
@@ -942,6 +944,18 @@ async function runReply(userText){
   if(cancelRequested){ return }
   if(!result || !result.reply){ showBubble('我卡住了，稍后再试试', 2500); setState('error'); setTimeout(()=>{ if(currentState==='error') setState('idle') }, 1800); return }
   const reply = result.reply
+  // 电脑控制：先执行白名单动作，再用真实执行结果替换“我来操作”的反馈。
+  if (result.computer_action) {
+    const controlled = await runComputerAction(result.computer_action)
+    result.reply = controlled.reply
+    showBubble(controlled.reply, 0)
+    broadcastChatMsg({ role: 'assistant', text: controlled.reply, steps: [] }, sid)
+    setState('speaking')
+    await speakOut(controlled.reply, false)
+    setState('confirm')
+    setTimeout(()=>{ setState('idle'); hideBubble() }, 800)
+    return
+  }
   broadcastChatMsg({ role: 'assistant', text: reply, steps: [] }, sid)   // 回复也实时同步（助手页仅展示，不重复播报）
   // 网页阅读器：agent 标记了要读的页面 → 阅读器接管（打开页面→抓重点→朗读），不再播报 reply
   if(result.read_pages && result.read_pages.length){
@@ -1389,7 +1403,7 @@ async function doChat(text, sid){
       try { await applyEventChanges(data.event_changes) } catch (e) { log('event_changes 回写失败', e) }
     }
     log('chat 回复:', JSON.stringify(reply), 'read_pages=', JSON.stringify(data.read_pages || []))
-    return { reply, read_pages: data.read_pages || [], steps: data.steps || [], highlights: data.highlights || [] }
+    return { reply, read_pages: data.read_pages || [], steps: data.steps || [], highlights: data.highlights || [], computer_action: data.computer_action || null }
   }catch(e){ log('chat err', e); return '' }
   finally{ clearTimeout(t) }
 }
@@ -1412,34 +1426,6 @@ async function doTts(text){
 let _nvdaState = null, _nvdaProbeAt = 0
 const NVDA_CACHE_MS = 60000
 const TTS_PREFETCH_WINDOW = 3   // 流式播放时同时在后台合成的句子数
-
-// 把整段文本切成适合逐句合成的片段：句末标点强断；逗号处累积够长就断；超长硬切。
-// 中文回复常一整段只有末尾一个句号、中间全是逗号，若只按句号切就等于没切 →
-// 首句必须短，才能合成快、开口早；后续句在播放期间后台排队，气泡与开口更同步。
-function splitSentences(text){
-  if(!text) return []
-  const t = String(text).replace(/\s+/g, ' ').trim()
-  if(!t) return []
-  const END = new Set(['。','！','？','!','?','；',';','\n'])
-  const SOFT = new Set(['，',',','、'])
-  const MIN_SEG = 10   // 逗号处断句的最小长度，避免碎句
-  const MAX_SEG = 40   // 强制断句上限，兜底保证单句合成不致太慢
-  const out = []
-  let buf = ''
-  const flush = () => { const s = buf.trim(); if(s) out.push(s); buf = '' }
-  for(const ch of t){
-    buf += ch
-    if(END.has(ch)){ flush(); continue }
-    if(SOFT.has(ch) && buf.length >= MIN_SEG){ flush(); continue }
-    if(buf.length >= MAX_SEG) flush()
-  }
-  flush()
-  // 合并过短的尾部片段（<6 字）到前一句，避免单字/太短导致合成空音频或节奏碎
-  for(let i = out.length - 1; i > 0; i--){
-    if(out[i].length < 6){ out[i-1] += out[i]; out.splice(i, 1) }
-  }
-  return out.length ? out : [t]
-}
 
 // 某句合成失败时的兜底：浏览器自带语音，不阻塞整体播报（可能音色机械，但能出声）
 function _fallbackSpeak(text){

@@ -26,6 +26,8 @@
       </div>
     </div>
 
+    <div class="voice-mode-tip">🎤 也可以直接对小伴说：「切换到安心模式」或「切换到标准模式」。</div>
+
     <div class="divider">以下选项可单独微调（切换模式会重置为对应预设）</div>
 
     <div class="toggle-list">
@@ -124,6 +126,15 @@ function changeBriefingTime(time) {
 }
 .mode-name { font-size: 18px; font-weight: 600; margin-bottom: 6px; }
 .mode-desc { font-size: 13px; color: #6b7a90; line-height: 1.6; }
+.voice-mode-tip {
+  margin: 12px 0 4px;
+  padding: 10px 14px;
+  border-radius: 10px;
+  background: #ecf5ff;
+  color: #2b6cb0;
+  font-size: 14px;
+  line-height: 1.6;
+}
 .divider {
   font-size: 12px;
   color: #9aa4b2;

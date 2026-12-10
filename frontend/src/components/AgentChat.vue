@@ -2,7 +2,7 @@
   <div class="chat-page">
     <div class="chat-shell">
       <!-- 左侧：历史会话列表（新建 / 切换 / 删除，参考主流 AI 多会话侧边栏） -->
-      <aside class="sessions-panel">
+      <aside v-if="!settings.isCare" class="sessions-panel">
         <div class="panel-brand">
           <img :src="assistantAvatar" alt="" class="brand-avatar" />
           <div class="brand-text">
@@ -40,10 +40,11 @@
       <section class="chat-col">
         <div class="chat-topbar">
           <div class="chat-title">
-            <span class="chat-title-main">智能助手</span>
-            <span class="chat-title-sub">声行 · 小伴</span>
+            <span class="chat-title-main">{{ settings.isCare ? '和小伴说话' : '智能助手' }}</span>
+            <span v-if="!settings.isCare" class="chat-title-sub">声行 · 小伴</span>
           </div>
-          <div class="model-bar" v-if="llmInfo.current">
+          <el-button v-if="settings.isCare" size="large" plain @click="onNewChat">＋ 新对话</el-button>
+          <div class="model-bar" v-if="llmInfo.current && !settings.isCare">
             <span class="model-label">模型</span>
             <el-select
               :model-value="llmInfo.current"
@@ -64,7 +65,7 @@
           </div>
         </div>
 
-        <div class="hint">
+        <div v-if="!settings.isCare" class="hint">
           全程语音交互：按住 🎤 说话，或打字。我会帮你管日程、查票、规划出行，并用语音回复你。
         </div>
 
@@ -135,7 +136,7 @@
             <div class="bubble">你好，我是声行助手小伴。想查日程、订票、还是规划出行？直接说就行。</div>
           </div>
           <!-- 空状态建议：整页更充实，也帮盲人/老人快速起步 -->
-          <div v-if="!messages.length && !loading" class="suggestions">
+          <div v-if="!messages.length && !loading && !settings.quickActions" class="suggestions">
             <div class="suggestions-title">你可以试着对我说：</div>
             <div class="suggestion-chips">
               <span class="chip" @click="send('今天有什么安排')">今天有什么安排</span>
@@ -151,14 +152,23 @@
         </div>
 
         <!-- ⑦ 安心模式：常用需求大按钮（零输入，老人/视障点一下就行） -->
-        <div v-if="settings.quickActions" class="quick-actions" role="toolbar" aria-label="常用需求快捷按钮">
+        <div v-if="settings.quickActions" class="quick-actions-wrap">
+          <div class="quick-actions" role="toolbar" aria-label="常用需求快捷按钮">
+            <button
+              v-for="q in visibleQuickActions"
+              :key="q.text"
+              type="button"
+              class="qa-btn"
+              @click="q.mode ? switchMode(q.mode) : send(q.text)"
+            >{{ q.icon }} {{ q.text }}</button>
+          </div>
           <button
-            v-for="q in quickActions"
-            :key="q.text"
+            v-if="quickActions.length > 4"
             type="button"
-            class="qa-btn"
-            @click="send(q.text)"
-          >{{ q.icon }} {{ q.text }}</button>
+            class="qa-more-toggle"
+            :aria-expanded="showAllQuickActions"
+            @click="showAllQuickActions = !showAllQuickActions"
+          >{{ showAllQuickActions ? '收起 ▴' : '更多需求 ▾' }}</button>
         </div>
 
         <!-- ⑧ 出错给可点的下一步：把死胡同变成有台阶下 -->
@@ -202,6 +212,7 @@
 import { ref, computed, nextTick, onMounted, onBeforeUnmount, watch } from 'vue'
 import { ElMessage } from 'element-plus'
 import { agentChat, getLlmStatus, switchLlm, readScreen } from '@/api'
+import { runComputerAction } from '@/utils/computerAction'
 import { useSpeech } from '@/composables/useSpeech'
 import { wgs84ToGcj02 } from '@/utils/geo'
 import { extractUrls, stripUrls, replaceUrls, decodePct } from '@/utils/text'
@@ -212,6 +223,7 @@ import { useConversationsStore } from '@/stores/conversations'
 import { useCalendarStore } from '@/stores/calendar'
 import { applyEventChanges } from '@/utils/eventChanges'
 import { useSettingsStore } from '@/stores/settings'
+import { parseModeCommand, MODE_VOICE_REPLY } from '@/utils/modeVoiceCommand'
 import { useCue } from '@/composables/useCue'
 import { acknowledgeReminders } from '@/composables/useReminder'
 
@@ -229,13 +241,28 @@ const cue = useCue()
 const _fb = () => settings.auditoryFeedback   // 听觉反馈是否开启
 const lastErrorMsg = ref('')                  // 最近一次错误/没查到，供「出错给建议」展示
 // ⑦ 安心模式常用需求大按钮
-const quickActions = [
+const quickActions = computed(() => settings.isCare ? [
+  { icon: '📅', text: '今天有什么安排' },
+  { icon: '🔎', text: '查一下明天的火车票' },
+  { icon: '✈️', text: '查一下航班' },
+  { icon: '☀️', text: '明天天气怎么样' },
+  { icon: '🏠', text: '回家导航' },
+  { icon: '💊', text: '提醒我今晚八点吃药' },
+  { icon: '⏰', text: '明天早上七点叫我起床' },
+  { icon: '📖', text: '读一下屏幕上有什么' },
+  { icon: '📍', text: '我现在在哪里' },
+  { icon: '⚙️', text: '切换到标准模式', mode: 'standard' },
+] : [
   { icon: '📅', text: '今天有什么安排' },
   { icon: '☀️', text: '明天天气怎么样' },
   { icon: '🏠', text: '回家导航' },
   { icon: '💊', text: '提醒我今晚八点吃药' },
   { icon: '📖', text: '读一下屏幕上有什么' },
-]
+])
+// 默认只展示最常用的 4 个，避免整屏按钮把聊天记录挤没；其余在「更多需求」里。
+const showAllQuickActions = ref(false)
+const visibleQuickActions = computed(() =>
+  showAllQuickActions.value ? quickActions.value : quickActions.value.slice(0, 4))
 
 // ─── ② 消息可回听（安心模式默认开）：重播 / 跳读 / 暂停 ────────
 const replayIndex = ref(-1)
@@ -312,6 +339,17 @@ const calendarStore = useCalendarStore()
 const messages = computed(() => store.messages)
 const input = ref('')
 const loading = ref(false)
+// 每次打开/离开对话页都会 +1。旧请求返回时若世代不一致，只更新消息，不再自动出声，
+// 避免用户已返回首页后，迟到的 AI 回复/进度提示把「当前是首页」播报顶掉。
+let chatGeneration = 0
+function isChatCurrent(gen) {
+  return !!props.modelValue && gen === chatGeneration
+}
+function speakIfChatCurrent(gen, text, onEnd) {
+  if (!isChatCurrent(gen) || !text) return false
+  speak(text, undefined, onEnd)
+  return true
+}
 const recording = ref(false)
 const voiceBusy = ref(false)
 const listRef = ref(null)
@@ -491,10 +529,10 @@ function _clearProgress() {
   if (_progressTimer) { clearTimeout(_progressTimer); _progressTimer = null }
   // 进度提示现在走后端 speak()，回复的 speak() 会自动 stopAudio 停掉它，无需手动 cancel
 }
-function _scheduleProgress() {
+function _scheduleProgress(gen) {
   _clearProgress()
   _progressTimer = setTimeout(() => {
-    if (!loading.value) return
+    if (!loading.value || !isChatCurrent(gen)) return
     // 统一走后端 edge-tts（Cherry 音色），与 AI 回答音色一致
     speak('还在查询中，请稍等一下')
   }, 4500)
@@ -507,30 +545,31 @@ function _isScreenReadCmd(text) {
 
 // 截当前主屏 → 后端视觉模型提取关键信息 → 显示并朗读
 async function doReadScreen(content) {
+  const gen = ++chatGeneration
   input.value = ''
   store.appendUser(content)
   loading.value = true
   stopSpeak()
   pushMsg('assistant', '好的，我看一下屏幕……')
-  speak('好的，我看一下屏幕')
+  speakIfChatCurrent(gen, '好的，我看一下屏幕')
   try {
     if (!window.electron?.screenCapture) {
       pushMsg('assistant', '当前环境不支持读取屏幕。')
-      speak('当前环境不支持读取屏幕'); return
+      speakIfChatCurrent(gen, '当前环境不支持读取屏幕'); return
     }
     const cap = await window.electron.screenCapture()
     if (!cap || !cap.ok) {
       pushMsg('assistant', '截屏失败了：' + (cap?.error || '未知错误'))
-      speak('截屏失败了'); return
+      speakIfChatCurrent(gen, '截屏失败了'); return
     }
     const res = await readScreen(cap.image)
     const text = (res && res.data && res.data.text) || '没看清屏幕上有什么。'
     pushMsg('assistant', text)
-    speak(markersToSpeech(text))
+    speakIfChatCurrent(gen, markersToSpeech(text))
   } catch (e) {
     console.error('[read-screen]', e)
     pushMsg('assistant', '读取屏幕时出了点问题，你可以再说一次。')
-    speak('读取屏幕时出了点问题')
+    speakIfChatCurrent(gen, '读取屏幕时出了点问题')
   } finally {
     _clearProgress()
     loading.value = false
@@ -538,9 +577,28 @@ async function doReadScreen(content) {
   }
 }
 
+function switchMode(mode) {
+  settings.setMode(mode)
+  const reply = MODE_VOICE_REPLY[mode]
+  store.appendAssistant({ reply })
+  speak(reply)
+  if (_fb()) cue.success()
+}
+
 async function send(text) {
   const content = (text || '').trim()
   if (!content || loading.value) return
+  const gen = ++chatGeneration
+  // 「切换安心 / 标准模式」本地执行，不经过大模型，也不创建任何日程
+  const modeCmd = parseModeCommand(content)
+  if (modeCmd) {
+    input.value = ''
+    acknowledgeReminders()
+    store.appendUser(content)
+    const target = modeCmd === 'toggle' ? (settings.isCare ? 'standard' : 'care') : modeCmd
+    switchMode(target)
+    return
+  }
   // 阅读器激活时，「继续/下一段/不念了」本地处理，不走 agent
   if (pageReader.tryHandleCommand(content)) return
   // 屏幕读取：读屏幕/念一下这个页面 → 截图给视觉模型，不走 agent、不需要定位
@@ -553,39 +611,46 @@ async function send(text) {
   if (_fb()) cue.tick()
   loading.value = true
   stopSpeak()
-  instantAck()   // 立刻给听觉反馈，避免盲人等待时静默焦虑
-  _scheduleProgress()   // 等太久就播一句进度提示，避免误以为卡死
+  if (isChatCurrent(gen)) instantAck()   // 立刻给听觉反馈，避免盲人等待时静默焦虑
+  _scheduleProgress(gen)   // 等太久就播一句进度提示，避免误以为卡死
   try {
     const res = await agentChat(content, store.activeId, userLocation.value, settings.confirmGate)
     const data = res.data || {}
-    const replyTxt = data.reply || ''
+    let replyTxt = data.reply || ''
+    // 电脑控制由主进程执行固定白名单动作，再把真实结果写回对话与播报。
+    if (data.computer_action) {
+      const controlled = await runComputerAction(data.computer_action)
+      replyTxt = controlled.reply
+    }
     // agent 直接写了后端 SQLite → 回写 IndexedDB，让主日历立刻可见/可删
     if (data.event_changes?.length) {
       const evChanged = await applyEventChanges(data.event_changes)
       if (evChanged) await calendarStore.reloadEvents()
     }
     store.appendAssistant({ reply: replyTxt || '（没有回复）', steps: data.steps || [] })
-    if (_fb()) cue.arrive()
+    const chatStillOpen = isChatCurrent(gen)
+    if (chatStillOpen && _fb()) cue.arrive()
     // ⑧ 出错给建议：识别「没查到」类回复，展示可点的下一步
     lastErrorMsg.value = /没查到|查不到|没有找到|暂无|没找到|找不到|没连上/.test(replyTxt) ? 'notfound' : ''
-    // 网页朗读：agent 标记了要读的页面 → 阅读器接管（打开页面→抓重点→朗读）
+    // 网页朗读：agent 标记了要读的页面 → 阅读器接管（打开页面→抓重点→朗读）。
+    // 已离开聊天页则不自动打开阅读器，避免与首页播报冲突。
     if (data.read_pages && data.read_pages.length) {
-      pageReader.handleReadPages(data.read_pages)
+      if (chatStillOpen) pageReader.handleReadPages(data.read_pages)
     } else {
-      // 自动打开订票/导航链接（盲人无需复制）
-      const opened = openBookingLinks(data.reply || '')
+      // 自动打开订票/导航链接（盲人无需复制）；离开后只保留消息中的链接。
+      const opened = chatStillOpen ? openBookingLinks(data.reply || '') : false
       // 语音播报：去掉 URL 避免读字母；打开了页面就补一句提示
       let speakText = stripAckEcho(markersToSpeech(stripUrls(data.reply || '')))
       if (opened) speakText += '。已为你打开。'
       if (speakText.trim()) {
-        speak(speakText, undefined, _autoContinueAfterSpeak)
-      } else {
+        if (chatStillOpen) speak(speakText, undefined, _autoContinueAfterSpeak)
+      } else if (chatStillOpen) {
         _autoContinueAfterSpeak()
       }
     }
   } catch {
     store.appendError('抱歉，我这边没连上，你再说一次试试。')
-    if (_fb()) cue.fail()
+    if (isChatCurrent(gen) && _fb()) cue.fail()
     lastErrorMsg.value = 'connect'
   } finally {
     _clearProgress()
@@ -694,7 +759,8 @@ watch(() => props.modelValue, (open) => {
     }, 500)
   } else {
     try { cancelRecording() } catch { /* ignore */ }
-    stopSpeak()
+    // 不在此处 stopSpeak：v-show 常驻时，关闭瞬间停止会作废 App 的「返回首页」播报。
+    // 旧回复由 App 在 agentOpen=false 时统一停止，再按 contextVoice 播报新页面。
     recording.value = false
     voiceBusy.value = false
   }
@@ -1108,5 +1174,57 @@ onBeforeUnmount(() => {
 .replay-btn:hover { background: #ecf5ff; }
 .msg.speaking .bubble {
   box-shadow: 0 0 0 2px #67c23a, 0 2px 10px rgba(103, 194, 58, 0.25);
+}
+
+/* ── 安心模式：对话区大字、大按钮，隐藏高级信息后把空间留给消息 ── */
+body.mode-care .chat-main { height: calc(100vh - 160px); }
+body.mode-care .chat-col { padding: 14px 24px; }
+body.mode-care .chat-topbar { margin-bottom: 6px; }
+body.mode-care .chat-title-main { font-size: 28px; }
+body.mode-care .bubble { font-size: 23px; line-height: 1.75; max-width: 88%; }
+body.mode-care .msg .avatar img,
+body.mode-care .msg .avatar > span { width: 46px; height: 46px; }
+body.mode-care .msg .avatar { font-size: 20px; }
+body.mode-care .msg-list { padding: 12px 6px; }
+body.mode-care .qa-btn {
+  flex: 1 1 calc(50% - 12px);
+  min-height: 56px;
+  font-size: 20px;
+  border-radius: 14px;
+  padding: 10px 16px;
+  text-align: center;
+}
+body.mode-care .quick-actions { gap: 10px; padding: 8px 4px 4px; }
+.qa-more-toggle {
+  display: block;
+  margin: 6px auto 0;
+  border: none;
+  background: transparent;
+  color: #2b6cb0;
+  font-size: 18px;
+  font-weight: 650;
+  padding: 8px 20px;
+  min-height: 42px;
+  cursor: pointer;
+}
+.qa-more-toggle:hover { text-decoration: underline; }
+.qa-more-toggle:focus-visible { outline: 3px solid #409eff; outline-offset: 2px; border-radius: 10px; }
+body.mode-care .input-bar { gap: 12px; padding-top: 12px; }
+body.mode-care .input-bar :deep(.el-input__inner) { font-size: 22px; height: 48px; }
+body.mode-care .input-bar :deep(.el-input__wrapper) { min-height: 58px; border-radius: 14px; }
+body.mode-care .input-bar .el-button { min-height: 56px; font-size: 21px; padding: 12px 22px; }
+body.mode-care .input-bar .el-button.is-circle { width: 58px; height: 58px; padding: 0; font-size: 24px; }
+body.mode-care .replay-btn { font-size: 19px; padding: 8px 18px; min-height: 42px; }
+body.mode-care .links-toggle { font-size: 19px; min-height: 46px; }
+body.mode-care .es-title { font-size: 20px; }
+body.mode-care .es-chips .chip { font-size: 20px; padding: 10px 16px; }
+body.mode-care .steps { font-size: 18px; }
+
+@media (max-width: 700px) {
+  body.mode-care .chat-col { padding: 12px; }
+  body.mode-care .bubble { font-size: 20px; max-width: 90%; }
+  body.mode-care .qa-btn { flex-basis: 100%; font-size: 21px; }
+  body.mode-care .input-bar { flex-wrap: wrap; }
+  body.mode-care .input-bar :deep(.el-input) { flex-basis: 100%; }
 }
 </style>

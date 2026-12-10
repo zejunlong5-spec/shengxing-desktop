@@ -60,6 +60,7 @@ import { ElMessage } from 'element-plus'
 import { useCalendarStore } from '@/stores/calendar'
 import { useRecorder } from '@/composables/useRecorder'
 import { useVoicePipeline } from '@/composables/useVoicePipeline'
+import { parseModeCommand } from '@/utils/modeVoiceCommand'
 
 const store = useCalendarStore()
 // onResult：VAD 静音自动停止时，识别结果通过回调送达（手动停止仍走 stopRecording 的 Promise）
@@ -104,6 +105,12 @@ async function onClick() {
  */
 function dispatchByAction(data) {
   const { text, confidence, action, params } = data
+  // 模式切换不依赖日程结构化解析，优先转交 App.vue 本地执行，避免弹识别确认。
+  if (parseModeCommand(text)) {
+    store.setVoiceState('idle')
+    store.openAgentWithMessage(text)
+    return
+  }
   const HIGH = 0.65
   const MED = 0.40
 

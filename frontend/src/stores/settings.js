@@ -67,7 +67,7 @@ export const SETTING_LABELS = {
   confirmGate: { title: '操作二次确认', desc: '删除、修改日程或订票前，必须语音确认后才执行' },
   auditoryFeedback: { title: '操作声音反馈', desc: '点击、切换、收到回复时有提示音和语音' },
   minimalHome: { title: '极简主页', desc: '首页只留「和小伴说话」「我的日程」两个大入口' },
-  quickActions: { title: '常用需求大按钮', desc: '对话页底部一排常用需求，点一下直接发送' },
+  quickActions: { title: '常用需求大按钮', desc: '对话页底部提供查日程、查票、天气、导航、提醒、读屏等大字按钮' },
   errorSuggestions: { title: '出错给建议', desc: '没查到或出错时，给出可直接点击的下一步建议' },
   reminderRepeat: { title: '提醒重复播报', desc: '日程提醒需应答才停，没听见会每隔几分钟再响' },
 }
@@ -107,21 +107,25 @@ export const useSettingsStore = defineStore('settings', {
     },
     /** 切换模式：应用对应预设（会覆盖各独立开关）。 */
     setMode(mode) {
+      if (!['standard', 'care'].includes(mode)) return
       this.mode = mode
       const preset = mode === 'care' ? CARE_PRESET : STANDARD_PRESET
       for (const k of TOGGLE_KEYS) this[k] = preset[k]
       this._persist()
+      this._broadcast()
     },
     /** 翻转某个独立开关（mode 本身不能这样改）。 */
     toggle(key) {
       if (!TOGGLE_KEYS.includes(key)) return
       this[key] = !this[key]
       this._persist()
+      this._broadcast()
     },
     set(key, val) {
       if (!TOGGLE_KEYS.includes(key)) return
       this[key] = !!val
       this._persist()
+      this._broadcast()
     },
     /** 每日简报设置（独立于模式预设）；只接受合法字段，避免损坏 localStorage。 */
     setBriefing(patch = {}) {

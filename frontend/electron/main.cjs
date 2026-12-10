@@ -1320,7 +1320,7 @@ ipcMain.on('chat:sessions-changed', (evt) => {
 ipcMain.on('events:changed', (evt, payload) => {
   broadcastToOthers(evt.sender, 'events:changed', payload)
 })
-// 无障碍设置在主窗口 / 桌宠之间同步；发送端已更新，故只转发给其它窗口
+// 无障碍模式在主窗口 / 桌宠之间同步；发送端已更新，故只转发给其它窗口
 ipcMain.on('settings:changed', (evt, payload) => {
   broadcastToOthers(evt.sender, 'settings:changed', payload)
 })

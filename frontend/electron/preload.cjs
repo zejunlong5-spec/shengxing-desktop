@@ -125,7 +125,7 @@ contextBridge.exposeInMainWorld('electron', {
   /** 监听其它窗口的 agent 日程变更 */
   onEventsChangedIpc: (cb) => ipcRenderer.on('events:changed', (_e, payload) => cb(payload)),
 
-  // ── 无障碍设置跨窗口同步（标准 / 安心模式与每日简报）──
+  // ── 无障碍设置跨窗口同步（语音切换标准 / 安心模式）──
   settingsChanged: (settings) => ipcRenderer.send('settings:changed', settings),
   onSettingsChanged: (cb) => ipcRenderer.on('settings:changed', (_e, settings) => cb(settings)),
   settingsRequest: () => ipcRenderer.send('settings:request'),
