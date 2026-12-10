@@ -15,6 +15,7 @@ from loguru import logger
 
 from cloud_asr import AsrResult, _to_pcm
 from config import (
+    MODELS_DIR,
     WHISPER_COMPUTE_TYPE,
     WHISPER_DEVICE,
     WHISPER_HOTWORDS,
@@ -42,6 +43,19 @@ _MODEL = None
 _LOAD_LOCK = threading.Lock()
 
 
+def _resolve_model_ref() -> str:
+    """选最优可用的本地模型：medium（更准）优先，其次配置的 small。
+
+    必须目录内存在 model.bin 才算完整（避免下载中途切换导致加载失败 →
+    回退到会崩溃的大 vosk）。都不完整时返回 "small"，让 faster-whisper 走 HF 下载/缓存。
+    """
+    medium = os.path.join(MODELS_DIR, "faster-whisper-medium")
+    for cand in (medium, WHISPER_MODEL_PATH):
+        if cand and os.path.isdir(cand) and os.path.isfile(os.path.join(cand, "model.bin")):
+            return cand
+    return "small"
+
+
 def _get_model():
     """懒加载 faster-whisper 模型（进程内单例，首次识别时加载）。"""
     global _MODEL
@@ -49,8 +63,7 @@ def _get_model():
         with _LOAD_LOCK:
             if _MODEL is None:
                 from faster_whisper import WhisperModel
-                # 本地打包模型存在 → 离线直读；否则用模型名让 HF 下载/缓存（dev）
-                model_ref = WHISPER_MODEL_PATH if os.path.isdir(WHISPER_MODEL_PATH) else "small"
+                model_ref = _resolve_model_ref()
                 logger.info(
                     f"加载 faster-whisper 模型: {model_ref} "
                     f"({WHISPER_DEVICE}/{WHISPER_COMPUTE_TYPE})"
