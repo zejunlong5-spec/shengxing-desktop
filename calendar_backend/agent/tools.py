@@ -219,7 +219,10 @@ def _query_trains(args: Dict) -> str:
             "from": from_station,
             "to": to_station,
             "days": slim_days,
-        }, f"查询完成，数据来源：{result.get('method')}（live=实时12306，fallback=无cookie降级）")
+            # 明确告知模型：本工具只查票/给跳转链接，没有也不可能产生订单
+            "booking_status": "not_booked",
+            "notice": "仅查询结果与12306购票链接，未预订、未下单、未出票；用户选定后只能引导其本人打开链接登录付款。",
+        }, f"查询完成，数据来源：{result.get('method')}（live=实时12306，fallback=无cookie降级）。仅查询，未预订。")
     except Exception as e:
         logger.exception("query_trains 失败")
         return _err(f"查火车票失败：{e}")
@@ -319,7 +322,10 @@ def _query_flights(args: Dict) -> str:
             # 首个航班的航司官网页：前端识别到航司域名/飞常准会自动打开
             "page_url": _airline_page_url(slim[0]["flightno"]) if slim else (ctrip_url or ""),
             "flights": slim,
-        }, msg)
+            # 明确告知模型：本工具只查航班/给携程链接，没有也不可能产生订单
+            "booking_status": "not_booked",
+            "notice": "仅查询结果与携程购票链接，未预订、未下单、未出票；用户选定后只能引导其本人打开链接登录付款。",
+        }, msg + "。仅查询，未预订（booking_status=not_booked）")
     except Exception as e:
         logger.exception("query_flights 失败")
         return _err(f"查机票失败：{e}")

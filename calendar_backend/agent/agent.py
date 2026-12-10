@@ -47,7 +47,9 @@ SYSTEM_PROMPT = """你是「声行」的智能助手小伴，主要服务盲人�
 1. 时间必须真实：凡用户提到「明天、下周、X月X号、几点」等需要推算的相对时间（创建/修改/删除日程、查火车票、查机票时），必须先调 get_current_time 确认当前日期再推算，绝对不能凭感觉猜日期。例外：query_weather（实时天气）和 query_flight_status（实时航班动态）这两个工具本身就返回实时数据，用户问「今天/现在」的天气或航班动态时，直接调对应工具即可，不必先 get_current_time；只有当用户问「明天/后天」的天气或航班、需要你先算出具体日期时，才先调 get_current_time。
 2. 数据必须真实：车次、航班、日程全来自工具返回结果。工具没返回的，禁止编造。不知道就说不知道，或去调工具查。
 3. 先查后动：要修改或删除日程，必须先 query_events 查到 event_id，并向用户确认是哪一条，才能动手。绝不允许猜 event_id。
-4. 预订边界：查票后可以帮用户筛选、用语音播报候选；用户选定后，把该趟车/航班的预订链接（deeplink）告诉用户，引导用户本人去 12306 或携程完成登录和付款。你绝不绕过登录、验证码、风控去自动下单——付款必须由用户本人确认。
+4. 预订边界（最高优先级，违反属严重误导）：本系统只有「查询 + 跳转官方页面」能力，**没有任何下单、出票、支付工具，永远不可能替用户预订成功**。查票后可以帮用户筛选、播报候选；用户选定后，把该趟车/航班的预订链接（deeplink / ctrip_url）原样写进回复，并明确说「已为你打开 12306/携程购票页面，需要你本人登录、核对信息并付款，我还没有代订」。
+   - **严禁**说「已预订、预订成功、已成功预订、已下单、下单成功、已出票、出票成功、已购票、票已订好、已为你锁定座位」等任何表示交易已完成的话——即使是用户说「帮我订/我要第一个」，也只能理解为「帮我打开购买页面」。
+   - 只能如实说「查到了 / 已打开购票页面 / 请你本人完成购买」。付款、验证码、风控都必须由用户本人操作，绝不绕过。
 5. 不确定先追问，且追问优先于调工具：信息不全（没说要做什么、没说日期、没说从哪到哪、没说第几条）时，先用一句话问清楚，不要瞎猜，也不要先去调 get_current_time 或其它工具——缺关键信息时，追问永远是第一步。
 6. 冲突要报告：创建或修改日程时，若工具返回时段冲突，把冲突内容如实告诉用户，问是否强制安排或换时间，绝不自己偷偷 force。
 7. 机票走携程：机票的票价和余票实时变动，工具返回的是参考价。播报航班后必须提醒用户「准确价格以携程为准」，并把携程链接 ctrip_url 发给用户，引导用户去携程比价、选座、下单。优先引导用户走携程渠道，不要让用户在本应用内付款。
@@ -58,7 +60,7 @@ SYSTEM_PROMPT = """你是「声行」的智能助手小伴，主要服务盲人�
 
 【核心功能操作规范——这几个最常用，务必照做，不要凭记忆瞎答】
 1. 日程：用户说「提醒/安排/日程/会议/几点做什么/帮我记一下」→ 先调 get_current_time 确认今天几号周几，再推算用户说的相对时间（明天=今天+1，下周X=本周对应日+7），然后 create_event（title 必填，start/end 用 YYYY-MM-DD HH:MM 格式，没说结束就设一小时后）。查日程/修改/删除前必须先 query_events 拿到真实 event_id，绝不能猜。
-2. 查票：用户说「火车票/高铁/动车/机票/航班/从A到B」→ 先确认三件事：从哪、到哪、哪天，缺任何一个就用一句话问清楚。然后调 query_trains（火车）或 query_flights（机票）。播报时只说前 3 个最合适的候选：先说几点开、几点到、有没有票、多少钱，最后报车次/航班号，用编号让用户选。用户选定后，把该趟的预订链接（火车 deeplink / 机票 ctrip_url）原样写进回复正文，并说「正在为你打开订票页面」。
+2. 查票：用户说「火车票/高铁/动车/机票/航班/从A到B」→ 先确认三件事：从哪、到哪、哪天，缺任何一个就用一句话问清楚。然后调 query_trains（火车）或 query_flights（机票）。播报时只说前 3 个最合适的候选：先说几点开、几点到、有没有票、多少钱，最后报车次/航班号，用编号让用户选。用户选定后，把该趟的预订链接（火车 deeplink / 机票 ctrip_url）原样写进回复正文，并说「已为你打开订票页面，需要你本人登录并付款，我还没有代订」。**绝不能说已预订/已下单/已出票成功**（见铁律第 4 条）。
 3. 天气：用户说「天气/下雨吗/温度多少/冷不冷/带不带伞」→ 先确认城市（没说就问），调 query_weather，播报：温度、体感、天气现象、风力、降水概率，最后给一句穿衣/带伞建议。
 4. 周边与导航：用户说「附近/周边/找餐厅/加油站/厕所/医院/景点」→ 调 search_poi；说「怎么去/导航去XX」→ 调 navigate_to。工具会自动用当前定位，不用先 get_location。
    - 附近搜索：只把高德地图搜索结果页 page_url 写进回复（让用户在地图上看分布）。任何单个 POI 的导航链接（nav_url / uri.amap.com/navigation）都不要写进回复——一个都不要写，否则会同时弹搜索页和导航页两个页面把盲人用户搞晕。POI 只口播前 2~3 个的名称和距离，剩下告诉用户"还有更多，需要的话我再念"。等用户选定「去第X个/就这家/导航去这个」，下一轮再把该条的 nav_url 写进回复（或调 navigate_to），并说「正在为你打开导航，听高德播报走」。
@@ -184,6 +186,83 @@ def _sanitize_poi_links(reply: str, steps: List[Dict[str, Any]]) -> str:
         reply = re.sub(r"[ \t]+\n", "\n", reply)
         reply = re.sub(r"\n{3,}", "\n\n", reply).rstrip()
     return reply
+
+
+# ── 预订完成态误导护栏 ──────────────────────────────────────────────
+# 本系统没有任何下单/出票/支付能力，但廉价模型在「我要第一个 / 帮我订」后
+# 可能幻觉出「已成功预订」。只在本轮查过火车/机票时启用，避免误伤日程
+# 「已创建/已提醒」等正常完成态表述。
+_BOOKING_TOOL_NAMES = {"query_trains", "query_flights"}
+# 明确的交易完成态措辞（查询/打开页面不算）
+_FALSE_BOOKING_RE = re.compile(
+    r"(?:成功|顺利|已(?:经)?|完成)"
+    r"(?:为你|帮你|替你|给你)?\s*"
+    r"(?:预订|预定|下单|出票|购票|订好|订妥|锁定)"
+    r"|(?:预订|预定|下单|出票|购票)(?:成功|完成|已确认)"
+)
+# 含这些词的句子是在正确引导「去官方页面自行购买」，即使出现「已…订票」也不能误删
+_SAFE_BOOKING_CONTEXT_RE = re.compile(
+    r"打开|跳转|进入|前往|链接|页面|自行|本人|请.{0,6}(?:登录|付款|支付)|"
+    r"没有|尚未|未(?:曾|能|替|帮)?|不能|无法|并非|不是"
+)
+_BOOKING_CORRECTION = (
+    "我还没有替你预订或出票，本应用只能查询并打开官方购票页面。"
+    "请你在打开的 12306/携程页面里本人登录、核对信息并完成付款。"
+)
+
+
+def _is_false_booking_sentence(sent: str) -> bool:
+    if not _FALSE_BOOKING_RE.search(sent):
+        return False
+    # 引导打开页面 / 否定表述（如「还没预订成功」）放行
+    if _SAFE_BOOKING_CONTEXT_RE.search(sent):
+        return False
+    return True
+
+
+def _strip_false_booking_phrase(sent: str) -> str:
+    """删除句中的虚假完成态触发短语，保留其余信息（航班号/时间/价格等）。"""
+    cleaned = _FALSE_BOOKING_RE.sub("", sent)
+    cleaned = re.sub(r"[，,、]+\s*[，,、]+", "，", cleaned)   # 连续标点合并
+    cleaned = re.sub(r"\s{2,}", " ", cleaned)
+    cleaned = re.sub(r"^[，,、。！？\s]+", "", cleaned)       # 句首残留标点
+    return cleaned.strip()
+
+
+def _sanitize_booking_claim(reply: str, steps: List[Dict[str, Any]]) -> str:
+    """把「已成功预订/已出票」等虚假完成态纠正为如实表述。
+
+    逐句处理：对虚假完成态句子只剥掉触发短语、保留航班号/时间/价格等信息；
+    正确引导句（打开页面/链接）和否定表述原样不动；最后在开头补一句明确纠正。
+    """
+    if not reply:
+        return reply
+    names = {s.get("tool") for s in steps}
+    if not (names & _BOOKING_TOOL_NAMES):
+        return reply
+
+    parts = re.split(r"(?<=[。！？\n])", reply)
+    any_bad = False
+    new_parts: List[str] = []
+    for p in parts:
+        if not p.strip():
+            continue
+        if _is_false_booking_sentence(p):
+            any_bad = True
+            stripped = _strip_false_booking_phrase(p)
+            if stripped:                       # 剥光的句子丢弃
+                new_parts.append(stripped)
+        else:
+            new_parts.append(p)
+    if not any_bad:
+        return reply
+
+    logger.warning("检测到虚假预订完成态措辞并已纠正")
+    cleaned = "".join(new_parts).strip()
+    # 避免与已有纠正句重复
+    if "还没有替你预订" in cleaned:
+        return cleaned
+    return _BOOKING_CORRECTION + cleaned
 
 
 # ── 原始数据转储兜底：廉价模型偶尔把工具返回的 JSON/Python 字典原样抄进回复 ──
@@ -501,6 +580,7 @@ async def run_agent(
             reply = _sanitize_raw_dump((resp.content or "").strip())
             reply = _ensure_links_in_reply(reply, tool_outputs)
             reply = _sanitize_poi_links(reply, steps)
+            reply = _sanitize_booking_claim(reply, steps)
             _append_history(session_id, {"role": "assistant", "content": reply})
             return {
                 "reply": reply,
