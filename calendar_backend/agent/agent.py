@@ -22,6 +22,7 @@ from loguru import logger
 
 from agent.llm import chat
 from agent.tools import get_tools, execute_tool, get_tool_names, get_tool_label
+from agent import local_router
 
 # ════════════════════════════════════════════════════════════════════
 # 领域 system prompt —— 决定 agent 比通用 AI 强在哪（核心资产）
@@ -424,6 +425,8 @@ async def run_agent(
             logger.warning(f"存定位失败: {e}")
 
     history = _get_history(session_id)
+    # 本地学生只学过「单轮首轮 user -> tool」，因此仅在全新会话第一轮尝试
+    first_turn = not any(m.get("role") == "user" for m in history)
     _append_history(session_id, {"role": "user", "content": user_text})
 
     # 项5（B档）：高频无歧义指令走确定性快速通道（直调工具、跳过 LLM 省延迟）；
@@ -439,6 +442,15 @@ async def run_agent(
     read_pages: List[str] = []     # read_webpage 标记的网址 → 前端用内嵌浏览器打开并朗读
     tools = get_tools()
 
+    # 可选：本地学生给出首轮工具建议（默认关闭；任何不确定/异常返回 None 回退老师）
+    local_resp = None
+    if first_turn:
+        try:
+            local_resp = await local_router.first_tool_response(user_text)
+        except Exception as e:
+            logger.warning(f"local_router 异常，回退老师: {e}")
+            local_resp = None
+
     # 注入用户长期记忆（跨会话持久化），让模型主动用上已知的用户信息
     system = SYSTEM_PROMPT
     try:
@@ -453,15 +465,19 @@ async def run_agent(
     for round_idx in range(_MAX_TOOL_ROUNDS):
         # ── 调 LLM ──
         try:
-            resp = await chat(
-                history,
-                system=system,
-                provider=provider,
-                model=model,
-                tools=tools,
-                temperature=0.3,
-                max_tokens=800,
-            )
+            if round_idx == 0 and local_resp is not None:
+                resp = local_resp
+                local_resp = None
+            else:
+                resp = await chat(
+                    history,
+                    system=system,
+                    provider=provider,
+                    model=model,
+                    tools=tools,
+                    temperature=0.3,
+                    max_tokens=800,
+                )
         except Exception as e:
             logger.exception(f"agent 第 {round_idx} 轮 LLM 调用失败")
             return {
@@ -559,8 +575,11 @@ async def run_agent(
                 except Exception:
                     pass
             preview = result[:300] + ("..." if len(result) > 300 else "")
-            steps.append({"tool": name, "label": get_tool_label(name),
-                          "args": args, "result_preview": preview, "ok": ok})
+            step = {"tool": name, "label": get_tool_label(name),
+                    "args": args, "result_preview": preview, "ok": ok}
+            if getattr(resp, "routed_by", None):
+                step["routed_by"] = resp.routed_by
+            steps.append(step)
             _append_history(session_id, {
                 "role": "tool",
                 "tool_call_id": tc["id"],
