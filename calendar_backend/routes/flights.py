@@ -6,6 +6,7 @@
 列表里保留「去携程预订」入口跳转携程实时价。
 """
 
+import threading
 import time
 from datetime import date as _date, timedelta
 from typing import Optional
@@ -29,6 +30,8 @@ _FLIGHT_CACHE_TTL = FLIGHT_CACHE_TTL
 # 状态会变动（延误/登机口更新），TTL 短（默认 10 分钟），可在 .env 用 FLIGHT_STATUS_CACHE_TTL 覆盖
 _STATUS_CACHE: dict = {}
 _STATUS_CACHE_TTL = FLIGHT_STATUS_CACHE_TTL
+# 保护两个缓存的并发读写：get 的过期 pop、set 的容量清理遍历在并发下可能抛异常
+_CACHE_LOCK = threading.Lock()
 
 
 def _cache_key(from_code: str, to_code: str, date: str) -> str:
@@ -36,21 +39,23 @@ def _cache_key(from_code: str, to_code: str, date: str) -> str:
 
 
 def _cache_get(key: str):
-    entry = _FLIGHT_CACHE.get(key)
-    if not entry:
-        return None
-    ts, data = entry
-    if time.time() - ts > _FLIGHT_CACHE_TTL:
-        _FLIGHT_CACHE.pop(key, None)
-        return None
-    return data
+    with _CACHE_LOCK:
+        entry = _FLIGHT_CACHE.get(key)
+        if not entry:
+            return None
+        ts, data = entry
+        if time.time() - ts > _FLIGHT_CACHE_TTL:
+            _FLIGHT_CACHE.pop(key, None)
+            return None
+        return data
 
 
 def _cache_set(key: str, data) -> None:
-    _FLIGHT_CACHE[key] = (time.time(), data)
-    if len(_FLIGHT_CACHE) > 500:
-        for k in sorted(_FLIGHT_CACHE, key=lambda x: _FLIGHT_CACHE[x][0])[:250]:
-            _FLIGHT_CACHE.pop(k, None)
+    with _CACHE_LOCK:
+        _FLIGHT_CACHE[key] = (time.time(), data)
+        if len(_FLIGHT_CACHE) > 500:
+            for k in sorted(_FLIGHT_CACHE, key=lambda x: _FLIGHT_CACHE[x][0])[:250]:
+                _FLIGHT_CACHE.pop(k, None)
 
 
 @router.get("/config")
@@ -184,21 +189,23 @@ def _status_cache_key(flight_no: str, date: str, dep: str, arr: str) -> str:
 
 
 def _status_cache_get(key: str):
-    entry = _STATUS_CACHE.get(key)
-    if not entry:
-        return None
-    ts, data = entry
-    if time.time() - ts > _STATUS_CACHE_TTL:
-        _STATUS_CACHE.pop(key, None)
-        return None
-    return data
+    with _CACHE_LOCK:
+        entry = _STATUS_CACHE.get(key)
+        if not entry:
+            return None
+        ts, data = entry
+        if time.time() - ts > _STATUS_CACHE_TTL:
+            _STATUS_CACHE.pop(key, None)
+            return None
+        return data
 
 
 def _status_cache_set(key: str, data) -> None:
-    _STATUS_CACHE[key] = (time.time(), data)
-    if len(_STATUS_CACHE) > 500:
-        for k in sorted(_STATUS_CACHE, key=lambda x: _STATUS_CACHE[x][0])[:250]:
-            _STATUS_CACHE.pop(k, None)
+    with _CACHE_LOCK:
+        _STATUS_CACHE[key] = (time.time(), data)
+        if len(_STATUS_CACHE) > 500:
+            for k in sorted(_STATUS_CACHE, key=lambda x: _STATUS_CACHE[x][0])[:250]:
+                _STATUS_CACHE.pop(k, None)
 
 
 @router.get("/status")
