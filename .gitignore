@@ -58,3 +58,6 @@ calendar_backend/training/*.txt
 
 # Trae spec working artifacts (internal, not source)
 .trae/specs/
+
+# Local debugging / investigation notes (not source)
+debug-*.md
