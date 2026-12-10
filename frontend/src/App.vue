@@ -224,16 +224,18 @@ function announceToday() {
 }
 
 // ─── ③「我在哪」上下文语音（安心模式默认开，标准模式可单独开） ──
-const VIEW_LABEL = { calendar: '首页', intro: '作品介绍', chat: '智能助手对话页' }
+// 每个分支说清"在哪 + 能干什么"，避免与前缀重复造成废话
 function announceContext() {
   if (!settings.contextVoice) return
-  let txt = `当前是${VIEW_LABEL[view.value] || '首页'}`
+  let txt = ''
   if (view.value === 'calendar') {
-    txt += `，今天${dayjs().format('M月D号')}，有${todayCount.value}条日程`
+    txt = `当前是首页，今天${dayjs().format('M月D号')}，有${todayCount.value}条日程`
   } else if (view.value === 'chat') {
-    txt += '，跟我说你想办什么'
+    txt = '当前是智能助手对话页，跟我说你想办什么'
   } else if (view.value === 'intro') {
-    txt += '，这里是作品介绍'
+    txt = '当前是作品介绍页，展示作品信息、实时统计和常用快捷键说明'
+  } else {
+    txt = `当前是${VIEW_LABEL[view.value] || '首页'}`
   }
   speak(txt)
 }
