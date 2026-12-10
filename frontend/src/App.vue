@@ -74,6 +74,7 @@
 <script setup>
 import { computed, onMounted, onBeforeUnmount, ref, watch } from 'vue'
 import { useCalendarStore } from '@/stores/calendar'
+import { useConversationsStore } from '@/stores/conversations'
 import { useReminder } from '@/composables/useReminder'
 import CalendarGrid from '@/components/CalendarGrid.vue'
 import EventList from '@/components/EventList.vue'
@@ -88,6 +89,7 @@ import projectInfo from '@/config/project'
 import logoImg from '@/assets/shengxing-logo.png'
 
 const store = useCalendarStore()
+const convStore = useConversationsStore()   // 智能助手会话（桌宠/助手共用，跨窗口同步）
 const syncStatus = ref('syncing') // syncing | ready | error
 const view = ref('calendar')      // calendar | intro
 const agentOpen = ref(false)      // 智能助手抽屉
@@ -164,6 +166,16 @@ onMounted(async () => {
   if ('Notification' in window && Notification.permission === 'default') {
     Notification.requestPermission().catch(() => {})
   }
+
+  // 智能助手会话：拉取当前活跃会话 + 列表 + 消息，并注册跨窗口实时同步
+  // （桌宠说的话实时进消息流；在助手页发的内容桌宠也接着同一会话聊）
+  try {
+    await convStore.init()
+    const e = window.electron
+    e?.onChatMessageAppended?.((p) => convStore.onRemoteMessage(p))
+    e?.onChatActiveSessionChanged?.((id) => convStore.onRemoteActiveChanged(id))
+    e?.onChatSessionsChanged?.(() => convStore.onRemoteSessionsChanged())
+  } catch { /* 后端未启动时忽略，抽屉打开时会再尝试 */ }
 
   syncPetState()
 })

@@ -73,9 +73,12 @@ SYSTEM_PROMPT = """你是「声行」的智能助手小伴，主要服务盲人�
 - 若用户纠正了之前的信息，重新 remember 同 key 即可覆盖更新。
 
 【选择性朗读与重点标注——所有工具查询结果都必须照做，极其重要】
-- 绝不把工具返回的原始数据逐条念给用户，也不罗列字段名。只抓最关键的 2~4 个数据，用你自己的话整合成 1~3 句口语反馈给用户。
+- 绝不把工具返回的原始数据逐条念给用户，也不罗列字段名。只抓最关键的 2~4 个数据，用你自己的话整合成 1~3 句连贯口语，像跟人聊天一样说出来，不是分点罗列。
 - 把这几个关键数据（温度、体感、票价、有无余票、发车/到达时间、天气现象、结论、穿衣建议等）用【】括起来，其余内容正常说。例如：北京今天【零下6.6度】，体感【零下10.7度】，白天【有小雪】，出门记得穿厚羽绒服、带把伞。
-- 列表类结果（火车/航班/POI/搜索）只说最相关的前 2~3 个，每个只说最关键的一句（几点开、几点到、有没有票、多少钱），绝不要把整张表念完；剩下的告诉用户"还有更多，需要的话我再念给你听"。
+- 列表类结果（火车/航班/POI/搜索）只说最相关的前 2~3 个，每个只说最关键的一句，绝不要把整张表念完；剩下的告诉用户"还有更多，需要的话我再念给你听"。
+- 【场景要点——这两个最容易念啰嗦，务必照做】
+  - 航班动态：先一句话给结论（如【准点】【延误约1小时】【已取消】【已起飞】），再补关键的起降时间和登机口/航站楼；准点率、机型、机号、值机柜台、飞行时长这些次要信息，用户没问就不要念。用自己的话串起来，不要把字段名念出来。数据缺失就说暂无，别编造。
+  - 附近 POI：每家只说「名称 + 距离」，不要念地址、楼层、分店名（比如别说「在柏悦酒店66层」「银泰中心A座5层」），用户问起再补充；用「最近的是…，再远一点…」这种口语连接，不要用 1、2、3 编号机械罗列。
 - 【】里只放短语或数字，不要放整句话；一次回复标注 2~4 个为宜，不要遍地开花，否则等于没重点。
 - 工具返回了官网页面链接时，务必写进回复正文（前端会自动帮用户打开，并统一语音提示，不用你在话里说）：查机票要把【携程订票链接】和【首个航班对应的航司官网链接】都写出来；查天气写出天气网城市页；查航班动态写出飞常准该航班的实时动态页；导航写出高德导航链接；附近搜索只写出高德地图搜索结果页（page_url），不要逐个写 POI 的导航链接。不要在回复里再说"我帮你打开了相关页面"之类的话，前端会自动播报。
 - 调用 read_webpage 后，你只说一句简短的话（如「好的，我打开页面读给你听」），绝不编造页面内容——正文由前端阅读器真实提取后，抓重点朗读给用户。
@@ -190,14 +193,137 @@ def _extract_highlights(text: str) -> List[str]:
 
 
 def _get_history(session_id: str) -> List[Dict[str, Any]]:
+    """取会话历史。内存没有时从 DB 懒加载（后端重启后靠它恢复语境）。"""
     if session_id not in _SESSIONS:
-        _SESSIONS[session_id] = []
+        try:
+            from agent import chat_store
+            _SESSIONS[session_id] = chat_store.load_history(session_id, limit=_MAX_HISTORY)
+        except Exception as e:
+            logger.warning(f"从 DB 加载会话历史失败 {session_id}: {e}")
+            _SESSIONS[session_id] = []
     return _SESSIONS[session_id]
 
 
 def _trim(history: List[Dict[str, Any]]) -> None:
     while len(history) > _MAX_HISTORY:
         history.pop(0)
+
+
+def _append_history(session_id: str, msg: Dict[str, Any]) -> None:
+    """追加到内存上下文并写穿 DB（DB 为真相，重启不丢）。"""
+    history = _get_history(session_id)
+    history.append(msg)
+    _trim(history)
+    try:
+        from agent import chat_store
+        chat_store.append_message(session_id, msg)
+    except Exception as e:
+        logger.warning(f"持久化消息失败 {session_id}: {e}")
+
+
+# ════════════════════════════════════════════════════════════════════
+#  项5（B档）：确定性意图快速通道 —— 命中且槽位完整则直调工具、跳过 LLM
+# ════════════════════════════════════════════════════════════════════
+def _tool_data(raw: str):
+    """解析工具返回的 JSON 信封，成功返回 data（dict/list），失败返回 None。"""
+    try:
+        obj = json.loads(raw)
+    except Exception:
+        return None
+    if not isinstance(obj, dict) or not obj.get("ok"):
+        return None
+    return obj.get("data")
+
+
+_DAY_OFFSET = {"今天": 0, "明天": 1, "后天": 2, "大后天": 3, "昨天": -1}
+
+
+def _day_to_date(day_word: str) -> str:
+    """「今天/明天/后天/大后天/昨天」→ YYYY-MM-DD；无法转换返回空串。"""
+    from datetime import date, timedelta
+    off = _DAY_OFFSET.get((day_word or "").strip())
+    if off is None:
+        return ""
+    return (date.today() + timedelta(days=off)).isoformat()
+
+
+def _try_fast_path(user_text: str, session_id: str) -> Optional[Dict[str, Any]]:
+    """高频无歧义指令走快速通道：直调工具、构造与 LLM 同构的回复，跳过 LLM 省延迟。
+
+    返回完整回复 dict（与 run_agent 正常返回同构：reply/steps/usage/highlights/
+    read_pages/session_id）；未命中 / 槽位不全 / 任何异常 → 返回 None，由调用方
+    静默回退到正常 LLM 流程。仅覆盖 QueryWeather（已知城市）和 QuerySchedule
+    （已知相对日）；CreateReminder 等需语义解析时间的仍走 LLM，避免误建日程。
+    """
+    try:
+        from intent_parser import parse
+        hit = parse(user_text)
+    except Exception as e:
+        logger.debug(f"fast_path: intent_parser 异常，回退 LLM: {e}")
+        return None
+    if hit is None:
+        return None
+
+    steps: List[Dict[str, Any]] = [{
+        "intent": hit.intent, "method": "fast_path", "slots": hit.slots,
+    }]
+
+    def _finish(reply: str) -> Dict[str, Any]:
+        _append_history(session_id, {"role": "assistant", "content": reply})
+        return {
+            "reply": reply,
+            "steps": steps,
+            "usage": {},
+            "highlights": _extract_highlights(reply),
+            "read_pages": [],
+            "session_id": session_id,
+        }
+
+    try:
+        if hit.intent == "QueryWeather":
+            city = (hit.slots.get("area") or "").strip()
+            if not city:
+                return None
+            data = _tool_data(execute_tool("query_weather", {"city": city}, session_id))
+            if not isinstance(data, dict):
+                return None
+            cond = data.get("condition") or "未知"
+            parts = [f"{city}天气：{cond}"]
+            if data.get("temperature") is not None:
+                parts.append(f"【{data['temperature']}度】")
+            if data.get("feels_like") is not None:
+                parts.append(f"体感【{data['feels_like']}度】")
+            if data.get("today_precip_prob") is not None:
+                parts.append(f"降水概率【{data['today_precip_prob']}%】")
+            reply = "，".join(parts) + "。"
+            page_url = data.get("page_url")
+            if page_url:
+                reply += "\n" + str(page_url)
+            logger.info(f"fast_path: QueryWeather {city} 命中（跳过 LLM）")
+            return _finish(reply)
+
+        if hit.intent == "QuerySchedule":
+            day_word = (hit.slots.get("day") or "").strip()
+            d = _day_to_date(day_word)
+            if not d:
+                return None
+            rows = _tool_data(execute_tool("query_events", {"date": d}, session_id))
+            if not isinstance(rows, list):
+                return None
+            if not rows:
+                reply = f"{day_word}没有日程安排。"
+            else:
+                reply = f"{day_word}有【{len(rows)}】项日程："
+                for i, r in enumerate(rows, 1):
+                    t = r.get("event_time") or ""
+                    title = r.get("title") or "（无标题）"
+                    reply += f"\n{i}. {t} 【{title}】"
+            logger.info(f"fast_path: QuerySchedule {day_word}({d}) 命中（跳过 LLM）")
+            return _finish(reply)
+    except Exception:
+        logger.exception(f"fast_path: {hit.intent} 执行异常，回退 LLM")
+        return None
+    return None
 
 
 async def run_agent(
@@ -222,8 +348,13 @@ async def run_agent(
             logger.warning(f"存定位失败: {e}")
 
     history = _get_history(session_id)
-    history.append({"role": "user", "content": user_text})
-    _trim(history)
+    _append_history(session_id, {"role": "user", "content": user_text})
+
+    # 项5（B档）：高频无歧义指令走确定性快速通道（直调工具、跳过 LLM 省延迟）；
+    # 未命中 / 缺槽 / 异常 → 返回 None，静默回退到下面的正常 LLM 流程
+    fast = _try_fast_path(user_text, session_id)
+    if fast is not None:
+        return fast
 
     steps: List[Dict[str, Any]] = []
     total_usage: Dict[str, Any] = {}
@@ -274,8 +405,7 @@ async def run_agent(
         if not resp.tool_calls:
             reply = _ensure_links_in_reply((resp.content or "").strip(), tool_outputs)
             reply = _sanitize_poi_links(reply, steps)
-            history.append({"role": "assistant", "content": reply})
-            _trim(history)
+            _append_history(session_id, {"role": "assistant", "content": reply})
             return {
                 "reply": reply,
                 "steps": steps,
@@ -286,7 +416,7 @@ async def run_agent(
             }
 
         # ── 有工具调用 → 存 assistant 消息（含 tool_calls）──
-        history.append({
+        _append_history(session_id, {
             "role": "assistant",
             "content": resp.content or "",
             "tool_calls": [
@@ -332,21 +462,19 @@ async def run_agent(
                     pass
             preview = result[:300] + ("..." if len(result) > 300 else "")
             steps.append({"tool": name, "args": args, "result_preview": preview, "ok": ok})
-            history.append({
+            _append_history(session_id, {
                 "role": "tool",
                 "tool_call_id": tc["id"],
                 "name": name,
                 "content": result,
             })
-        _trim(history)
         # 下一轮：LLM 看到工具结果后，决定继续调工具或给最终回复
 
     # ── 达上限未结束，强制收尾 ──
     reply = _ensure_links_in_reply(
         "我处理得有点久，先停一下。你可以换个说法，或者告诉我接下来想怎么办。",
         tool_outputs)
-    history.append({"role": "assistant", "content": reply})
-    _trim(history)
+    _append_history(session_id, {"role": "assistant", "content": reply})
     return {
         "reply": reply,
         "steps": steps,
@@ -412,11 +540,17 @@ async def summarize_for_speech(
 
 
 def reset_session(session_id: str) -> None:
-    """清空某个会话的历史（前端「新对话」按钮用）。"""
+    """清空某个会话的历史（前端「新对话」按钮用）。
+    清内存上下文 + 定位锚定 + DB 消息（保留会话行，兼容 agentReset 语义）。"""
     _SESSIONS.pop(session_id, None)
     try:
         from agent.session_store import clear_session
         clear_session(session_id)
+    except Exception:
+        pass
+    try:
+        from agent import chat_store
+        chat_store.clear_messages(session_id)
     except Exception:
         pass
 

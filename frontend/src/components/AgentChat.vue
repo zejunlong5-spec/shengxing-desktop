@@ -3,11 +3,40 @@
     :model-value="modelValue"
     title="智能助手"
     direction="rtl"
-    size="440px"
+    size="520px"
     :close-on-click-modal="false"
     @update:model-value="(v) => $emit('update:modelValue', v)"
   >
-    <div class="chat-wrap">
+    <div class="chat-root">
+      <!-- 左侧：历史会话列表（新建 / 切换 / 删除，参考主流 AI 多会话侧边栏） -->
+      <div class="sessions-panel">
+        <el-button size="small" type="primary" class="new-btn" @click="onNewChat">＋ 新对话</el-button>
+        <div class="sessions-list">
+          <div
+            v-for="s in store.sessions"
+            :key="s.id"
+            class="session-item"
+            :class="{ active: s.id === store.activeId }"
+            @click="onSwitch(s.id)"
+          >
+            <span class="session-title" :title="s.title">{{ s.title }}</span>
+            <el-popconfirm
+              title="删除这个对话？"
+              confirm-button-text="删除"
+              cancel-button-text="取消"
+              width="180"
+              @confirm.stop.prevent="onDelete(s.id)"
+            >
+              <template #reference>
+                <span class="session-del" @click.stop>✕</span>
+              </template>
+            </el-popconfirm>
+          </div>
+          <div v-if="!store.sessions.length" class="sessions-empty">暂无历史对话</div>
+        </div>
+      </div>
+
+      <div class="chat-wrap">
       <div class="hint">
         全程语音交互：按住 🎤 说话，或打字。我会帮你管日程、查票、规划出行，并用语音回复你。
       </div>
@@ -56,6 +85,10 @@
             <div class="text" v-html="linkify(m.text)"></div>
           </div>
         </div>
+        <div v-if="!messages.length && !loading" class="msg assistant welcome-msg">
+          <div class="avatar"><img :src="assistantAvatar" alt="助手" /></div>
+          <div class="bubble">你好，我是声行助手小伴。想查日程、订票、还是规划出行？直接说就行。</div>
+        </div>
         <div v-if="loading" class="msg assistant">
           <div class="avatar"><img :src="assistantAvatar" alt="助手" /></div>
           <div class="bubble"><span class="typing">思考中…</span></div>
@@ -82,20 +115,21 @@
         <el-button type="primary" :loading="loading" :disabled="!input.trim()" @click="sendText">
           发送
         </el-button>
-        <el-button text @click="newChat" :disabled="loading">新对话</el-button>
+      </div>
       </div>
     </div>
   </el-drawer>
 </template>
 
 <script setup>
-import { ref, nextTick, onMounted, onBeforeUnmount, watch } from 'vue'
+import { ref, computed, nextTick, onMounted, onBeforeUnmount, watch } from 'vue'
 import { ElMessage } from 'element-plus'
-import { agentChat, agentReset, getLlmStatus, switchLlm } from '@/api'
+import { agentChat, getLlmStatus, switchLlm } from '@/api'
 import { useSpeech } from '@/composables/useSpeech'
 import { usePageReader } from '@/composables/usePageReader'
 import { useRecorder } from '@/composables/useRecorder'
 import assistantAvatar from '@/assets/assistant-avatar.png'
+import { useConversationsStore } from '@/stores/conversations'
 
 const props = defineProps({
   modelValue: Boolean,
@@ -127,7 +161,8 @@ function _autoContinueAfterSpeak() {
   }, 450)
 }
 
-const messages = ref([])
+const store = useConversationsStore()
+const messages = computed(() => store.messages)
 const input = ref('')
 const loading = ref(false)
 const recording = ref(false)
@@ -210,16 +245,6 @@ async function ensureLocation() {
   })
 }
 
-const SESSION_KEY = 'agent_session_id'
-function getSessionId() {
-  let id = localStorage.getItem(SESSION_KEY)
-  if (!id) {
-    id = 'sess_' + Date.now()
-    localStorage.setItem(SESSION_KEY, id)
-  }
-  return id
-}
-
 function scrollBottom() {
   nextTick(() => {
     const el = listRef.value
@@ -227,8 +252,9 @@ function scrollBottom() {
   })
 }
 
+// 仅本地显示、不广播也不入库（网页阅读器的状态/进度提示用）
 function pushMsg(role, text, steps = []) {
-  messages.value.push({ id: Date.now() + Math.random(), role, text, steps })
+  store.appendLocalOnly(role, text, steps)
   scrollBottom()
 }
 
@@ -258,6 +284,12 @@ function openBookingLinks(text) {
 function stripUrls(text) {
   return (text || '').replace(/https?:\/\/[^\s，。、）)\]]+/g, '')
 }
+// 解码文本中残留的 URL 百分号编码（如 12306 的「武汉%2CWHN」），
+// 仅当存在 %XX 模式且解码成功时替换，避免误伤「优惠5%」等正常百分号。
+function decodePct(text) {
+  if (typeof text !== 'string' || !/%[0-9A-Fa-f]{2}/.test(text)) return text
+  try { return decodeURIComponent(text) } catch { return text }
+}
 function escapeHtml(s) {
   return String(s).replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]))
 }
@@ -266,6 +298,7 @@ function highlightMarkers(text) {
   return text.replace(/【([^】]+)】/g, '<mark class="hl">$1</mark>')
 }
 function linkify(text) {
+  text = decodePct(text)   // 气泡展示前解码百分号编码，避免界面显示「武汉%2CWHN」
   return highlightMarkers(escapeHtml(text)).replace(/(https?:\/\/[^\s，。、）)\]]+)/g, '<a href="$1" target="_blank" rel="noopener" class="bubble-link">$1</a>')
 }
 // 朗读用：】→ 短停顿（逗号）、去掉【，让关键数据念完自然停顿一下以示强调
@@ -315,16 +348,17 @@ async function send(text) {
   // 阅读器激活时，「继续/下一段/不念了」本地处理，不走 agent
   if (pageReader.tryHandleCommand(content)) return
   await ensureLocation()   // 导航/附近搜索需要新鲜定位；已有 2 分钟内定位则立即返回不卡
+  if (!store.activeId) { try { await store.init() } catch { /* 后端未就绪，忽略 */ } }
   input.value = ''
-  pushMsg('user', content)
+  store.appendUser(content)
   loading.value = true
   stopSpeak()
   instantAck()   // 立刻给听觉反馈，避免盲人等待时静默焦虑
   _scheduleProgress()   // 等太久就播一句进度提示，避免误以为卡死
   try {
-    const res = await agentChat(content, getSessionId(), userLocation.value)
+    const res = await agentChat(content, store.activeId, userLocation.value)
     const data = res.data || {}
-    pushMsg('assistant', data.reply || '（没有回复）', data.steps || [])
+    store.appendAssistant({ reply: data.reply || '（没有回复）', steps: data.steps || [] })
     // 网页朗读：agent 标记了要读的页面 → 阅读器接管（打开页面→抓重点→朗读）
     if (data.read_pages && data.read_pages.length) {
       pageReader.handleReadPages(data.read_pages)
@@ -341,7 +375,7 @@ async function send(text) {
       }
     }
   } catch {
-    pushMsg('assistant', '抱歉，我这边没连上，你再说一次试试。')
+    store.appendError('抱歉，我这边没连上，你再说一次试试。')
   } finally {
     _clearProgress()
     loading.value = false
@@ -381,15 +415,21 @@ async function toggleMic() {
   }
 }
 
-async function newChat() {
-  try {
-    await agentReset(getSessionId())
-  } catch { /* ignore */ }
-  localStorage.removeItem(SESSION_KEY)
-  messages.value = []
+async function onNewChat() {
   stopSpeak()
-  pushMsg('assistant', '好的，我们开始新的对话。你想办什么事？')
+  try { await store.newSession() } catch { /* ignore */ }
+  // 新会话空状态会显示欢迎气泡；给盲人一句语音问候
   speak('好的，我们开始新的对话。你想办什么事？')
+}
+
+async function onSwitch(id) {
+  if (loading.value || id === store.activeId) return
+  stopSpeak()
+  try { await store.switchSession(id) } catch { /* ignore */ }
+}
+
+async function onDelete(id) {
+  try { await store.deleteSession(id) } catch { /* ignore */ }
 }
 
 function modelLabel(name) {
@@ -449,13 +489,15 @@ watch(() => props.modelValue, (open) => {
   }
 })
 
-onMounted(() => {
+onMounted(async () => {
   tryLocate()   // 尝试获取定位（供附近搜索/导航，不阻塞）
   refreshLlmStatus()
-  if (messages.value.length === 0) {
-    pushMsg('assistant', '你好，我是声行助手小伴。想查日程、订票、还是规划出行？直接说就行。')
-  }
+  // App 已初始化会话；这里兜底（抽屉可能在 App init 完成前挂载）
+  try { await store.init() } catch { /* 后端未启动时忽略 */ }
 })
+
+// 切换会话 / 远程追加消息 → 自动滚到底（含桌宠实时同步过来的消息）
+watch(() => [store.activeId, store.messages.length], () => scrollBottom())
 
 onBeforeUnmount(() => {
   try { cancelRecording() } catch { /* ignore */ }   // 释放麦克风，避免卸载后 MediaRecorder 占麦
@@ -466,10 +508,71 @@ onBeforeUnmount(() => {
 </script>
 
 <style scoped>
+.chat-root {
+  display: flex;
+  height: 100%;
+}
+/* 左侧历史会话面板（参考主流 AI 助手的多会话侧边栏） */
+.sessions-panel {
+  width: 140px;
+  flex-shrink: 0;
+  border-right: 1px solid #eef1f5;
+  display: flex;
+  flex-direction: column;
+  padding: 8px 6px;
+  gap: 8px;
+}
+.new-btn { width: 100%; }
+.sessions-list {
+  flex: 1;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.session-item {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 4px;
+  padding: 7px 8px;
+  border-radius: 6px;
+  cursor: pointer;
+  font-size: 12px;
+  color: #4a5160;
+  line-height: 1.4;
+}
+.session-item:hover { background: #f2f5f9; }
+.session-item.active { background: #e8f1ff; color: #1f6feb; font-weight: 600; }
+.session-title {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.session-del {
+  opacity: 0;
+  font-size: 12px;
+  color: #c0c4cc;
+  padding: 0 2px;
+  transition: opacity .15s;
+}
+.session-item:hover .session-del { opacity: 1; }
+.session-del:hover { color: #f56c6c; }
+.sessions-empty {
+  font-size: 11px;
+  color: #b0b6c0;
+  text-align: center;
+  padding: 16px 4px;
+}
 .chat-wrap {
   display: flex;
   flex-direction: column;
+  flex: 1;
+  min-width: 0;
   height: 100%;
+  padding: 0 8px;
 }
 .hint {
   font-size: 12px;

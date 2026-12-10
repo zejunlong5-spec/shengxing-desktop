@@ -76,6 +76,29 @@ CREATE TABLE IF NOT EXISTS user_memory (
 );
 CREATE INDEX IF NOT EXISTS idx_memory_user ON user_memory(user_id, category);
 CREATE UNIQUE INDEX IF NOT EXISTS idx_memory_uniq ON user_memory(user_id, category, key);
+
+-- 智能助手会话历史持久化（跨重启不丢，桌宠/助手共用同一 session_id）
+CREATE TABLE IF NOT EXISTS chat_sessions (
+    id              TEXT PRIMARY KEY,                         -- session_id（前端/后端生成）
+    title           TEXT NOT NULL DEFAULT '新对话',
+    created_at      TEXT DEFAULT (datetime('now','localtime')),
+    updated_at      TEXT DEFAULT (datetime('now','localtime')),
+    last_message_at TEXT                                       -- 最近一条消息时间，列表排序用
+);
+CREATE INDEX IF NOT EXISTS idx_chat_sessions_time
+    ON chat_sessions(last_message_at, updated_at);
+
+CREATE TABLE IF NOT EXISTS chat_messages (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    session_id  TEXT NOT NULL,
+    role        TEXT NOT NULL,                                 -- user | assistant | tool
+    content     TEXT NOT NULL DEFAULT '',
+    meta        TEXT NOT NULL DEFAULT '{}',                    -- JSON：tool_calls/tool_call_id/name/steps 等额外字段
+    created_at  TEXT DEFAULT (datetime('now','localtime')),
+    FOREIGN KEY (session_id) REFERENCES chat_sessions(id) ON DELETE CASCADE
+);
+CREATE INDEX IF NOT EXISTS idx_chat_messages_session
+    ON chat_messages(session_id, id);
 """
 
 def init_db():

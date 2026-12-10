@@ -134,6 +134,14 @@ export const synthesizeSpeech = (text, voice) =>
   })
 
 /**
+ * 尝试让 NVDA 屏幕阅读器朗读（盲人用户优先用熟悉的 NVDA 语音）。
+ * 返回 { status, message, data:{ spoken, nvda_available } }；
+ * data.spoken=true 表示已由 NVDA 接管，前端无需再播自有 TTS。
+ */
+export const tryNvdaSpeak = (text) =>
+  http.post('/voice/nvda-speak', { text })
+
+/**
  * 行程语音专用识别（Day5）。
  * 使用独立的 /recognize-trip 端点，返回扁平 trip 格式。
  * 响应 data：{ action, from_station, to_station, from_city, to_city, date, time, period, speech, method }
@@ -215,6 +223,27 @@ export const agentChat = (message, sessionId = 'default', location = null) =>
 /** 清空某个会话的对话历史 */
 export const agentReset = (sessionId = 'default') =>
   http.post('/agent/reset', { session_id: sessionId })
+
+// ---- 智能助手会话历史（持久化，桌宠/助手共用同一 session_id）----
+
+/** 历史会话列表（按最近消息倒序）。data = [{id,title,created_at,updated_at,last_message_at}] */
+export const listAgentSessions = () => http.get('/agent/sessions')
+
+/** 取某会话全部消息（时间正序）。data = [{id,role,text,created_at,...meta}] */
+export const getAgentMessages = (sessionId) =>
+  http.get(`/agent/sessions/${encodeURIComponent(sessionId)}/messages`)
+
+/** 新建空会话。data = {id,title,created_at,...} */
+export const createAgentSession = (title) =>
+  http.post('/agent/sessions', { title: title || '新对话' })
+
+/** 删除会话及其全部消息 */
+export const deleteAgentSession = (sessionId) =>
+  http.delete(`/agent/sessions/${encodeURIComponent(sessionId)}`)
+
+/** 重命名会话 */
+export const renameAgentSession = (sessionId, title) =>
+  http.patch(`/agent/sessions/${encodeURIComponent(sessionId)}`, { title })
 
 /** 把阅读器提取的网页正文提炼成 2~4 个口语要点（关键数据用【】标注），供朗读。 */
 export const summarizePage = (text, exclude = '') =>

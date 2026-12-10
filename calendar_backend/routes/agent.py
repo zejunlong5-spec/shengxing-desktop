@@ -6,6 +6,7 @@ from typing import Optional
 from response import ok
 from agent.agent import run_agent, reset_session, summarize_for_speech
 from agent.tools import get_tools
+from agent import chat_store
 
 router = APIRouter(prefix="/api/agent", tags=["智能助手"])
 
@@ -43,6 +44,51 @@ def agent_reset(body: ResetReq):
 def agent_tools():
     """返回当前 agent 可用的工具名列表（前端展示能力用）。"""
     return ok([t["function"]["name"] for t in get_tools()])
+
+
+# ── 会话历史管理（持久化在 SQLite，桌宠/助手共用同一 session_id）──────────
+
+class NewSessionReq(BaseModel):
+    title: Optional[str] = Field("新对话", max_length=50)
+    session_id: Optional[str] = Field(None, max_length=64)
+
+
+class RenameSessionReq(BaseModel):
+    title: str = Field(..., min_length=1, max_length=50)
+
+
+@router.get("/sessions")
+def list_sessions():
+    """历史会话列表（按最近消息倒序）。"""
+    return ok(chat_store.list_sessions())
+
+
+@router.get("/sessions/{session_id}/messages")
+def get_session_messages(session_id: str):
+    """取某个会话的全部消息（按时间正序）。"""
+    return ok(chat_store.get_messages(session_id))
+
+
+@router.post("/sessions")
+def create_session(body: NewSessionReq):
+    """新建一个空会话，返回会话元信息。"""
+    sid = chat_store.create_session(body.session_id, body.title)
+    return ok(chat_store.get_session(sid))
+
+
+@router.delete("/sessions/{session_id}")
+def delete_session(session_id: str):
+    """删除会话及其全部消息，同时清后端内存上下文与定位锚定。"""
+    reset_session(session_id)          # 清内存 _SESSIONS + session_store 定位
+    chat_store.delete_session(session_id)
+    return ok(msg=f"会话 {session_id} 已删除")
+
+
+@router.patch("/sessions/{session_id}")
+def rename_session(session_id: str, body: RenameSessionReq):
+    """重命名会话。"""
+    chat_store.rename_session(session_id, body.title)
+    return ok(chat_store.get_session(session_id))
 
 
 class SummarizePageReq(BaseModel):
