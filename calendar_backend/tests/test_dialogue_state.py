@@ -93,6 +93,49 @@ def test_schedule_create_partial_answer_keeps_asking():
     assert "时间" in a.reply
 
 
+def test_schedule_period_without_clock_still_asks_for_time():
+    """I-3：明天下午只是时段，不能当成具体时间导致提前结束追问。"""
+    sid = "i3_period"
+    ds.clear(sid)
+    _run(sid, "帮我加个会")
+    a = _run(sid, "明天下午")
+    assert a.reply is not None
+    assert "时间" in a.reply
+    snap = ds.get_state(sid)
+    assert snap["slots"]["date"] == "明天"
+    assert snap["slots"]["period"] == "下午"
+    assert "time" not in snap["slots"]
+    assert snap["pending_missing"] == ["time"]
+
+    a = _run(sid, "三点")
+    assert a.reply is None
+    assert a.rewritten is True
+    assert a.text == "明天15:00加个会。"
+    snap = ds.get_state(sid)
+    assert snap["slots"]["title"] == "会"
+    assert snap["slots"]["time"] == "15:00"
+    assert snap["pending_missing"] == []
+
+
+def test_schedule_chinese_clock_half_past_inherits_period():
+    sid = "i3_half"
+    ds.clear(sid)
+    _run(sid, "帮我加个会")
+    _run(sid, "明天晚上")
+    a = _run(sid, "九点半")
+    assert a.text == "明天21:30加个会。"
+
+
+def test_schedule_clock_before_period_is_normalized_later():
+    sid = "i3_reverse"
+    ds.clear(sid)
+    _run(sid, "帮我加个会")
+    a = _run(sid, "三点")  # 仍缺日期，time 先按 03:00 暂存
+    assert a.reply is not None and "日期" in a.reply
+    a = _run(sid, "明天下午")
+    assert a.text == "明天15:00加个会。"
+
+
 # ── AC-3 序号指代 ──────────────────────────────────────────────────
 
 def _setup_results(sid):

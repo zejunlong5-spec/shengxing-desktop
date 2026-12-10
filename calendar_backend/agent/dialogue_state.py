@@ -345,6 +345,31 @@ def apply_context(user_text: str, session_id: str) -> ContextAction:
     if st.pending_missing and st.pending_task == TASK_SCHEDULE_CREATE:
         got = _extract_schedule_create_slots(original)
         if got:
+            # 轮次只补充钟点时，继承上一轮的下午/上午等时段；若本轮明确说了
+            # 新时段，_extract 返回的 period 已覆盖旧值。
+            if "time" in got and "period" not in got and st.slots.get("period"):
+                period = st.slots["period"]
+                hour, minute = got["time"].split(":", 1)
+                hh = int(hour)
+                if period in ("下午", "傍晚", "晚上") and hh < 12:
+                    hh += 12
+                elif period == "中午" and hh < 11:
+                    hh += 12
+                elif period in ("凌晨", "早上", "早晨", "上午") and hh == 12:
+                    hh = 0
+                got["time"] = f"{hh:02d}:{minute}"
+            # 若先补了钟点、下一轮才补时段，也要把已存的小时换算成 24h。
+            if "time" not in got and "period" in got and st.slots.get("time"):
+                hour, minute = st.slots["time"].split(":", 1)
+                hh = int(hour)
+                period = got["period"]
+                if period in ("下午", "傍晚", "晚上") and hh < 12:
+                    hh += 12
+                elif period == "中午" and hh < 11:
+                    hh += 12
+                elif period in ("凌晨", "早上", "早晨", "上午") and hh == 12:
+                    hh = 0
+                st.slots["time"] = f"{hh:02d}:{minute}"
             st.slots.update(got)
             missing = _schedule_create_missing(st.slots)
             if missing:
@@ -392,16 +417,58 @@ def _extract_schedule_create_slots(text: str) -> Dict[str, str]:
         m3 = re.search(r"(\d{4}-\d{1,2}-\d{1,2}|\d{1,2}月\d{1,2}[日号])", text)
         if m3:
             slots["date"] = m3.group(1)
-    # 时间
-    m4 = re.search(r"(\d{1,2})\s*[:：点]\s*(\d{0,2})", text)
+    # 时段只表示大致区间，不能替代具体钟点（否则「明天下午」会被误判为时间已齐）。
+    period = ""
+    for kw in ("凌晨", "早上", "早晨", "上午", "中午", "下午", "傍晚", "晚上"):
+        if kw in text:
+            period = kw
+            slots["period"] = kw
+            break
+
+    # 中文钟点：「三点」「九点半」「下午三点十五分」。
+    cn_digits = {"零": 0, "一": 1, "二": 2, "两": 2, "三": 3, "四": 4,
+                 "五": 5, "六": 6, "七": 7, "八": 8, "九": 9}
+
+    def cn_num(value: str):
+        if value.isdigit():
+            return int(value)
+        if value == "十":
+            return 10
+        if "十" in value:
+            left, _, right = value.partition("十")
+            tens = cn_digits.get(left, 1) if left else 1
+            ones = cn_digits.get(right, 0) if right else 0
+            return tens * 10 + ones
+        return cn_digits.get(value)
+
+    clock = re.search(
+        r"([0-9一二两三四五六七八九十]{1,3})\s*(?:点|时)"
+        r"\s*(半|[0-9一二两三四五六七八九十]{1,3}\s*分?)?",
+        text,
+    )
+    m4 = re.search(r"(\d{1,2})\s*[:：]\s*(\d{1,2})", text)
     if m4:
-        hh, mm = m4.group(1), m4.group(2) or "00"
-        slots["time"] = f"{int(hh):02d}:{int(mm):02d}"
+        hh, mm = int(m4.group(1)), int(m4.group(2))
+    elif clock:
+        hh = cn_num(clock.group(1))
+        minute_text = (clock.group(2) or "").strip()
+        if minute_text == "半":
+            mm = 30
+        else:
+            mm = cn_num(minute_text.replace("分", "").strip()) if minute_text else 0
+        if hh is None or mm is None:
+            hh = mm = None
     else:
-        for kw in ("早上", "上午", "中午", "下午", "傍晚", "晚上"):
-            if kw in text:
-                slots["time"] = kw
-                break
+        hh = mm = None
+
+    if hh is not None and mm is not None and 0 <= hh <= 23 and 0 <= mm <= 59:
+        if period in ("下午", "傍晚", "晚上") and hh < 12:
+            hh += 12
+        elif period == "中午" and hh < 11:
+            hh += 12
+        elif period in ("凌晨", "早上", "早晨", "上午") and hh == 12:
+            hh = 0
+        slots["time"] = f"{hh:02d}:{mm:02d}"
     return slots
 
 
@@ -423,18 +490,11 @@ def _ask_missing(missing: List[str]) -> str:
 
 
 def _rewrite_schedule_create(slots: Dict[str, str]) -> str:
-    parts = ["帮我加个日程"]
-    title = slots.get("title")
-    if title:
-        parts = [f"帮我加个「{title}」的日程"]
-    extras = []
-    if slots.get("date"):
-        extras.append(slots["date"])
-    if slots.get("time"):
-        extras.append(slots["time"])
-    if extras:
-        parts.append("，时间是" + " ".join(extras))
-    return "".join(parts) + "。"
+    # 使用「明天15:00加个会」的自然语序；不要在标题后追加“日程/时间是”，
+    # 否则确定性槽位解析会把这些连接词误并入 title。
+    when = (slots.get("date") or "") + (slots.get("time") or "")
+    title = (slots.get("title") or "日程").strip()
+    return f"{when}加个{title}。"
 
 
 def _rewrite_index_ref(target: Dict, action: str, original: str) -> str:

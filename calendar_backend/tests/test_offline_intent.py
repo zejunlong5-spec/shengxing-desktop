@@ -103,6 +103,30 @@ def test_missing_slots_asks_and_never_creates(box):
     assert not any(c[0] == "create_event" for c in box.calls)
 
 
+def test_period_then_clock_keeps_title_and_zero_create_before_confirmation(box):
+    """I-3：帮我加个会 → 明天下午 → 三点；齐槽前零 create，确认后才写入。"""
+    sid = _sid()
+    res1 = A.asyncio.run(A.run_agent("帮我加个会", sid))
+    assert "日期" in res1["reply"] and "时间" in res1["reply"]
+    assert box.events == []
+
+    res2 = A.asyncio.run(A.run_agent("明天下午", sid))
+    assert "时间" in res2["reply"]
+    assert box.events == []
+
+    res3 = A.asyncio.run(A.run_agent("三点", sid))
+    assert "确认" in res3["reply"]
+    assert box.events == []
+    assert not any(c[0] == "create_event" for c in box.calls)
+
+    A.asyncio.run(A.run_agent("确认", sid))
+    assert len(box.events) == 1
+    ev = box.events[0]
+    assert ev["title"] == "会"
+    assert ev["event_time"] == "15:00"
+    assert ev["event_date"]
+
+
 def test_unrecognized_gives_explicit_failure(box):
     sid = _sid()
     res = A.asyncio.run(A.run_agent("给我讲个关于宇宙边界的冷知识", sid))
