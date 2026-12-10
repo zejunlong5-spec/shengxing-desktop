@@ -62,6 +62,7 @@ let inRecording = false  // 正在录音
 let stopRecordingFn = null
 let cancelRequested = false   // 录音/思考/播报中再点一下 = 取消本轮，回到待机（不识别、不重听）
 let mediaRecorder = null, audioChunks = []
+let lastStopPhrase = null   // 本轮录音是否被「结束短语」提前终止（命中的短语），用于日志与最终文本清洗
 // 项3：ASR 置信度低于此值 → 反问「你说的是『XX』吗？」再确认
 // （whisper 置信度 = exp(avg_logprob)，干净音频通常 0.7+；调低可减少误触发反问）
 const ASR_CONFIRM_THRESHOLD = 0.5
@@ -242,6 +243,7 @@ const MENU_ITEMS = [
   { label:'帮我订火车票/机票', action:'ticket', state:'navigate' },
   { label:'给我讲个笑话',    action:'joke',    state:'welcome' },
   { label:'读取屏幕信息',    action:'read-screen', state:'thinking' },
+  { label:'朗读剪贴板网址',  action:'read-clipboard', state:'thinking' },
   { sep:true },
   { label:'快速记一句话',    action:'note',    state:'recording' },
   { label:'打开声行主界面',  action:'open-main', state:'gesture' },
@@ -297,6 +299,7 @@ function onMenuAction(action, state){
   if(action === 'ticket'){ answerQuestion('帮我订一张火车票'); return }
   if(action === 'joke'){ answerQuestion('给我讲个笑话吧'); return }
   if(action === 'read-screen'){ answerReadScreen(); return }
+  if(action === 'read-clipboard'){ answerReadClipboard(); return }
   if(action === 'note'){ pendingPrefix = '帮我记一下：'; startVoiceFlow(); return }
   window.electron?.petOpenMain?.()
 }
@@ -507,6 +510,40 @@ function isExitPhrase(text){
   if(t.length > 12) return false
   return /不用了|不需要|不用谢|谢谢|感谢|没事了?|没别的|就这样吧?|退出|退下|关掉|关闭|结束导航|导航结束|停止导航|不用导航|不导了|别听了|^停$|闭嘴|安静|别说了|不聊了|先这样|好了好了|别再说了/.test(t)
 }
+
+// ── 结束短语检测（录音中途说一句即停录开始思考）──────────────────────────
+// 设计要点（防「我说完了演讲」这类内容自带的短语误触发）：
+//   ① 后缀匹配：短语必须出现在转写文本最末尾；
+//   ② 停顿确认：必须同时满足 VAD 已检测到能量回落的停顿（见 recordUntilSilence）；
+//   ③ 命中后把末尾短语从最终文本剥掉，不作为内容送给大模型。
+// 想加新短语直接往 STOP_PHRASES 里追加即可（长词放前/自动取最长命中）。
+const STOP_PHRASES = [
+  '我说完了', '说完了', '我讲完了', '讲完了',
+  '就这些', '就这些吧', '没别的了', '没有别的了',
+  '好了就这样', '就这样吧', '就这样', '可以了就这些',
+]
+function _normTail(s){ return String(s || '').replace(/[\s，。！？、,.!?~～…]+$/u, '') }
+// 返回命中的结束短语（取最长匹配），未命中返回 null
+function matchStopPhrase(text){
+  const t = _normTail(text)
+  if(!t) return null
+  let best = null
+  for(const p of STOP_PHRASES){
+    if(t.endsWith(p) && (!best || p.length > best.length)) best = p
+  }
+  return best
+}
+// 剥掉文本末尾的结束短语（控制信号，不是内容）；最多剥 3 层防重复。
+// 注意：必须先归一化再切片，否则末尾带标点时 t.length 与匹配所见不一致，会错位残留字符。
+function stripTrailingStopPhrase(text){
+  let t = _normTail(String(text || ''))
+  for(let i = 0; i < 3; i++){
+    const p = matchStopPhrase(t)
+    if(!p) break
+    t = _normTail(t.slice(0, t.length - p.length))
+  }
+  return t.trim()
+}
 async function endPageMode(){
   const wasNav = navigating
   pageActive = false
@@ -564,6 +601,30 @@ function decodePct(text){
   try{ return decodeURIComponent(text) }catch(_){ return text }
 }
 function markersToSpeech(text){ return (text || '').replace(/】/g, '，').replace(/【/g, '') }
+
+// ── 网页阅读：盲人不用念网址，从剪贴板取 ─────────────────────────
+// 从文本提取第一个 http(s) 网址（去掉尾随标点/括号）
+function extractUrl(text){
+  if(!text) return ''
+  const m = String(text).match(/https?:\/\/[^\s"'<>，。、）)\]]+/i)
+  return m ? m[0].replace(/[。，、）)\]]+$/,'') : ''
+}
+// 检测「想读网页」意图：容错，盲人说「读一下」即可；但不误伤「读一下今天安排」
+function wantsToRead(text){
+  if(!text) return false
+  const t = String(text)
+  if(/网页|页面|网址|链接|剪贴板/.test(t) && /读|念|看|朗读/.test(t)) return true
+  if(t.length <= 10 && /^(帮我|请|给我)?(读|念|朗读|看看?)/.test(t)) return true
+  return false
+}
+// 读系统剪贴板文本（主进程 IPC），失败返回空串不阻塞
+async function readClipboardTextSafe(){
+  try{
+    const r = await window.electron?.readClipboardText?.()
+    if(r && r.ok) return r.text || ''
+  }catch(_){}
+  return ''
+}
 
 // ── 定位（WGS84 → 高德 GCJ02），发请求时带上，导航/附近搜索才准确 ──
 let userLocation = null
@@ -646,8 +707,11 @@ async function startVoiceFlow(){
     showBubble('识别中…', 0)
     const asr = await doAsr(blob)
     let text = asr.text
-    log('asr 转写结果:', JSON.stringify(text), 'confidence=', asr.confidence)
+    log('asr 转写结果:', JSON.stringify(text), 'confidence=', asr.confidence, '短语停录=', lastStopPhrase)
     if(cancelRequested){ return }
+    // 剥掉末尾的结束短语（「我说完了」等是控制信号，不是内容），再走后续流程
+    const cleaned = stripTrailingStopPhrase(text)
+    if(cleaned !== text){ log('剥掉结束短语:', JSON.stringify(text), '→', JSON.stringify(cleaned)); text = cleaned }
     if(!text){ showBubble('没听清，再说一次？', 2200); setState('puzzled'); setTimeout(()=>{ if(currentState==='puzzled') setState('idle') }, 2200); return }
 
     // 项3：低置信度 → 反问「你说的是『XX』吗？」再听一轮确认
@@ -707,7 +771,6 @@ async function startVoiceFlow(){
   }
 }
 
-// 对话 → 气泡 + TTS 播报（菜单快捷问答复用，跳过录音）
 // 屏幕读取触发词（与智能助手页 AgentChat 保持一致）
 function _isScreenReadCmd(text){
   return /(读|念|看).{0,3}(屏幕|画面|当前页面|这个页面|页面内容)|屏幕上.{0,4}(什么|内容|有啥|显示)|读取屏幕/.test(text || '')
@@ -757,12 +820,27 @@ async function doReadScreenPet(userText){
   }
 }
 
+// 对话 → 气泡 + TTS 播报（菜单快捷问答复用，跳过录音）
 async function runReply(userText){
   setState('thinking')   // 大模型思考中
   showBubble('想一下…', 0)
   const sid = await ensureSessionId()   // 本轮固定一个会话：广播与后端请求共用同一 id，避免切换竞态岔开
-  broadcastChatMsg({ role: 'user', text: userText, steps: [] }, sid)   // 实时同步到智能助手页
-  const result = await doChat(userText, sid)
+  // 盲人友好：想读网页但没说网址 → 自动从剪贴板取 URL 拼给后端，不用念网址
+  let sendText = userText
+  if(wantsToRead(userText) && !extractUrl(userText)){
+    const cbUrl = extractUrl(await readClipboardTextSafe())
+    if(cbUrl){ sendText = userText + ' ' + cbUrl }
+    else{
+      // 消息和剪贴板都没网址 → 即时语音提示，不让盲人空等后端
+      showBubble('请先在浏览器地址栏复制网址，再说「读一下」', 0)
+      setState('speaking')
+      await speakOut('请先在浏览器地址栏复制网址，再说读一下。')
+      setState('confirm'); setTimeout(()=>{ setState('idle'); hideBubble() }, 800)
+      return
+    }
+  }
+  broadcastChatMsg({ role: 'user', text: sendText, steps: [] }, sid)   // 实时同步到智能助手页
+  const result = await doChat(sendText, sid)
   _tlog('runReply 完成 reply=', ((result && result.reply) || '').slice(0, 50), 'read_pages=', JSON.stringify((result && result.read_pages) || []))
   if(cancelRequested){ return }
   if(!result || !result.reply){ showBubble('我卡住了，稍后再试试', 2500); setState('error'); setTimeout(()=>{ if(currentState==='error') setState('idle') }, 1800); return }
@@ -793,7 +871,8 @@ async function runReply(userText){
       : '。已进入连续对话，直接说指令就行，想停就说停或点我一下。'
   }
   if(cancelRequested){ return }
-  await speakOut(say)   // 主流程内：wake 已由 startVoiceFlow 暂停
+  const ttsPrefetch = doTts(say)   // 立即后台合成，与气泡显示并行，降低开口延迟
+  await speakOut(say, false, ttsPrefetch)   // 主流程内：wake 已由 startVoiceFlow 暂停
   if(cancelRequested){ return }
   // 播报结束：导航中保持「引路」形象，否则竖拇指确认一下再回待机
   setState(navigating ? 'navigate' : 'confirm')
@@ -842,11 +921,46 @@ async function answerReadScreen(){
   }
 }
 
+// 右键菜单「朗读剪贴板网址」：盲人语音触发为主，按钮备用。有 URL → 走阅读器；无 URL → 即时提示。
+async function answerReadClipboard(){
+  if(voiceBusy) return
+  voiceBusy = true
+  cancelRequested = false
+  hideMenu()
+  avatar.classList.remove('hover')
+  try{
+    setState('thinking')
+    showBubble('看一下剪贴板……', 0)
+    const cbUrl = extractUrl(await readClipboardTextSafe())
+    if(cbUrl){
+      await runReply('读一下 ' + cbUrl)   // 复用对话流程：LLM 识别 → read_webpage → 阅读器朗读
+    }else{
+      const tip = '剪贴板里没有网址，请先在浏览器地址栏复制网址，然后再说读一下或点这个按钮。'
+      showBubble('剪贴板里没有网址，请先在浏览器复制网址', 0)
+      setState('speaking')
+      const ttsPrefetch = doTts(tip)
+      await speakOut(tip, false, ttsPrefetch)
+      setState('confirm'); setTimeout(()=>{ setState('idle'); hideBubble() }, 800)
+    }
+  }catch(err){
+    log('read-clipboard menu error', err)
+    showBubble('读取剪贴板时出了点小问题，稍后再试试', 2500)
+    resetImgStyle()
+    setState('error'); setTimeout(()=>{ if(currentState==='error') setState('idle') }, 1800)
+  }finally{
+    voiceBusy = false
+    cleanupMedia()
+    finishVoiceRound()   // 恢复唤醒监听
+  }
+}
+
 function recordUntilSilence(){
   return new Promise(async (resolve)=>{
+    lastStopPhrase = null   // 重置：本轮是否被结束短语提前终止
     // 测试：有待注入 ASR → 免麦，直接给一个假 blob（不碰麦克风）
     if(_injectedAsr.length){ resolve(new Blob(['x'], { type: 'audio/webm' })); return }
     let stream
+    let partialTimer = null, sp = null   // 结束短语检测：轮询定时器 + PCM 采集节点，onstop 统一清理
     try{
       stream = await navigator.mediaDevices.getUserMedia({
         audio: { echoCancellation: true, noiseSuppression: true },
@@ -885,6 +999,8 @@ function recordUntilSilence(){
       inRecording = false
       stopRecordingFn = null
       cancelAnimationFrame(rafId)
+      if(partialTimer){ clearInterval(partialTimer); partialTimer = null }
+      try{ if(sp){ sp.disconnect() } }catch(_){}
       const blob = new Blob(audioChunks, { type: 'audio/webm' })
       log(`[vad] 录音结束 时长=${Date.now()-t0}ms blob=${blob.size}B 取消=${cancelRequested}`)
       try{ stream.getTracks().forEach(t=>t.stop()) }catch(_){}
@@ -894,11 +1010,12 @@ function recordUntilSilence(){
     }
     const buf = new Uint8Array(an.fftSize)
     let silenceStart = 0, started = false, voiced = false, voiceStart = 0
-    let dbgLast = 0   // 诊断日志节流
     // 自适应底噪（最小跟随器）+ 滞回阈值：实测部分麦克风说话 rms 仅 ~0.015、环境底噪 ~0.012，
     // 固定阈值要么听不见（0.04 太高）要么把环境噪声当说话（0.010 太低）。
     // 用最小跟随器稳定跟踪真实环境底噪（向下快捕获、向上极慢释放），再用「开口阈值」与「静音释放
-    // 阈值」分离的滞回，确保：说话时能被听见，停顿时能量回到基线附近才判静音，不再撞 MAX 墙。
+    // 阈值」分离的滞回：开口阈值保证说话能被听见，静音释放在能量回到基线附近时尽早结束。
+    // 注意：低信噪比麦克风（轻声说话与环境底噪能量重叠）无法靠能量可靠判停，此时 MAX_MS 兜底，
+    // 宁可多录几秒也绝不截断——这是「话没说完就停」问题的安全解。
     let noiseFloor = 0          // 0 = 未初始化，首帧播种
     let energyAvg = 0           // 平滑能量，抗单帧抖动
     let speechFrames = 0        // 连续高于开口阈值的帧数，累计到门限才算真正开口（滤除噪声尖峰）
@@ -910,6 +1027,77 @@ function recordUntilSilence(){
     inRecording = true
     stopRecordingFn = () => { try{ if(mediaRecorder && mediaRecorder.state !== 'inactive') mediaRecorder.stop() }catch(_){} }
     if(cancelRequested){ try{ mediaRecorder.stop() }catch(_){} resolve(null); return }   // 启动前已被取消：必须 resolve，否则 Promise 永不结束 → voiceBusy 卡死 → 拖不动/唤不醒
+
+    // ── 结束短语部分转写检测 ──
+    // 每 0.8s 把最近 4s 音频重采样为 16kHz/16bit/单声道 WAV，发给后端 /voice/asr-partial
+    // （本地 Vosk，离线低延迟）拿当前转写文本；命中结束短语 + VAD 已检测到停顿 → 立即停录。
+    const PCM_SR = 16000
+    const PARTIAL_WINDOW_MS = 4000
+    const PARTIAL_POLL_MS = 800
+    const RING_MAX = PCM_SR * 6            // 环形缓冲最近 6s 的 int16 样本
+    const pcmRing = []
+    const inRate = audioCtx.sampleRate || 48000
+    sp = audioCtx.createScriptProcessor(4096, 1, 1)
+    sp.onaudioprocess = (e) => {
+      const input = e.inputBuffer.getChannelData(0)
+      const ratio = inRate / PCM_SR
+      const outLen = Math.floor(input.length / ratio)
+      for(let i = 0; i < outLen; i++){
+        const srcIdx = i * ratio
+        const i0 = Math.floor(srcIdx), frac = srcIdx - i0
+        const s0 = input[i0] || 0, s1 = (i0 + 1 < input.length) ? input[i0 + 1] : s0
+        let v = s0 + (s1 - s0) * frac
+        if(v > 1) v = 1; else if(v < -1) v = -1
+        pcmRing.push(v < 0 ? (v * 32768) | 0 : (v * 32767) | 0)
+      }
+      if(pcmRing.length > RING_MAX) pcmRing.splice(0, pcmRing.length - RING_MAX)
+    }
+    // 接增益 0 的 sink 到 destination，ScriptProcessor 才会持续处理（不发声、不回声）
+    const _silent = audioCtx.createGain(); _silent.gain.value = 0
+    limiter.connect(sp); sp.connect(_silent); _silent.connect(audioCtx.destination)
+
+    const _buildWav = (samples) => {
+      const n = samples.length
+      const buf = new ArrayBuffer(44 + n * 2)
+      const dv = new DataView(buf)
+      const ws = (o, s) => { for(let i = 0; i < s.length; i++) dv.setUint8(o + i, s.charCodeAt(i)) }
+      ws(0, 'RIFF'); dv.setUint32(4, 36 + n * 2, true); ws(8, 'WAVE')
+      ws(12, 'fmt '); dv.setUint32(16, 16, true); dv.setUint16(20, 1, true); dv.setUint16(22, 1, true)
+      dv.setUint32(24, PCM_SR, true); dv.setUint32(28, PCM_SR * 2, true); dv.setUint16(32, 2, true); dv.setUint16(34, 16, true)
+      ws(36, 'data'); dv.setUint32(40, n * 2, true)
+      let off = 44
+      for(let i = 0; i < n; i++){ dv.setInt16(off, samples[i], true); off += 2 }
+      return new Blob([buf], { type: 'audio/wav' })
+    }
+    let _partialInFlight = false
+    const _pollPartial = async () => {
+      if(_partialInFlight || cancelRequested) return
+      if(!started || !voiced || (Date.now() - voiceStart) < 800) return   // 还没真正开口，不检测
+      if(pcmRing.length < PCM_SR) return                                    // 至少 1s 数据
+      _partialInFlight = true
+      try{
+        const win = pcmRing.slice(-PCM_SR * (PARTIAL_WINDOW_MS / 1000))
+        const fd = new FormData(); fd.append('file', _buildWav(win), 'partial.wav')
+        const r = await fetch(API + '/voice/asr-partial', { method: 'POST', body: fd })
+        const j = await r.json().catch(() => ({}))
+        const text = (((j && j.data) || {}).text || '').trim()
+        if(cancelRequested) return
+        const p = matchStopPhrase(text)
+        if(p){
+          // 防误触关键：仅当 VAD 同时检测到能量回落的停顿（silenceStart 已置位且 >400ms）才停。
+          // 「我说完了演讲」时能量高 → silenceStart=0 → 不停；真正说完闭嘴才停。
+          if(silenceStart && (Date.now() - silenceStart) > 400){
+            log(`[vad] 命中结束短语『${p}』停录 partial=${JSON.stringify(text)}`)
+            lastStopPhrase = p
+            try{ mediaRecorder.stop() }catch(_){}
+            return
+          }
+        }
+      }catch(_){}
+      finally{ _partialInFlight = false }
+    }
+    partialTimer = setInterval(_pollPartial, PARTIAL_POLL_MS)
+
     const vad = ()=>{
       if(cancelRequested){ try{ mediaRecorder.stop() }catch(_){ resolve(null) } return }
       // 测试：录音中途注入了 ASR → 立即结束本轮录音，交给注入结果
@@ -942,11 +1130,6 @@ function recordUntilSilence(){
         speechFrames = 0
         // 已开口后，能量跌回静音释放阈值以下才开始计静音（真正停顿才停录，环境噪声不会误触发）
         if(started && !silenceStart && energyAvg < silenceThr) silenceStart = now
-      }
-      // 诊断：每 400ms 打一次，验证阈值/底噪/开口状态是否合理
-      if(now - dbgLast > 400){
-        dbgLast = now
-        log(`[vad] rms=${rms.toFixed(4)} avg=${energyAvg.toFixed(4)} spkThr=${speakThr.toFixed(4)} silThr=${silenceThr.toFixed(4)} noise=${noiseFloor.toFixed(4)} spk=${speaking} started=${started} silenceDur=${silenceStart?now-silenceStart:0} voiceDur=${started?now-voiceStart:0}`)
       }
       const over = (started && voiced && silenceStart && (now - silenceStart > SILENCE_MS) && (now - voiceStart > MIN_VOICE_MS)) || (now - t0 > MAX_MS)
       if(over){
@@ -1035,31 +1218,38 @@ async function doTts(text){
 // 统一播报：项4 优先让 NVDA 朗读，否则走自有 TTS + 能量驱动播放。
 // manageWake=true（非主流程，如问候/道别）时自行暂停/恢复唤醒；
 // 主流程内（startVoiceFlow 已暂停唤醒）传 false，避免与流程的 wake 所有权冲突。
-async function speakOut(text, manageWake=false){
+async function speakOut(text, manageWake=false, prefetch){
   if(!text) return
   text = decodePct(text)   // 统一兜底解码，覆盖桌宠朗读（NVDA + 自有 TTS）与气泡
-  // 项4：NVDA 屏幕阅读器优先
-  try{
-    const r = await fetch(API + '/voice/nvda-speak', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ text }),
-    })
-    const j = await r.json().catch(()=>({}))
-    if(j && j.data && j.data.spoken){
-      // NVDA 异步朗读：按字数估时长，等它大致读完再继续流程，
-      // 避免主流程立刻进入下一轮录音、盖住 NVDA 正在说的话（项3 反问尤其需要）
-      const hold = Math.min(15000, Math.max(1500, text.length * 220 + 600))
-      if(manageWake && wake) wake.pause()
-      await sleep(hold)
-      if(manageWake && wake){ try{ wake.resume() }catch(_){} }
-      return
-    }
-  }catch(e){ /* NVDA 不可用 → 自有 TTS */ }
-  // 项2：非主流程播报时暂停唤醒，播完恢复（主流程已在 startVoiceFlow 暂停）
+  // NVDA 探测与 TTS 合成并行发起：NVDA 优先判断是否朗读，TTS 后台预热好备用，
+  // 避免气泡弹出后还要串行等「NVDA 探测 + TTS 合成」才开口 → 降低语音延迟、与气泡更同步。
+  // prefetch 是调用方提前发起的 doTts promise（更早开始合成）；没传则这里现发。
+  const nvdaP = (async ()=>{
+    try{
+      const r = await fetch(API + '/voice/nvda-speak', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ text }),
+      })
+      const j = await r.json().catch(()=>({}))
+      return !!(j && j.data && j.data.spoken)
+    }catch(_){ return false }
+  })()
+  const ttsP = prefetch || doTts(text)
+  const nvdaSpoken = await nvdaP
+  if(nvdaSpoken){
+    // NVDA 异步朗读：按字数估时长，等它大致读完再继续流程，
+    // 避免主流程立刻进入下一轮录音、盖住 NVDA 正在说的话
+    const hold = Math.min(15000, Math.max(1500, text.length * 220 + 600))
+    if(manageWake && wake) wake.pause()
+    await sleep(hold)
+    if(manageWake && wake){ try{ wake.resume() }catch(_){} }
+    return
+  }
+  // 非主流程播报时暂停唤醒，播完恢复（主流程已在 startVoiceFlow 暂停）
   if(manageWake && wake) wake.pause()
   try{
-    const audio = await doTts(text)
+    const audio = await ttsP
     if(audio){ await playWithEnergy(audio) }
     else { await sleep(1200) }
   }catch(e){ log('speakOut err', e) }
@@ -1212,21 +1402,22 @@ function setupTestHarness(){
     },
   }
 
-  // 启动自检触发（二选一）：
+  // 启动自检触发（两个来源，去重只跑一趟，避免并发 voiceBusy 撞车）：
   //  a) 主进程读 env（非沙箱，可靠）→ 经 IPC pet:run-selftest 下发（打包环境用这个）
   //  b) 渲染进程直接读到 env（非沙箱场景）也兼容
+  let _selftestScheduled = false
+  const scheduleSelfTest = (delay, why) => {
+    if (_selftestScheduled) { _tlog('自检已排期，跳过重复触发'); return }
+    _selftestScheduled = true
+    _tlog(why)
+    setTimeout(() => { try { window.__petTest.selfTest() } catch (e) { _tlog('自检异常:', e && e.message) } }, delay)
+  }
   try {
     if (window.electron?.onPetRunSelfTest) {
-      window.electron.onPetRunSelfTest(() => {
-        _tlog('收到主进程 run-selftest，2 秒后跑项3/项2 自检（请保持桌宠空闲、勿操作）')
-        setTimeout(() => { try { window.__petTest.selfTest() } catch (e) { _tlog('自检异常:', e && e.message) } }, 2000)
-      })
+      window.electron.onPetRunSelfTest(() => scheduleSelfTest(2000, '收到主进程 run-selftest，2 秒后跑项3/项2 自检（请保持桌宠空闲、勿操作）'))
     }
     const enabled = window.electron?.petSelfTestEnabled ? window.electron.petSelfTestEnabled() : false
-    if (enabled) {
-      _tlog('检测到 VOICE_CALENDAR_SELFTEST=1，6 秒后自动跑项3/项2 自检（请保持桌宠空闲、勿操作）')
-      setTimeout(() => { try { window.__petTest.selfTest() } catch (e) { _tlog('自检异常:', e && e.message) } }, 6000)
-    }
+    if (enabled) scheduleSelfTest(6000, '检测到 VOICE_CALENDAR_SELFTEST=1，6 秒后自动跑项3/项2 自检（请保持桌宠空闲、勿操作）')
   } catch (_) {}
 }
 
