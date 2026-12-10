@@ -75,7 +75,7 @@ let rafId = null, currentAudio = null
 // 网页阅读器：与 AgentChat 同能力，桌宠语音触发也能读网页；播报走桌宠 TTS，气泡显示文本
 const pageReader = usePageReader({
   speak: (text, _voice, onEnd) => { speakOut(text).then(() => { onEnd && onEnd() }).catch(() => { onEnd && onEnd() }) },
-  stop: () => { cancelRequested = true; if (currentAudio) { try { currentAudio.pause() } catch (_) {} currentAudio = null } },
+  stop: () => { cancelRequested = true; if (currentAudio) { try { currentAudio.pause() } catch (_) {} currentAudio = null }; try { if (typeof window !== 'undefined' && window.speechSynthesis) window.speechSynthesis.cancel() } catch (_) {} },
   pushMsg: (_role, text) => { showBubble(stripMarkers(text), 0) }
 })
 
@@ -164,8 +164,7 @@ function onClipboardUrlDetected({ url } = {}){
   ;(async () => {
     try {
       setState('speaking')
-      const ttsPrefetch = doTts(tip)
-      await speakOut(tip, false, ttsPrefetch)
+      await speakOut(tip, false)
     } catch (_) {}
     finally { if(!voiceBusy) setState('idle') }
   })()
@@ -859,8 +858,8 @@ async function runReply(userText){
       : '。已进入连续对话，直接说指令就行，想停就说停或点我一下。'
   }
   if(cancelRequested){ return }
-  const ttsPrefetch = doTts(say)   // 立即后台合成，与气泡显示并行，降低开口延迟
-  await speakOut(say, false, ttsPrefetch)   // 主流程内：wake 已由 startVoiceFlow 暂停
+  // speakOut 内部分句后立即并发合成前几句，第一句优先开口，与气泡显示基本同步
+  await speakOut(say, false)   // 主流程内：wake 已由 startVoiceFlow 暂停
   if(cancelRequested){ return }
   // 播报结束：导航中保持「引路」形象，否则竖拇指确认一下再回待机
   setState(navigating ? 'navigate' : 'confirm')
@@ -926,8 +925,7 @@ async function answerReadClipboard(){
       const tip = '剪贴板里没有网址，请先在浏览器地址栏复制网址，然后再说读一下或点这个按钮。'
       showBubble('剪贴板里没有网址，请先在浏览器复制网址', 0)
       setState('speaking')
-      const ttsPrefetch = doTts(tip)
-      await speakOut(tip, false, ttsPrefetch)
+      await speakOut(tip, false)
       setState('confirm'); setTimeout(()=>{ setState('idle'); hideBubble() }, 800)
     }
   }catch(err){
@@ -1207,28 +1205,98 @@ async function doTts(text){
   }catch(e){ log('tts err', e); return null }
 }
 
-// 统一播报：项4 优先让 NVDA 朗读，否则走自有 TTS + 能量驱动播放。
-// manageWake=true（非主流程，如问候/道别）时自行暂停/恢复唤醒；
-// 主流程内（startVoiceFlow 已暂停唤醒）传 false，避免与流程的 wake 所有权冲突。
-async function speakOut(text, manageWake=false, prefetch){
+// NVDA 可用性缓存：null=未知 / true=可用 / false=不可用。
+// 没装 NVDA 的用户每轮都探测会白白多等一次 HTTP（后端首次还要起 PowerShell 查进程），
+// 故探测到不可用后短时缓存，期间直接走自有 TTS；缓存到期再允许重新探测，以便用户中途启动 NVDA 后能切回。
+let _nvdaState = null, _nvdaProbeAt = 0
+const NVDA_CACHE_MS = 60000
+const TTS_PREFETCH_WINDOW = 3   // 流式播放时同时在后台合成的句子数
+
+// 把整段文本切成适合逐句合成的片段：句末标点强断；逗号处累积够长就断；超长硬切。
+// 中文回复常一整段只有末尾一个句号、中间全是逗号，若只按句号切就等于没切 →
+// 首句必须短，才能合成快、开口早；后续句在播放期间后台排队，气泡与开口更同步。
+function splitSentences(text){
+  if(!text) return []
+  const t = String(text).replace(/\s+/g, ' ').trim()
+  if(!t) return []
+  const END = new Set(['。','！','？','!','?','；',';','\n'])
+  const SOFT = new Set(['，',',','、'])
+  const MIN_SEG = 10   // 逗号处断句的最小长度，避免碎句
+  const MAX_SEG = 40   // 强制断句上限，兜底保证单句合成不致太慢
+  const out = []
+  let buf = ''
+  const flush = () => { const s = buf.trim(); if(s) out.push(s); buf = '' }
+  for(const ch of t){
+    buf += ch
+    if(END.has(ch)){ flush(); continue }
+    if(SOFT.has(ch) && buf.length >= MIN_SEG){ flush(); continue }
+    if(buf.length >= MAX_SEG) flush()
+  }
+  flush()
+  // 合并过短的尾部片段（<6 字）到前一句，避免单字/太短导致合成空音频或节奏碎
+  for(let i = out.length - 1; i > 0; i--){
+    if(out[i].length < 6){ out[i-1] += out[i]; out.splice(i, 1) }
+  }
+  return out.length ? out : [t]
+}
+
+// 某句合成失败时的兜底：浏览器自带语音，不阻塞整体播报（可能音色机械，但能出声）
+function _fallbackSpeak(text){
+  return new Promise(resolve=>{
+    try{
+      if(!text || typeof window === 'undefined' || !('speechSynthesis' in window)){ resolve(); return }
+      const u = new SpeechSynthesisUtterance(text); u.lang = 'zh-CN'; u.rate = 1
+      const done = ()=>resolve()
+      u.onend = done; u.onerror = done
+      window.speechSynthesis.speak(u)
+      setTimeout(done, 15000)   // 兜底：onend 极端不触发时也放行，避免 voiceBusy 卡死
+    }catch(_){ resolve() }
+  })
+}
+
+// NVDA 探测（带可用性缓存）：可用则让 NVDA 朗读并返回 true；不可用返回 false
+async function _tryNvda(text){
+  const now = Date.now()
+  if(_nvdaState === false && (now - _nvdaProbeAt) < NVDA_CACHE_MS) return false
+  try{
+    const r = await fetch(API + '/voice/nvda-speak', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ text }),
+    })
+    const j = await r.json().catch(()=>({}))
+    const d = (j && j.data) || {}
+    if(d.spoken){ _nvdaState = true; _nvdaProbeAt = now; return true }
+    _nvdaState = d.nvda_available ? null : false   // 报告可用但没读出来 → 不缓存，下次重试
+    _nvdaProbeAt = now
+    return false
+  }catch(_){ _nvdaState = false; _nvdaProbeAt = now; return false }
+}
+
+// 分句流式播放：立即并发合成前 WINDOW 句，第一句合成好就开口，后续句在播放期间补预取，无缝衔接
+async function _speakStreaming(text){
+  const sentences = splitSentences(text)
+  if(!sentences.length){ await sleep(1200); return }
+  const prefetch = new Map()
+  const ensure = (i) => { if(i < sentences.length && !prefetch.has(i)) prefetch.set(i, doTts(sentences[i])) }
+  for(let i = 0; i < Math.min(TTS_PREFETCH_WINDOW, sentences.length); i++) ensure(i)
+  for(let i = 0; i < sentences.length; i++){
+    if(cancelRequested) return
+    ensure(i + TTS_PREFETCH_WINDOW)
+    const blob = await (prefetch.get(i) || doTts(sentences[i]))
+    prefetch.delete(i)
+    if(cancelRequested) return
+    if(blob){ await playWithEnergy(blob) }
+    else { await _fallbackSpeak(sentences[i]) }
+    if(cancelRequested) return
+  }
+}
+
+// 统一播报：项4 优先让 NVDA 朗读（沿用盲人熟悉的声音），否则走自有 TTS 分句流式播放。
+// manageWake=true（非主流程，如问候/道别）时自行暂停/恢复唤醒；主流程内传 false。
+async function speakOut(text, manageWake=false){
   if(!text) return
   text = decodePct(text)   // 统一兜底解码，覆盖桌宠朗读（NVDA + 自有 TTS）与气泡
-  // NVDA 探测与 TTS 合成并行发起：NVDA 优先判断是否朗读，TTS 后台预热好备用，
-  // 避免气泡弹出后还要串行等「NVDA 探测 + TTS 合成」才开口 → 降低语音延迟、与气泡更同步。
-  // prefetch 是调用方提前发起的 doTts promise（更早开始合成）；没传则这里现发。
-  const nvdaP = (async ()=>{
-    try{
-      const r = await fetch(API + '/voice/nvda-speak', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ text }),
-      })
-      const j = await r.json().catch(()=>({}))
-      return !!(j && j.data && j.data.spoken)
-    }catch(_){ return false }
-  })()
-  const ttsP = prefetch || doTts(text)
-  const nvdaSpoken = await nvdaP
+  const nvdaSpoken = await _tryNvda(text)
   if(nvdaSpoken){
     // NVDA 异步朗读：按字数估时长，等它大致读完再继续流程，
     // 避免主流程立刻进入下一轮录音、盖住 NVDA 正在说的话
@@ -1238,15 +1306,12 @@ async function speakOut(text, manageWake=false, prefetch){
     if(manageWake && wake){ try{ wake.resume() }catch(_){} }
     return
   }
-  // 非主流程播报时暂停唤醒，播完恢复（主流程已在 startVoiceFlow 暂停）
   if(manageWake && wake) wake.pause()
   try{
-    const audio = await ttsP
-    if(audio){ await playWithEnergy(audio) }
-    else { await sleep(1200) }
+    await _speakStreaming(text)
   }catch(e){ log('speakOut err', e) }
   finally {
-    if(manageWake && wake) wake.resume()
+    if(manageWake && wake){ try{ wake.resume() }catch(_){} }
   }
 }
 
@@ -1300,6 +1365,7 @@ function cleanupMedia(){
   cancelAnimationFrame(rafId)
   try{ if(mediaRecorder && mediaRecorder.state !== 'inactive') mediaRecorder.stop() }catch(_){}
   if(currentAudio){ try{ currentAudio.pause() }catch(_){} currentAudio = null }
+  try{ if(typeof window !== 'undefined' && window.speechSynthesis) window.speechSynthesis.cancel() }catch(_){}
   energyActive = false
 }
 

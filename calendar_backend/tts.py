@@ -6,6 +6,7 @@ DashScope TTS 语音合成模块。
 """
 
 import asyncio
+import random
 import time
 from typing import Optional
 from loguru import logger
@@ -48,12 +49,19 @@ def _run_coro(coro):
     return asyncio.run(coro)
 
 
-def _synthesize_edge(text: str, voice_id: str, rate_percent: str = "+0%", retries: int = 3) -> bytes:
+def _text_snippet(text: str, n: int = 60) -> str:
+    """日志用：文本片段，避免日志里出现超长/隐私内容，并控制字符。"""
+    t = (text or "").replace("\n", " ").strip()
+    return t[:n] + ("…" if len(t) > n else "")
+
+
+def _synthesize_edge(text: str, voice_id: str, rate_percent: str = "+0%", retries: int = 5) -> bytes:
     """用 edge-tts（微软神经网络语音，免费）合成，返回 mp3 字节。
 
-    微软服务端偶发 close 1006（限流 / IP 临时封禁 / 单音色抖动），一旦失败就会让前端
-    回退到机械的浏览器 SAPI。这里做退避重试，且失败后轮换到其它中文神经音色，
-    显著降低偶发抖动导致音色变差的概率。
+    微软服务端偶发 close 1006 / 不发音频（限流 / IP 临时封禁 / 单音色抖动 / 网络抖动），
+    一旦失败就会让前端回退到机械的浏览器语音。这里做退避重试（5 次），失败后轮换到其它
+    中文神经音色，并加入随机抖动，显著降低偶发抖动导致无声音的概率。
+    失败日志会带上文本片段与长度，便于区分「内容不可读」与「服务端抖动」。
     """
     async def _run(vid: str) -> bytes:
         communicate = edge_tts.Communicate(text, vid, rate=rate_percent)
@@ -69,6 +77,7 @@ def _synthesize_edge(text: str, voice_id: str, rate_percent: str = "+0%", retrie
         if alt not in candidates:
             candidates.append(alt)
 
+    snippet = _text_snippet(text)
     last_err: Optional[Exception] = None
     for i in range(retries):
         vid = candidates[i % len(candidates)]
@@ -76,15 +85,79 @@ def _synthesize_edge(text: str, voice_id: str, rate_percent: str = "+0%", retrie
             audio = _run_coro(_run(vid))
             if audio:
                 if i > 0:
-                    logger.info(f"TTS(edge) 第{i + 1}次尝试成功 voice={vid} ({len(audio)} bytes)")
+                    logger.info(f"TTS(edge) 第{i + 1}次尝试成功 voice={vid} ({len(audio)} bytes) text={snippet!r}")
                 return audio
             last_err = RuntimeError("edge-tts 返回空音频")
+            logger.warning(
+                f"edge-tts 第{i + 1}次返回空音频 (voice={vid}, len={len(text)}) text={snippet!r}"
+            )
         except Exception as e:
             last_err = e
-            logger.warning(f"edge-tts 第{i + 1}次失败 (voice={vid}): {str(e)[:140]}")
+            logger.warning(
+                f"edge-tts 第{i + 1}次失败 (voice={vid}, len={len(text)}): {str(e)[:140]} text={snippet!r}"
+            )
         if i < retries - 1:
-            time.sleep(0.5 * (i + 1))   # 退避 0.5s / 1.0s
+            # 退避 0.5s / 1.0s / 1.5s / 2.0s + 随机抖动，避免固定节奏被服务端限流
+            time.sleep(0.5 * (i + 1) + random.uniform(0, 0.3))
     raise last_err  # type: ignore[misc]
+
+
+def _synthesize_sapi(text: str, rate: float = 1.0) -> Optional[bytes]:
+    """Windows SAPI 本地兜底（pywin32，无需网络/key）。返回 wav 字节，失败返回 None。
+
+    仅当 edge-tts 与 DashScope 均不可用时调用，保证「一定有声音」。
+    用 pywin32 而非 pyttsx3（后者依赖 comtypes 生成 SpeechLib，在部分机器上初始化失败）。
+    """
+    try:
+        import pythoncom  # type: ignore
+        import win32com.client  # type: ignore
+    except ImportError:
+        return None
+    pythoncom.CoInitialize()
+    try:
+        voice = win32com.client.Dispatch("SAPI.SpVoice")
+        # 优先选中文音色
+        try:
+            for v in voice.GetVoices():
+                desc = str(v.GetDescription())
+                if "Chinese" in desc or "Huihui" in desc or "中文" in desc:
+                    voice.Voice = v
+                    break
+        except Exception:
+            pass
+        # SAPI Rate 范围 -10..10；入参 rate 0.5..2.0 → 线性映射
+        try:
+            voice.Rate = max(-10, min(10, int(round((rate - 1.0) * 10))))
+        except Exception:
+            pass
+
+        import os
+        import tempfile
+
+        stream = win32com.client.Dispatch("SAPI.SpFileStream")
+        tmp = tempfile.NamedTemporaryFile(suffix=".wav", delete=False)
+        tmp.close()
+        try:
+            stream.Open(tmp.name, 3, False)  # SSFMCreateForWrite = 3
+            voice.AudioOutputStream = stream
+            voice.Speak(text, 0)  # SVSFDefault = 0，同步朗读
+            stream.Close()
+            with open(tmp.name, "rb") as f:
+                data = f.read()
+            return data if data else None
+        finally:
+            try:
+                os.unlink(tmp.name)
+            except OSError:
+                pass
+    except Exception as e:
+        logger.warning(f"TTS(SAPI) 兜底失败: {str(e)[:140]} text={_text_snippet(text)!r}")
+        return None
+    finally:
+        try:
+            pythoncom.CoUninitialize()
+        except Exception:
+            pass
 
 
 def synthesize(
@@ -130,62 +203,61 @@ def synthesize(
     except Exception as e:
         logger.warning(f"edge-tts 失败，回退 DashScope: {e}")
 
-    # 2) DashScope 兜底（需有效 DASHSCOPE_API_KEY；未配置时直接报错，避免空 Bearer 触发 400）
-    if not DASHSCOPE_API_KEY:
-        logger.error("edge-tts 多次失败且未配置 DASHSCOPE_API_KEY，本次无可用 TTS 后端（前端将回退浏览器语音）")
-        raise RuntimeError("TTS 无可用后端：edge-tts 失败且 DASHSCOPE_API_KEY 未配置")
-    payload = {
-        "model": model,
-        "input": {
-            "text": text,
-            "voice": voice,
-            "language_type": "Chinese",
-        },
-    }
-
-    headers = {
-        "Authorization": f"Bearer {DASHSCOPE_API_KEY}",
-        "Content-Type":  "application/json",
-    }
-
-    logger.info(f"TTS 合成: model={model} voice={voice} text='{text[:40]}...'")
-
-    try:
-        with httpx.Client(timeout=30.0) as client:
-            resp = client.post(DASHSCOPE_TTS_URL, json=payload, headers=headers)
-
-            if resp.status_code == 200:
-                data = resp.json()
-                audio = ((data.get("output") or {}).get("audio") or {})
-                url = audio.get("url")
-                b64 = audio.get("data")
-                if url:
-                    # qwen3-tts 返回的是临时音频 URL，需再下载一次
-                    audio_resp = client.get(url)
-                    if audio_resp.status_code == 200:
-                        logger.info(f"TTS 成功: {len(audio_resp.content)} bytes")
-                        return audio_resp.content
-                    raise RuntimeError(f"音频下载失败: HTTP {audio_resp.status_code}")
-                if b64:
-                    import base64
-                    raw = base64.b64decode(b64)
-                    logger.info(f"TTS 成功: {len(raw)} bytes")
-                    return raw
-                raise RuntimeError(f"语音合成返回缺少音频: {str(data)[:200]}")
-
-        # 失败：尝试解析错误 JSON
+    # 2) DashScope 兜底（需有效 DASHSCOPE_API_KEY；未配置或失败时不报错，继续走 SAPI）
+    if DASHSCOPE_API_KEY:
         try:
-            err = resp.json()
-            msg = err.get("message", err.get("code", str(err)))
-        except Exception:
-            msg = resp.text[:200]
+            payload = {
+                "model": model,
+                "input": {
+                    "text": text,
+                    "voice": voice,
+                    "language_type": "Chinese",
+                },
+            }
+            headers = {
+                "Authorization": f"Bearer {DASHSCOPE_API_KEY}",
+                "Content-Type":  "application/json",
+            }
+            logger.info(f"TTS 合成(DashScope): model={model} voice={voice} text='{text[:40]}...'")
+            with httpx.Client(timeout=30.0) as client:
+                resp = client.post(DASHSCOPE_TTS_URL, json=payload, headers=headers)
+                if resp.status_code == 200:
+                    data = resp.json()
+                    audio = ((data.get("output") or {}).get("audio") or {})
+                    url = audio.get("url")
+                    b64 = audio.get("data")
+                    if url:
+                        audio_resp = client.get(url)
+                        if audio_resp.status_code == 200:
+                            logger.info(f"TTS(DashScope) 成功: {len(audio_resp.content)} bytes")
+                            return audio_resp.content
+                        raise RuntimeError(f"音频下载失败: HTTP {audio_resp.status_code}")
+                    if b64:
+                        import base64
+                        raw = base64.b64decode(b64)
+                        logger.info(f"TTS(DashScope) 成功: {len(raw)} bytes")
+                        return raw
+                    raise RuntimeError(f"语音合成返回缺少音频: {str(data)[:200]}")
+                try:
+                    err = resp.json()
+                    msg = err.get("message", err.get("code", str(err)))
+                except Exception:
+                    msg = resp.text[:200]
+                logger.warning(f"TTS(DashScope) 错误 status={resp.status_code} msg={msg}，回退 SAPI")
+        except httpx.RequestError as e:
+            logger.warning(f"TTS(DashScope) 请求异常，回退 SAPI: {e}")
+        except Exception as e:
+            logger.warning(f"TTS(DashScope) 失败，回退 SAPI: {e}")
+    else:
+        logger.info("未配置 DASHSCOPE_API_KEY，跳过 DashScope，回退 SAPI 本地兜底")
 
-        logger.error(f"TTS API 错误: status={resp.status_code} msg={msg}")
-        raise RuntimeError(f"语音合成失败: {msg}")
+    # 3) SAPI 本地兜底（Windows 内置中文语音，无需网络/key）—— 保证「一定有声音」
+    audio = _synthesize_sapi(text, rate)
+    if audio:
+        logger.info(f"TTS(SAPI) 兜底成功: {len(audio)} bytes text={_text_snippet(text)!r}")
+        return audio
 
-    except httpx.RequestError as e:
-        logger.error(f"TTS 请求异常: {e}")
-        raise RuntimeError(f"语音合成服务不可达: {e}")
+    raise RuntimeError("TTS 无可用后端：edge-tts / DashScope / SAPI 均失败（前端将回退浏览器语音）")
 
 
 def synthesize_safe(

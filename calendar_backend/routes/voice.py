@@ -871,11 +871,13 @@ def voice_synthesize(body: SynthesizeRequest):
     except (ValueError, RuntimeError) as e:
         return _fail(str(e))
 
-    media_type = {
-        "mp3": "audio/mpeg",
-        "wav": "audio/wav",
-        "pcm": "audio/l16;rate=22050",
-    }.get(TTS_FORMAT, "audio/mpeg")
+    # edge-tts 返回 mp3，SAPI 兜底返回 wav；按魔数判定，避免 Content-Type 与实际不符导致浏览器拒播
+    if audio_bytes[:4] == b"RIFF" and audio_bytes[8:12] == b"WAVE":
+        media_type = "audio/wav"
+    elif TTS_FORMAT == "pcm":
+        media_type = "audio/l16;rate=22050"
+    else:
+        media_type = "audio/mpeg"
 
     return Response(
         content=audio_bytes,
