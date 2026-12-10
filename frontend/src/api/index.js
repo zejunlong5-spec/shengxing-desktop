@@ -217,8 +217,8 @@ export const agentReset = (sessionId = 'default') =>
   http.post('/agent/reset', { session_id: sessionId })
 
 /** 把阅读器提取的网页正文提炼成 2~4 个口语要点（关键数据用【】标注），供朗读。 */
-export const summarizePage = (text) =>
-  http.post('/agent/summarize-page', { text }, { timeout: 30000 })
+export const summarizePage = (text, exclude = '') =>
+  http.post('/agent/summarize-page', { text, exclude }, { timeout: 30000 })
 
 // ---- LLM 模型状态 / 切换 ----
 

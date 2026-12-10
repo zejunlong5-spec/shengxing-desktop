@@ -18,6 +18,9 @@ function markersToSpeech(text) {
 export function usePageReader({ speak, stop, pushMsg }) {
   let active = false
   let currentText = ''   // 当前段文本，供「再读一遍」
+  let fullText = ''      // 阅读器返回的全文（截断），供补充提炼
+  let lastSummary = ''   // 已说过的内容，补充时传给后端避开重复
+  let supplementCount = 0
 
   function say(text) {
     if (!text) return
@@ -64,37 +67,47 @@ export function usePageReader({ speak, stop, pushMsg }) {
       say(res?.error || '这个页面读不了，你可以换个页面试试。'); return
     }
 
-    // LLM 把全文提炼成 2~4 个口语要点；失败则直接读首段
+    // 只念 LLM 整合后的关键解读，绝不逐段念原文
+    fullText = res.text || res.segment || ''
+    lastSummary = ''
+    supplementCount = 0
     let summary = ''
     try {
-      const sum = await summarizePage(res.text || res.segment || '')
+      const sum = await summarizePage(fullText)
       summary = sum?.data?.reply || sum?.reply || ''
-    } catch { /* 总结失败 → 读首段 */ }
+    } catch { /* 总结失败 → 读首段兜底 */ }
     const toSpeak = summary || res.segment || ''
+    lastSummary = toSpeak
     currentText = toSpeak
     pushMsg?.('assistant', toSpeak)
     speak?.(markersToSpeech(toSpeak), undefined, () => {
-      if (res.total > 1) {
-        const hint = '要点读完了。想听更详细的内容，就说「继续」或者「下一段」。'
-        pushMsg?.('assistant', hint)
-        speak?.(hint)
-      }
+      const hint = '要点就这些。想多了解一些细节，可以说「继续」。'
+      pushMsg?.('assistant', hint)
+      speak?.(hint)
     })
   }
 
   async function nextSegment() {
-    if (!active || !window.electron?.readNextSegment) return
-    let res
-    try { res = await window.electron.readNextSegment() } catch { return }
-    if (!res || !res.ok) { say(res?.error || '没有更多内容了。'); return }
-    currentText = res.segment || ''
-    pushMsg?.('assistant', currentText)
-    speak?.(markersToSpeech(currentText), undefined, () => {
-      if (!res.hasMore) {
-        const end = '这页就读完了。'
-        pushMsg?.('assistant', end); speak?.(end); deactivate()
-      }
-    })
+    if (!active) return
+    supplementCount += 1
+    if (supplementCount > 2) {
+      say('这页主要内容就这些了，想了解具体哪方面可以直接问我。')
+      return
+    }
+    // 「继续」也是让 LLM 基于已说内容补充关键信息，不是念原文分段
+    let extra = ''
+    try {
+      const r = await summarizePage(fullText, lastSummary)
+      extra = r?.data?.reply || r?.reply || ''
+    } catch { /* 网络/LLM 失败 */ }
+    if (!extra || /(就这些|没有.{0,4}补充|没什么|没了|没别的)/.test(extra)) {
+      say('主要内容就是这些了。')
+      return
+    }
+    lastSummary = lastSummary ? lastSummary + '\n' + extra : extra
+    currentText = extra
+    pushMsg?.('assistant', extra)
+    speak?.(markersToSpeech(extra))
   }
 
   function deactivate() {

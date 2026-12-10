@@ -47,10 +47,11 @@ def agent_tools():
 
 class SummarizePageReq(BaseModel):
     text: str = Field(..., min_length=1, max_length=20000)
+    exclude: Optional[str] = Field("", max_length=4000, description="已说过的内容，补充时避开")
 
 
 @router.post("/summarize-page")
 async def summarize_page(body: SummarizePageReq):
-    """把阅读器提取的网页正文提炼成 2~4 个口语化要点（关键数据用【】标注），供朗读。"""
-    result = await summarize_for_speech(body.text)
+    """把网页正文整合成一段口语化关键解读（关键数据用【】标注）供朗读；exclude 非空时只做补充。"""
+    result = await summarize_for_speech(body.text, exclude=body.exclude or "")
     return ok(result)

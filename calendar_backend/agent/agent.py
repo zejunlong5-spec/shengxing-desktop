@@ -358,34 +358,56 @@ async def run_agent(
 
 
 _SUMMARY_SYSTEM = (
-    "你是专为盲人朗读网页的助手。用户会给你某网页的正文原文，请用你自己的话提炼出"
-    "最重要的 2~4 个要点（关键数据、结论、时间、金额、核心事实等），口语化、简洁，"
-    "关键数据用【】括起来。不要逐字念原文，不要罗列所有内容，不要提到「原文/正文」。"
-    "直接输出要点，最多 3 句话，适合听。"
+    "你是专为盲人朗读网页的助手。用户会给你某网页的正文原文，请用你自己的话把最关键的内容"
+    "整合成一段连贯、口语化的解读，像跟人聊天一样说出来，不是分点罗列。只挑最重要的："
+    "关键数据、结论、时间、金额、核心事实；无关的铺垫、背景介绍、广告、冗长列表项全部删掉。"
+    "关键数据用【】括起来。不要逐字复述原文，不要提到「原文/正文/网页」，不要加序号或小标题。"
+    "控制在 120 到 200 字之间，适合一口气听完。"
 )
 
 
-async def summarize_for_speech(text: str, max_chars: int = 5000) -> Dict[str, Any]:
-    """把阅读器提取的网页正文交给 LLM 提炼 2~4 个口语化要点（关键数据用【】标注），
-    供前端朗读。截断超长正文避免超 token；失败时回退原文首段，保证总能读点东西。"""
+async def summarize_for_speech(
+    text: str, max_chars: int = 5000, exclude: str = ""
+) -> Dict[str, Any]:
+    """把阅读器提取的网页正文交给 LLM 整合成一段口语化关键解读（关键数据用【】标注），
+    供前端朗读。exclude 为已说过的内容时，只补充不重复；失败回退原文首句。"""
     text = (text or "").strip()
     if not text:
         return {"reply": "", "highlights": []}
     clipped = text[:max_chars]
-    try:
-        resp = await chat(
-            [{"role": "user", "content": "【网页正文】\n" + clipped}],
-            system=_SUMMARY_SYSTEM,
-            temperature=0.3,
-            max_tokens=600,
+    exclude = (exclude or "").strip()
+    if exclude:
+        user_msg = (
+            "【已经说过的内容，请勿重复】\n" + exclude
+            + "\n\n【网页正文】\n" + clipped
+            + "\n\n请避开已说过的内容，再补充 1~2 句其它值得听的关键信息，"
+            "同样口语化、关键数据用【】标注，不超过 100 字。"
+            "如果没有值得补充的，就只回答「主要内容就是这些了」。"
         )
-        reply = (resp.content or "").strip()
-        if reply:
-            return {"reply": reply, "highlights": _extract_highlights(reply)}
+        max_tokens = 768
+    else:
+        user_msg = "【网页正文】\n" + clipped
+        max_tokens = 1024
+    reply = ""
+    try:
+        # qwen4-max 是推理模型：先思考再回答，max_tokens 必须给思考留足预算，
+        # 否则 content 会被截断成空或几个字。最多重试一次，要求至少 15 字才算有效。
+        for _ in range(2):
+            resp = await chat(
+                [{"role": "user", "content": user_msg}],
+                system=_SUMMARY_SYSTEM,
+                temperature=0.3,
+                max_tokens=max_tokens,
+            )
+            reply = (resp.content or "").strip()
+            if len(reply) >= 15:
+                break
     except Exception as e:  # noqa: BLE001
-        logger.warning("summarize_for_speech LLM 失败，回退原文首段: %s", e)
-    parts = re.split(r"(?<=[。！？!?])", clipped, 3)
-    fb = "".join(parts[:3]).strip() or clipped[:200]
+        logger.warning("summarize_for_speech LLM 失败，回退原文首句: %s", e)
+    if len(reply) >= 15:
+        return {"reply": reply, "highlights": _extract_highlights(reply)}
+    parts = re.split(r"(?<=[。！？!?])", clipped, 1)
+    fb = (parts[0].strip() if parts else "") or clipped[:120]
     return {"reply": fb, "highlights": []}
 
 
