@@ -1,0 +1,51 @@
+# v12：v11(695) + 148 行反稀释定向增广 = 843 行。
+# 针对 v11 回归的 qfs/get_location/带日期订票/remember偏好/导航到X 补同义样本，
+# qfs 占比 1.7%→8.8%、get_location 1.6%→3.7%，不主导。system/tools 沿用 v11。
+# 843 行 / (batch1*acc8) = 106 步/epoch；v11 最佳约 0.92 epoch，故 max_steps=140（~1.3ep），
+# save_steps=8 保留候选，评 80/96/112 选点。
+model_name_or_path: D:/models/Qwen2.5-1.5B-Instruct
+trust_remote_code: true
+stage: sft
+do_train: true
+finetuning_type: lora
+lora_target: all
+lora_rank: 8
+lora_alpha: 16
+lora_dropout: 0.0
+quantization_bit: 4
+quantization_method: bitsandbytes
+quantization_type: nf4
+double_quantization: true
+
+dataset: shengxing_toolcall_v12
+dataset_dir: training/data
+template: qwen
+cutoff_len: 896
+overwrite_cache: true
+preprocessing_num_workers: 1
+
+output_dir: training/saves/qwen1.5b-toolcall-v12
+logging_steps: 5
+save_steps: 8
+save_total_limit: 20
+max_steps: 140
+
+per_device_train_batch_size: 1
+gradient_accumulation_steps: 8
+learning_rate: 5.0e-5
+num_train_epochs: 5
+lr_scheduler_type: cosine
+warmup_steps: 8
+bf16: true
+gradient_checkpointing: true
+flash_attn: disabled
+
+val_size: 0.05
+eval_strategy: steps
+eval_steps: 70
+per_device_eval_batch_size: 1
+predict_with_generate: false
+
+ddp_timeout: 180000000
+report_to: none
+seed: 42
