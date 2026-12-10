@@ -11,9 +11,9 @@ import os
 import tempfile
 
 # ⚠ 必须位于本文件所有业务 import 之前——db 模块加载时就读取 DB_PATH。
-os.environ.setdefault(
-    "DB_PATH", os.path.join(tempfile.gettempdir(), "shengxing_test.db")
-)
+# 必须强制覆盖：若从已设置生产 DB_PATH 的终端/应用环境运行 pytest，
+# setdefault 会保留该路径，下面的清表夹具可能误删生产数据。
+os.environ["DB_PATH"] = os.path.join(tempfile.gettempdir(), "shengxing_test.db")
 
 # 单元/路由测试绝不依赖真实的本地学生服务（8001）：.env 可能开启了
 # SHENGXING_LOCAL_ROUTER_ENABLED，若不强制关闭，首轮请求会真实访问模型，
