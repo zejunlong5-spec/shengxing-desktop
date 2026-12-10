@@ -21,11 +21,23 @@ export function usePageReader({ speak, stop, pushMsg }) {
   let fullText = ''      // 阅读器返回的全文（截断），供补充提炼
   let lastSummary = ''   // 已说过的内容，补充时传给后端避开重复
   let supplementCount = 0
+  let speakChain = Promise.resolve()   // 播报串行队列，flush() 可等全部播完
+
+  // 串行播报：每次朗读排进 speakChain，finish 在 speak 回调/兜底时触发，resolve 队列
+  function doSpeak(text, onEnd) {
+    const t = (text || '').trim()
+    speakChain = speakChain.then(() => new Promise((resolve) => {
+      if (!t) { try { onEnd && onEnd() } catch (_) {} resolve(); return }
+      let done = false
+      const finish = () => { if (done) return; done = true; try { onEnd && onEnd() } catch (_) {} resolve() }
+      pushMsg?.('assistant', text)
+      try { speak?.(markersToSpeech(text), undefined, finish) } catch (_) { finish() }
+    }))
+    return speakChain
+  }
 
   function say(text) {
-    if (!text) return
-    pushMsg?.('assistant', text)
-    speak?.(markersToSpeech(text))
+    doSpeak(text)
   }
 
   /** 本地拦截阅读器语音指令；命中则处理并返回 true（调用方不再走 agent）。 */
@@ -39,7 +51,7 @@ export function usePageReader({ speak, stop, pushMsg }) {
       say('好的，不念了。'); deactivate(); return true
     }
     if (/^(再读一遍|重读|重复|再说一遍)/.test(text)) {
-      if (currentText) speak?.(markersToSpeech(currentText))
+      if (currentText) doSpeak(currentText)
       return true
     }
     return false
@@ -79,11 +91,9 @@ export function usePageReader({ speak, stop, pushMsg }) {
     const toSpeak = summary || res.segment || ''
     lastSummary = toSpeak
     currentText = toSpeak
-    pushMsg?.('assistant', toSpeak)
-    speak?.(markersToSpeech(toSpeak), undefined, () => {
+    doSpeak(toSpeak, () => {
       const hint = '要点就这些。想多了解一些细节，可以说「继续」。'
-      pushMsg?.('assistant', hint)
-      speak?.(hint)
+      doSpeak(hint)
     })
   }
 
@@ -106,8 +116,7 @@ export function usePageReader({ speak, stop, pushMsg }) {
     }
     lastSummary = lastSummary ? lastSummary + '\n' + extra : extra
     currentText = extra
-    pushMsg?.('assistant', extra)
-    speak?.(markersToSpeech(extra))
+    doSpeak(extra)
   }
 
   function deactivate() {
@@ -116,5 +125,5 @@ export function usePageReader({ speak, stop, pushMsg }) {
     try { window.electron?.closeReader?.() } catch { /* ignore */ }
   }
 
-  return { handleReadPages, tryHandleCommand, deactivate, isActive: () => active }
+  return { handleReadPages, tryHandleCommand, deactivate, isActive: () => active, flush: () => speakChain }
 }

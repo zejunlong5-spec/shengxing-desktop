@@ -28,6 +28,7 @@ from match_resolver import resolve_matches, build_speech
 from tts import synthesize, VOICES
 from config import TTS_FORMAT, TTS_VOICE
 from metrics import record_voice_metric
+from nvda_bridge import try_speak as nvda_try_speak, is_nvda_running
 
 router = APIRouter(prefix="/api/voice", tags=["语音"])
 
@@ -858,6 +859,28 @@ def voice_synthesize(body: SynthesizeRequest):
             "X-TTS-Voice": body.voice,
         },
     )
+
+
+class NvdaSpeakRequest(BaseModel):
+    text: str = Field(..., min_length=1, max_length=1000)
+
+
+@router.post("/nvda-speak")
+def voice_nvda_speak(body: NvdaSpeakRequest):
+    """若用户运行了 NVDA 屏幕阅读器，让 NVDA 朗读 text。
+
+    前端：spoken=true 时不再请求/播放自有 TTS 音频（盲人用熟悉的 NVDA 语音）。
+    未安装 NVDA 或朗读失败时 spoken=false，前端回退正常 TTS 流程。
+    """
+    spoken = False
+    available = False
+    try:
+        available = bool(is_nvda_running())
+        if available:
+            spoken = bool(nvda_try_speak(body.text))
+    except Exception as e:
+        logger.warning(f"nvda-speak 失败: {e}")
+    return _ok({"spoken": spoken, "nvda_available": available})
 
 
 @router.get("/voices")
