@@ -1,3 +1,11 @@
+import faulthandler, os
+try:
+    _fh_path = os.path.join(os.environ.get('APPDATA', ''), '声行', 'backend_crash.log')
+    _fh = open(_fh_path, 'a', encoding='utf-8')
+    faulthandler.enable(file=_fh, all_threads=True)
+except Exception:
+    pass
+
 from dotenv import load_dotenv
 load_dotenv()
 
