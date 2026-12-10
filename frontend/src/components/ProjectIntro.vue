@@ -77,7 +77,10 @@
     <section class="intro-block">
       <div class="block-head">
         <h3><span>04</span>实时成果数据</h3>
-        <el-button size="small" :loading="loading" @click="loadStats">刷新数据</el-button>
+        <div class="block-actions">
+          <el-button size="small" type="primary" @click="statsVisible = true">打开实时大屏</el-button>
+          <el-button size="small" :loading="loading" @click="loadStats">刷新数据</el-button>
+        </div>
       </div>
       <div class="metric-grid">
         <div class="metric-card" v-for="m in metricCards" :key="m.label">
@@ -191,6 +194,9 @@
         </table>
       </div>
     </section>
+
+    <!-- 全屏实时数据大屏（v-model 控制；Esc/关闭按钮由组件内部处理） -->
+    <StatsDashboard v-model="statsVisible" />
   </div>
 </template>
 
@@ -198,10 +204,12 @@
 import { computed, onMounted, ref } from 'vue'
 import { getStatsOverview } from '@/api'
 import projectInfo from '@/config/project'
+import StatsDashboard from './StatsDashboard.vue'
 
 const p = projectInfo
 const loading = ref(false)
 const stats = ref({ events: {}, voice: {}, system: {} })
+const statsVisible = ref(false)
 
 const pains = [
   { icon: '⌨️', title: '记录成本高', desc: '打开 App、选日期、填表单，临时想法常常来不及记录。' },
@@ -481,6 +489,14 @@ onMounted(() => {
   display: flex;
   align-items: center;
   justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+.block-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
 }
 .block-text,
 .block-note {
