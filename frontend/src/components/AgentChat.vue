@@ -458,6 +458,9 @@ onMounted(() => {
 })
 
 onBeforeUnmount(() => {
+  try { cancelRecording() } catch { /* ignore */ }   // 释放麦克风，避免卸载后 MediaRecorder 占麦
+  if (_progressTimer) { clearTimeout(_progressTimer); _progressTimer = null }
+  try { pageReader.deactivate() } catch { /* ignore */ }
   stopSpeak()
 })
 </script>

@@ -587,10 +587,14 @@ function splitSegments(text) {
 
 function createReaderWindow() {
   if (readerWindow && !readerWindow.isDestroyed()) return readerWindow
+  // 阅读器用独立 session：URL 来自 LLM 输出，可能是任意网页，
+  // 隔离默认 session 的麦克风/摄像头/定位授权，阅读器只需 DOM。
+  const readerSession = session.fromPartition('persist:reader')
+  readerSession.setPermissionRequestHandler((_wc, _perm, cb) => cb(false))
   readerWindow = new BrowserWindow({
     width: 900, height: 700, title: '声行 · 朗读',
     autoHideMenuBar: true, backgroundColor: '#ffffff',
-    webPreferences: { contextIsolation: true, nodeIntegration: false, sandbox: true },
+    webPreferences: { contextIsolation: true, nodeIntegration: false, sandbox: true, session: readerSession },
   })
   readerWindow.on('closed', () => { readerWindow = null; readerState = null })
   // 阅读器里点的外链仍在本窗口导航（保持可继续读），不弹系统浏览器
