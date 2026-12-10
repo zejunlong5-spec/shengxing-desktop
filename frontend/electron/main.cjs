@@ -711,38 +711,51 @@ async function loadAndExtract(url) {
   const win = createReaderWindow()
   readerState = null
   win.show()
+  let loadTimer = null
+  let ok = false
   try {
-    await Promise.race([
-      win.loadURL(url),
-      new Promise((_, rej) => setTimeout(() => rej(new Error('timeout')), 25000)),
-    ])
-  } catch (e) {
-    return { ok: false, error: '页面加载失败（' + (e.message || e) + '），可能是网络问题或地址不对。' }
+    try {
+      await Promise.race([
+        win.loadURL(url),
+        new Promise((_, rej) => {
+          loadTimer = setTimeout(() => rej(new Error('timeout')), 25000)
+        }),
+      ])
+    } catch (e) {
+      return { ok: false, error: '页面加载失败（' + (e.message || e) + '），可能是网络问题或地址不对。' }
+    } finally {
+      if (loadTimer) { clearTimeout(loadTimer); loadTimer = null }
+    }
+    await new Promise(r => setTimeout(r, 900))   // 给 SPA 一点渲染时间
+    let result = null
+    try {
+      // Readability 源码注入页面主世界（executeJavaScript 不受页面 CSP 限制），再执行提取；
+      // 用 JSON 字符串回传，避免结构化克隆边界问题。
+      const iife = ";(()=>{try{var d=document.cloneNode(true);var r=new Readability(d).parse();if(!r)return JSON.stringify({ok:false,reason:'no-article'});var t=(r.title||'')+'\\n'+(r.textContent||'');return JSON.stringify({ok:true,title:r.title||'',text:t});}catch(e){return JSON.stringify({ok:false,reason:String(e)});}})();"
+      const raw = await win.webContents.executeJavaScript(src + iife)
+      result = JSON.parse(raw)
+    } catch (e) {
+      return { ok: false, error: '提取失败：' + (e.message || e) }
+    }
+    if (!result || !result.ok || !result.text) {
+      return { ok: false, error: '这个页面的内容提取不了（可能是动态加载或被网站拦截），你可以换个页面试试。' }
+    }
+    // 12306 等页面 DOM 文本可能含百分号编码（如「武汉%2CWHN」），提取后统一解码，
+    // 让 LLM 总结要点与后续朗读都拿到干净文本。
+    result.text = decodePct(result.text)
+    if (result.title) result.title = decodePct(result.title)
+    const segments = splitSegments(result.text)
+    if (!segments.length) return { ok: false, error: '页面没有可朗读的文字。' }
+    readerState = { url, title: result.title || '', segments, index: 0 }
+    diag('read:load ok segs=' + segments.length + ' title=' + (result.title || ''))
+    ok = true
+    // text 给前端做 LLM 总结要点（截断避免超大）；segments 留在主进程供「下一段」
+    return { ok: true, title: result.title || '', segment: segments[0], total: segments.length, text: result.text.slice(0, 8000) }
+  } finally {
+    // 失败（含超时/提取失败/无内容）时关闭阅读器窗口：超时后 win.loadURL 仍在后台
+    // 导航，窗口会残留；close 可中止它。成功时保留窗口（readerState 已设）供「下一段」。
+    if (!ok && win && !win.isDestroyed()) { win.close() }
   }
-  await new Promise(r => setTimeout(r, 900))   // 给 SPA 一点渲染时间
-  let result = null
-  try {
-    // Readability 源码注入页面主世界（executeJavaScript 不受页面 CSP 限制），再执行提取；
-    // 用 JSON 字符串回传，避免结构化克隆边界问题。
-    const iife = ";(()=>{try{var d=document.cloneNode(true);var r=new Readability(d).parse();if(!r)return JSON.stringify({ok:false,reason:'no-article'});var t=(r.title||'')+'\\n'+(r.textContent||'');return JSON.stringify({ok:true,title:r.title||'',text:t});}catch(e){return JSON.stringify({ok:false,reason:String(e)});}})();"
-    const raw = await win.webContents.executeJavaScript(src + iife)
-    result = JSON.parse(raw)
-  } catch (e) {
-    return { ok: false, error: '提取失败：' + (e.message || e) }
-  }
-  if (!result || !result.ok || !result.text) {
-    return { ok: false, error: '这个页面的内容提取不了（可能是动态加载或被网站拦截），你可以换个页面试试。' }
-  }
-  // 12306 等页面 DOM 文本可能含百分号编码（如「武汉%2CWHN」），提取后统一解码，
-  // 让 LLM 总结要点与后续朗读都拿到干净文本。
-  result.text = decodePct(result.text)
-  if (result.title) result.title = decodePct(result.title)
-  const segments = splitSegments(result.text)
-  if (!segments.length) return { ok: false, error: '页面没有可朗读的文字。' }
-  readerState = { url, title: result.title || '', segments, index: 0 }
-  diag('read:load ok segs=' + segments.length + ' title=' + (result.title || ''))
-  // text 给前端做 LLM 总结要点（截断避免超大）；segments 留在主进程供「下一段」
-  return { ok: true, title: result.title || '', segment: segments[0], total: segments.length, text: result.text.slice(0, 8000) }
 }
 
 ipcMain.handle('read:load', async (_evt, url) => {
