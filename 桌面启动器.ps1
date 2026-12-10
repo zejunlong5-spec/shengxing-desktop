@@ -1,5 +1,5 @@
 ﻿﻿<#
-  语音日历 · 桌面应用启动器
+  声行 · 桌面应用启动器
   双击桌面快捷方式即：启动后端 + 前端，用独立窗口打开，关闭窗口自动停服。
 #>
 $ErrorActionPreference = 'Stop'
@@ -92,7 +92,7 @@ try {
     Wait-Process -Id $app.Id -ErrorAction SilentlyContinue
 } catch {
     Add-Type -AssemblyName System.Windows.Forms
-    [System.Windows.Forms.MessageBox]::Show($_.Exception.Message, '语音日历 启动失败', 'OK', 'Error') | Out-Null
+    [System.Windows.Forms.MessageBox]::Show($_.Exception.Message, '声行 启动失败', 'OK', 'Error') | Out-Null
 } finally {
     Stop-Started
 }

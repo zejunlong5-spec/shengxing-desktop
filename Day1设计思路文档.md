@@ -1176,13 +1176,13 @@ async def lifespan(app: FastAPI):
     init_db()
     set_broadcast(broadcast)       # 注入 broadcast，解除循环依赖
     start_reminder_loop(interval=30)
-    logger.info("语音日历服务启动")
+    logger.info("声行服务启动")
     yield
     # ── 关闭 ────────────────────────────────────────────────────
     logger.info("服务关闭")
 
 
-app = FastAPI(title="语音日历 API", version="1.0.0", lifespan=lifespan)
+app = FastAPI(title="声行 API", version="1.0.0", lifespan=lifespan)
 
 app.add_middleware(
     CORSMiddleware,
@@ -1255,7 +1255,7 @@ uvicorn main:app --reload --port 8000
 ```
 INFO  数据库初始化完成: .../calendar.db
 INFO  提醒线程启动，扫描间隔 30s
-INFO  语音日历服务启动
+INFO  声行服务启动
 INFO  Uvicorn running on http://127.0.0.1:8000
 ```
 

@@ -1057,7 +1057,7 @@ async function handleSubmit() {
 <template>
   <div class="app-container">
     <header class="app-header">
-      <h1 class="app-title">📅 语音日历</h1>
+      <h1 class="app-title">📅 声行</h1>
       <VoiceButton />
     </header>
 

@@ -1045,7 +1045,7 @@ async def lifespan(app: FastAPI):
     bind_loop(asyncio.get_running_loop())   # Day3：让后台线程能跨线程推 SSE
     set_broadcast(broadcast)                # Day1：注入广播，解除循环依赖
     start_reminder_loop(interval=30)        # Day3：select_due 版提醒轮询
-    logger.info("语音日历服务启动")
+    logger.info("声行服务启动")
     yield
     # ── 关闭 ────────────────────────────────────────────────────
     stop_reminder_loop()                    # Day3：优雅停止后台线程
@@ -1643,7 +1643,7 @@ cd frontend && npm install && npm run dev
 INFO  数据库初始化完成: .../calendar.db
 INFO  SSE 已绑定事件循环          ← Day3：bind_loop
 INFO  提醒线程启动，扫描间隔 30s   ← Day3：select_due 版
-INFO  语音日历服务启动
+INFO  声行服务启动
 INFO  Uvicorn running on http://127.0.0.1:8000
 ```
 
@@ -1755,7 +1755,7 @@ data: {"type":"reminder","event":{"id":7,"title":"测试提醒","event_date":"20
 - （可选）断网时日/月视图回退到 IndexedDB 缓存
 - Day2 的四意图端到端流程全部回归通过
 
-至此，语音日历的「增删改查 + 语音四意图 + 到点提醒 + 防冲突 + 打磨」闭环可完整演示。
+至此，声行的「增删改查 + 语音四意图 + 到点提醒 + 防冲突 + 打磨」闭环可完整演示。
 
 ---
 
