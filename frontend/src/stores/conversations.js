@@ -40,10 +40,18 @@ export const useConversationsStore = defineStore('conversations', {
       if (this._initialized) return
       this._initialized = true
       try {
-        const id = (await E()?.chatGetActiveSession?.()) || null
+        // 后端冷启动可能尚未就绪：主进程 ensureActiveSession 已内置重试，这里再补一层，避免过早拿到 null 后误选最新会话。
+        let id = null
+        for (let attempt = 0; attempt < 4; attempt++) {
+          id = (await E()?.chatGetActiveSession?.()) || null
+          if (id) break
+          if (attempt < 3) await new Promise((r) => setTimeout(r, 400))
+        }
         if (id) this.activeId = id
-      } catch { /* ignore */ }
+      } catch {}
       await this.refreshSessions()
+      // 主进程始终没给出活跃会话（后端长时间不可用）才退而取列表第一项；主进程就绪后会通过
+      // chat:active-session-changed 广播纠正为权威 id，避免界面长期停在错误的最新会话上。
       if (!this.activeId && this.sessions.length) this.activeId = this.sessions[0].id
       if (this.activeId) await this.loadMessages(this.activeId)
     },

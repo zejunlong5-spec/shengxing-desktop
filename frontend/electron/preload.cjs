@@ -18,6 +18,10 @@ contextBridge.exposeInMainWorld('electron', {
   // ── 屏幕读取：截主屏 → 后端视觉模型提取关键信息 ────────────────
   /** 截取当前主屏，返回 {ok, image(base64)} 或 {ok:false,error} */
   screenCapture: () => ipcRenderer.invoke('screen:capture'),
+  /** 读系统剪贴板文本（盲人复制网址后朗读用）→ {ok,text} 或 {ok:false,error} */
+  readClipboardText: () => ipcRenderer.invoke('clipboard:read-text'),
+  /** 桌宠监听：主进程检测到剪贴板出现新网址 → 主动提醒盲人说「读一下」→ {url} */
+  onClipboardUrl: (cb) => ipcRenderer.on('pet:clipboard-url', (_e, p) => cb(p)),
 
   // ── 桌宠「小伴」──────────────────────────────────────────────
   /** 主窗口 → 桌宠：把语音状态（idle/listening/speaking/...）同步给形象 */
@@ -88,6 +92,8 @@ contextBridge.exposeInMainWorld('electron', {
   onPetWakeResume: (cb) => ipcRenderer.on('pet:wake-resume', () => cb()),
   /** 测试：启动时设 VOICE_CALENDAR_SELFTEST=1 → 桌宠自动跑项3/项2 自检（结果进 crash.log） */
   petSelfTestEnabled: () => !!process.env.VOICE_CALENDAR_SELFTEST,
+  /** 测试：主进程通知桌宠跑自检（VOICE_CALENDAR_SELFTEST=1 时由主进程经 IPC 下发，绕开沙箱 env） */
+  onPetRunSelfTest: (cb) => ipcRenderer.on('pet:run-selftest', () => cb()),
 
   // ── 页面感知：进入 12306 / 携程 / 高德 等服务页时主进程主动通知桌宠 ──
   /** 桌宠窗口监听：进入某服务页（自动问候 + 进入页面模式持续听指令） */

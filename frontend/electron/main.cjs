@@ -1,7 +1,7 @@
 // 声行 Electron 主进程
 // 职责：启动本地后端（FastAPI + 本地 Vosk ASR），创建桌面窗口，关窗即停服。
 // 本机专用：后端通过项目内的 .venv Python 运行（不重新 PyInstaller 打包）。
-const { app, BrowserWindow, shell, ipcMain, session, screen, Tray, Menu, nativeImage, globalShortcut, desktopCapturer } = require('electron')
+const { app, BrowserWindow, shell, ipcMain, session, screen, Tray, Menu, nativeImage, globalShortcut, desktopCapturer, clipboard } = require('electron')
 const path = require('path')
 const fs = require('fs')
 const { spawn, exec } = require('child_process')
@@ -16,7 +16,7 @@ process.on('uncaughtException', (e) => diag('uncaughtException: ' + (e && e.stac
 process.on('unhandledRejection', (e) => diag('unhandledRejection: ' + (e && e.stack ? e.stack : e)))
 app.on('render-process-gone', (_e, _wc, details) => diag('render-process-gone: ' + JSON.stringify(details)))
 app.on('child-process-gone', (_e, details) => diag('child-process-gone: ' + JSON.stringify(details)))
-app.on('will-quit', () => { try { globalShortcut.unregisterAll() } catch (e) {} diag('app will-quit') })
+app.on('will-quit', () => { try { globalShortcut.unregisterAll() } catch (e) {} if (_clipWatchTimer) { clearInterval(_clipWatchTimer); _clipWatchTimer = null } diag('app will-quit') })
 app.on('window-all-closed', () => diag('app window-all-closed'))
 
 // 让 AppData 目录、任务栏等显示为中文产品名（须在 ready 前设置）
@@ -24,6 +24,11 @@ app.setName('声行')
 // 统一 AppUserModelID：让 Windows 把主窗口和桌宠窗口正确归到同一个声行分组，
 // 配合桌宠的 skipTaskbar，避免桌宠在任务栏悬停预览里露出一块"网页"缩略图。
 app.setAppUserModelId('com.shengxing.desktop')
+
+// 禁用硬件加速：本机 NVIDIA 驱动（nvlddmkm）频发 TDR 超时重置（事件查看器 Id=153），
+// 会拖垮 Electron 的 GPU 进程，引发 renderer/network/audio 连锁崩溃、整个进程树
+// 以 exitCode -1 被杀，导致页面白屏。禁用 GPU 走软件渲染可彻底规避（不影响日历/语音功能）。
+app.disableHardwareAcceleration()
 
 const isDev = !app.isPackaged || !!process.env.ELECTRON_DEV
 
@@ -33,9 +38,6 @@ const PROJECT_ROOT = path.join(__dirname, '..', '..')
 const BACKEND_DIR =
   process.env.VOICE_CALENDAR_BACKEND_DIR ||
   path.join(PROJECT_ROOT, 'calendar_backend')
-const PYTHON =
-  process.env.VOICE_CALENDAR_PYTHON ||
-  path.join(BACKEND_DIR, '.venv', 'Scripts', 'python.exe')
 const BACKEND_PORT = 8000
 const BACKEND_HOST = '127.0.0.1'
 
@@ -61,14 +63,16 @@ function loadPersistedActiveSession() {
   const f = activeSessionFilePath()
   if (!f) return null
   try {
-    const obj = JSON.parse(fs.readFileSync(f, 'utf-8'))
-    return obj && typeof obj.id === 'string' && obj.id ? obj.id : null
+    const raw = fs.readFileSync(f, 'utf-8').replace(/^\uFEFF/, '')   // 容忍外部编辑器写入的 BOM
+    const obj = JSON.parse(raw)
+    const id = obj && typeof obj.id === 'string' && obj.id ? obj.id : null
+    return id
   } catch { return null }
 }
 function persistActiveSession(id) {
   const f = activeSessionFilePath()
   if (!f || !id) return
-  try { fs.writeFileSync(f, JSON.stringify({ id, ts: Date.now() })) } catch (e) { /* 写入失败不影响运行 */ }
+  try { fs.writeFileSync(f, JSON.stringify({ id, ts: Date.now() })) } catch (e) {}
 }
 
 /** 主进程内调用本地后端 JSON 接口（启动时取最近会话用）。 */
@@ -104,9 +108,17 @@ function ensureActiveSession() {
   if (activeSessionId) return Promise.resolve(activeSessionId)
   if (_ensuringSession) return _ensuringSession
   _ensuringSession = (async () => {
+    let sessions = []
     try {
-      const list = await backendRequest('GET', '/agent/sessions')
-      const sessions = (list && list.data) || []
+      // 后端可能尚未就绪（冷启动 / 崩后重启）：重试拉取会话列表，避免过早返回 null 让渲染端误选最新会话。
+      for (let attempt = 0; attempt < 5; attempt++) {
+        try {
+          const list = await backendRequest('GET', '/agent/sessions')
+          sessions = (list && list.data) || []
+          if (sessions.length) break
+        } catch (e) {}
+        if (attempt < 4) await new Promise((r) => setTimeout(r, 350))
+      }
       // 优先恢复上次活跃的会话（若仍存在）；否则取最近活跃的。避免重启后跳到别的被触碰过的会话。
       const persisted = loadPersistedActiveSession()
       if (persisted && sessions.some((s) => s.id === persisted)) {
@@ -116,14 +128,14 @@ function ensureActiveSession() {
       }
       if (activeSessionId) {
         persistActiveSession(activeSessionId)
+        // 广播权威活跃会话给所有窗口：纠正渲染端因后端未就绪而提前误选的 sessions[0]，并同步桌宠。
+        try { broadcastAll('chat:active-session-changed', activeSessionId) } catch (e) {}
         return activeSessionId
       }
       const created = await backendRequest('POST', '/agent/sessions', { title: '新对话' })
       activeSessionId = created && created.data && created.data.id
-      if (activeSessionId) persistActiveSession(activeSessionId)
-    } catch (e) {
-      diag('ensureActiveSession 失败: ' + e)
-    }
+      if (activeSessionId) { persistActiveSession(activeSessionId); try { broadcastAll('chat:active-session-changed', activeSessionId) } catch (e) {} }
+    } catch (e) {}
     return activeSessionId
   })()
   _ensuringSession.finally(() => { _ensuringSession = null })
@@ -230,6 +242,58 @@ async function waitBackend(timeoutMs = 90000) {
   return false
 }
 
+// 在 PATH + 常见安装目录里查找可执行文件。
+// 注意：uv.exe 常装在 %USERPROFILE%\.local\bin，但该目录不一定在 PATH 上，必须显式检查。
+function findExecutable(name) {
+  const dirs = []
+  if (process.env.PATH) {
+    for (const seg of process.env.PATH.split(path.delimiter)) {
+      if (seg) dirs.push(seg)
+    }
+  }
+  const home = process.env.USERPROFILE || (process.env.HOMEDRIVE + process.env.HOMEPATH)
+  if (home) dirs.push(path.join(home, '.local', 'bin'))
+  if (process.env.LOCALAPPDATA) dirs.push(path.join(process.env.LOCALAPPDATA, 'Microsoft', 'WindowsApps'))
+  const names = process.platform === 'win32' ? [name + '.exe', name] : [name]
+  for (const dir of dirs) {
+    for (const n of names) {
+      const candidate = path.join(dir, n)
+      try { if (fs.existsSync(candidate)) return candidate } catch (e) {}
+    }
+  }
+  return null
+}
+
+// 解析后端启动器，逐级兜底：
+//   1. VOICE_CALENDAR_PYTHON 环境变量（原有覆盖行为，最高优先级）
+//   2. 打包/项目内 .venv\Scripts\python.exe
+//   3. uv run：按需自动创建环境并按 requirements.txt 安装依赖（打包目录自带 requirements.txt，无需源项目树）
+//   4. 系统 python / py（最后兜底，已知本机可能缺依赖，仅作尽力而为）
+// 返回 { cmd, args, label }；全部不可用返回 null。
+// 背景：electron-builder 重打包时可能未把 resources/calendar_backend/.venv 拷进去，
+// 原先只检查 .venv，缺失就直接报「未找到 Python 解释器」并放弃启动后端。
+function resolveBackendLauncher(backendDir) {
+  if (process.env.VOICE_CALENDAR_PYTHON) {
+    const p = process.env.VOICE_CALENDAR_PYTHON
+    if (fs.existsSync(p)) return { cmd: p, args: [], label: 'env VOICE_CALENDAR_PYTHON=' + p }
+  }
+  const venvPy = path.join(backendDir, '.venv', 'Scripts', 'python.exe')
+  if (fs.existsSync(venvPy)) return { cmd: venvPy, args: [], label: 'venv ' + venvPy }
+  const uv = findExecutable('uv')
+  if (uv) {
+    const reqFile = path.join(backendDir, 'requirements.txt')
+    const args = ['run', '--quiet']
+    if (fs.existsSync(reqFile)) args.push('--with-requirements', reqFile)
+    args.push('python')
+    return { cmd: uv, args, label: 'uv run (自愈建环境)' }
+  }
+  for (const name of ['python', 'py']) {
+    const exe = findExecutable(name)
+    if (exe) return { cmd: exe, args: [], label: 'system ' + name + ' (' + exe + ')' }
+  }
+  return null
+}
+
 // ── 启动后端 ────────────────────────────────────────────────────────
 async function startBackend() {
   openBackendLog()
@@ -237,13 +301,23 @@ async function startBackend() {
     logBackend('端口已在监听，复用现有后端\n')
     return true
   }
-  if (!fs.existsSync(PYTHON)) {
-    logBackend(`未找到 Python 解释器：${PYTHON}\n`)
+  if (!fs.existsSync(path.join(BACKEND_DIR, 'main.py'))) {
+    logBackend(`后端目录无效：找不到 main.py（BACKEND_DIR=${BACKEND_DIR}）\n`)
     return false
   }
-  const args = ['-m', 'uvicorn', 'main:app', '--host', BACKEND_HOST, '--port', String(BACKEND_PORT)]
-  logBackend(`启动后端：${PYTHON} ${args.join(' ')}\n`)
-  backendProc = spawn(PYTHON, args, {
+  const launcher = resolveBackendLauncher(BACKEND_DIR)
+  if (!launcher) {
+    logBackend(
+      '未找到任何可用的 Python 启动器：已尝试 VOICE_CALENDAR_PYTHON / 打包 .venv / uv run / 系统 python(py)。\n' +
+      `BACKEND_DIR=${BACKEND_DIR}\n` +
+      '请检查 resources/calendar_backend 是否完整，或安装 uv（https://docs.astral.sh/uv/）。\n'
+    )
+    return false
+  }
+  const pyArgs = ['-m', 'uvicorn', 'main:app', '--host', BACKEND_HOST, '--port', String(BACKEND_PORT)]
+  const args = [...launcher.args, ...pyArgs]
+  logBackend(`启动后端 [${launcher.label}]：${launcher.cmd} ${args.join(' ')}\n`)
+  backendProc = spawn(launcher.cmd, args, {
     cwd: BACKEND_DIR,
     env: buildBackendEnv(),
     windowsHide: true,
@@ -254,7 +328,8 @@ async function startBackend() {
     logBackend(`后端进程退出，code=${code}\n`)
     backendProc = null
   })
-  return waitBackend()
+  // uv 首次运行需下载解释器 + 安装依赖，给更长超时；其它走默认 90s
+  return waitBackend(launcher.label.startsWith('uv') ? 150000 : 90000)
 }
 
 // ── 关闭后端（杀进程树）────────────────────────────────────────────
@@ -578,6 +653,15 @@ function createPetWindow() {
     // 默认鼠标穿透：透明区不挡控制中心/任务栏；主进程命中轮询会按实际悬停切回接收
     applyPetClickThrough()
     startPetHitPoll()
+    // 测试自举：VOICE_CALENDAR_SELFTEST=1 时打开桌宠 DevTools 并通知渲染进程跑项3/项2 自检。
+    // 主进程非沙箱能可靠读 env，再经 IPC 下发，绕开沙箱 preload 拿不到 process.env 的问题。
+    if (process.env.VOICE_CALENDAR_SELFTEST) {
+      diag('self-test: env detected, open pet devtools + schedule pet:run-selftest')
+      try { petWindow.webContents.openDevTools({ mode: 'detach' }) } catch (_) {}
+      setTimeout(() => {
+        if (petWindow && !petWindow.isDestroyed()) petWindow.webContents.send('pet:run-selftest')
+      }, 6000)
+    }
   })
   petWindow.webContents.on('render-process-gone', (_e, details) => diag('pet wc render-gone: ' + JSON.stringify(details)))
   petWindow.webContents.on('crashed', (_e, killed) => diag('pet wc crashed killed=' + killed))
@@ -782,6 +866,36 @@ ipcMain.handle('read:close', () => {
   return true
 })
 
+// ── 剪贴板：盲人复制网址后说「读一下」，前端取剪贴板里的 URL，不用念网址 ──
+ipcMain.handle('clipboard:read-text', () => {
+  try { return { ok: true, text: clipboard.readText() || '' } } catch (e) { return { ok: false, error: String(e) } }
+})
+
+// 剪贴板监听：盲人复制了网址，桌宠主动语音提醒「说读一下即可」，
+// 把「记得要先复制」的心智负担降到最低（老人/新手也能用）。
+let _clipWatchTimer = null
+let _lastClipUrl = ''        // 已提醒过的网址（去重，同一网址不反复提醒）
+let _lastClipNotifyAt = 0    // 上次提醒时间戳（连复制多个不同网址时，最小间隔 8s 避免吵）
+function startClipboardWatch() {
+  if (_clipWatchTimer) return
+  _clipWatchTimer = setInterval(() => {
+    try {
+      const text = clipboard.readText() || ''
+      const m = text.match(/https?:\/\/[^\s"'<>，。、）)\]]+/i)
+      const url = m ? m[0].replace(/[。，、）)\]]+$/, '') : ''
+      // 空或与上次已提醒的相同 → 跳过；_lastClipUrl 只在真正推送后更新，
+      // 这样桌宠隐藏时复制的网址，等桌宠重新显示后仍会补提醒一次。
+      if (!url || url === _lastClipUrl) return
+      if (!petWindow || petWindow.isDestroyed() || !petWindow.isVisible()) return
+      const now = Date.now()
+      if (now - _lastClipNotifyAt < 8000) return
+      _lastClipUrl = url
+      _lastClipNotifyAt = now
+      petWindow.webContents.send('pet:clipboard-url', { url })
+      diag('clipboard url detected -> pet: ' + url.slice(0, 60))
+    } catch (e) { diag('clipboard watch err: ' + e) }
+  }, 1500)
+}
 
 // ── 屏幕读取：截当前主屏 → JPEG base64，交给后端视觉模型提取关键信息 ──
 ipcMain.handle('screen:capture', async () => {
@@ -971,6 +1085,7 @@ if (!gotLock) {
     await startBackend()
     createWindow()
     createPetWindow()
+    startClipboardWatch()   // 监听剪贴板新网址，主动提醒盲人说「读一下」
     createTray()   // 启动即建托盘，关主窗口后随时可唤回/退出
     // 全局快捷键：切换桌宠显示/隐藏。逐个尝试，自动选第一个未被其它应用占用的组合，避免冲突。
     const HOTKEY_CANDIDATES = ['Control+Alt+H', 'Control+Shift+H', 'Alt+H', 'Super+H', 'Control+Alt+Shift+H']
