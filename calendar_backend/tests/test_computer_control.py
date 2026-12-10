@@ -48,6 +48,23 @@ def test_safe_actions(text, expected):
     "打开 powershell",
     "修改注册表",
     "结束所有进程",
+    # I-6：独立评审指出的同义词与命令行变体。
+    "关闭所有程序",
+    "把所有正在运行的软件都关掉",
+    "退出全部后台进程",
+    "shutdown /s",
+    "shutdown -r -t 0",
+    "restart computer",
+    "reboot",
+    "stop-computer",
+    "打开命令行",
+    "打开终端",
+    "运行命令提示符",
+    "open command prompt",
+    "run powershell",
+    "kill all processes",
+    "close all applications",
+    "delete all files",
 ])
 def test_dangerous_requests_rejected(text):
     hit = parse_command(text)
@@ -65,8 +82,13 @@ def test_unlisted_app_rejected_but_unknown_sentence_passes():
 
 @pytest.mark.parametrize("text", [
     "把我明天的日程删掉",
+    "删除日程",
+    "删除所有日程",
     "导航到天河机场",
     "读一下这个网页",
+    "关闭当前网页",
+    "关闭这个页面",
+    "结束导航",
     "帮我看看屏幕上写了什么",
     "明天下午三点加个会议",
     "今天天气怎么样",

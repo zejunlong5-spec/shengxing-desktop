@@ -26,12 +26,49 @@ _MEDIA = (
     ("media_next", r"(下一首|下一首歌|切歌|下一曲)"),
     ("media_previous", r"(上一首|上一首歌|上一曲)"),
 )
-# 仅拒绝可能影响系统/文件安全的电脑操作；不要拦截“删除日程”。
+# 仅拒绝可能影响系统/文件安全的电脑操作；不要拦截“删除日程/关闭页面”。
 _DANGEROUS_RE = re.compile(
-    r"(关机|重启|重新启动|注销|休眠|睡眠|"
-    r"格式化|清空硬盘|删除文件|删除所有|批量删除|格式化磁盘|"
-    r"关闭电脑|关掉电脑|执行命令|运行脚本|打开cmd|打开命令提示符|"
-    r"打开powershell|注册表|结束所有进程)",
+    r"("
+    # 电源、注销与磁盘操作。
+    r"关机|重启|重新启动|注销|休眠|睡眠|"
+    r"格式化|清空硬盘|删除(?:所有|全部|批量)?\s*(?:文件|文件夹|资料|数据)|"
+    r"批量删除\s*(?:文件|文件夹|资料|数据)|格式化磁盘|"
+    r"(?<![A-Za-z])(?:delete|erase|remove|wipe)\s+(?:all\s+)?(?:files?|folders?|data)"
+    r"(?![A-Za-z])|"
+    r"关闭电脑|关掉电脑|"
+    r"(?<![A-Za-z])shutdown(?![A-Za-z])|(?<![A-Za-z])reboot(?![A-Za-z])|"
+    r"(?<![A-Za-z])restart\s+(?:the\s+)?(?:computer|pc|laptop)(?![A-Za-z])|"
+    r"(?<![A-Za-z])(?:restart|stop)\s*-\s*computer(?![A-Za-z])|"
+    r"(?<![A-Za-z])(?:power|turn|shut)\s+(?:off|down)\s+"
+    r"(?:the\s+)?(?:computer|pc|laptop)(?![A-Za-z])|"
+    r"(?<![A-Za-z])(?:log|sign)\s+(?:off|out)(?![A-Za-z])|"
+    # 命令行、脚本与系统管理工具。
+    r"执行命令|运行脚本|注册表|任务管理器|设备管理器|磁盘管理|计算机管理|"
+    r"组策略|本地安全策略|服务管理器|控制面板|"
+    r"(?:打开|启动|开启|运行|执行|进入|调出)\s*"
+    r"(?:windows\s*)?(?:管理员\s*)?"
+    r"(?:cmd(?:\.exe)?|powershell(?:\.exe)?|pwsh(?:\.exe)?|"
+    r"命令提示符|命令行(?:界面)?|终端|控制台)|"
+    r"(?<![A-Za-z])(?:open|launch|start|run|execute|enter)\s+(?:the\s+)?"
+    r"(?:windows\s+)?(?:command\s+prompt|cmd(?:\.exe)?|"
+    r"powershell(?:\.exe)?|pwsh(?:\.exe)?|terminal)(?![A-Za-z])|"
+    r"(?<![A-Za-z])(?:cmd(?:\.exe)?|powershell(?:\.exe)?|pwsh(?:\.exe)?)"
+    r"\s*(?:/|-{1,2})\s*[A-Za-z]|"
+    r"(?<![A-Za-z])(?:taskmgr|regedit|gpedit|msconfig|services\.msc)(?![A-Za-z])|"
+    # 批量结束程序/进程/任务；单独关闭网页或页面不命中。
+    r"(?:关闭|关掉|结束|终止|退出|杀掉|杀死|清理)(?:掉)?\s*"
+    r"(?:所有|全部|一切)(?:正在运行的|当前运行的|运行中的|后台运行的|后台的|后台|打开的)?\s*的?\s*"
+    r"(?:程序|软件|应用程序|应用|进程|任务)|"
+    r"(?:所有|全部|一切)(?:正在运行的|当前运行的|运行中的|后台运行的|后台的|后台|打开的)?\s*的?\s*"
+    r"(?:程序|软件|应用程序|应用|进程|任务)[^，。；!?！？]{0,6}"
+    r"(?:关闭|关掉|结束|终止|退出|杀掉|杀死|清理)|"
+    r"(?<![A-Za-z])(?:close|quit|exit|end|terminate|kill|stop|shut\s+down)\s+"
+    r"(?:all|every)\s+(?:running\s+)?"
+    r"(?:programs?|applications?|apps?|software|processes|tasks|windows)(?![A-Za-z])|"
+    # “关闭当前窗口”尚未支持，明确拒绝；不扩大到页面/网页。
+    r"(?:关闭|关掉|结束)\s*(?:当前|此|这个)?\s*窗口|"
+    r"(?<![A-Za-z])close\s+(?:the\s+)?(?:current|this)\s+window(?![A-Za-z])"
+    r")",
     re.I,
 )
 
