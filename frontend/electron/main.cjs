@@ -533,6 +533,9 @@ function togglePet() {
     applyPetClickThrough()
     startPetHitPoll()
     petWindow.show()
+    // 从隐藏恢复时重新断言置顶（hide/show 过程中 TOPMOST 可能被系统清掉）
+    try { petWindow.setAlwaysOnTop(true, 'floating') } catch (e) {}
+    assertPetTopmost(petWindow)
     try { petWindow.webContents.send('pet:wake-resume') } catch (e) {}
     try { petWindow.webContents.send('pet:shown') } catch (e) {}   // 召唤出来 → 桌宠挥手打招呼
     diag('桌宠已显示')
@@ -621,6 +624,10 @@ function createWindow() {
 // 仍会把小伴当成普通窗口，在悬停预览里显示成一块"网页"。加 WS_EX_TOOLWINDOW(0x80) 后，
 // 标准任务栏、Alt-Tab 以及大多数 Dock 都会按惯例过滤掉它。
 let applyToolWindow = () => {}
+// 显式断言/自愈 WS_EX_TOPMOST：GPU 驱动 TDR 重置、资源管理器重启、第三方窗口管理工具
+// 干预，或 Electron 对 focusable:false 透明窗口的处理，都可能让 alwaysOnTop 在运行中丢失，
+// 小伴随之被普通窗口压住。仅在检测到 TOPMOST 位缺失时才用 HWND_TOPMOST 恢复。
+let assertPetTopmost = () => {}
 // 取鼠标左键 / Esc 状态原始值（GetAsyncKeyState；koffi 加载失败时为 null，菜单外部关闭自动降级，不影响窗口内关闭）
 let getLButtonState = null
 let getEscState = null
@@ -650,6 +657,21 @@ try {
         diag('pet: applied WS_EX_TOOLWINDOW, ex=0x' + GetWindowLongPtrW(hwnd, GWL_EXSTYLE).toString(16))
       }
     } catch (e) { diag('applyToolWindow err: ' + e) }
+  }
+  const WS_EX_TOPMOST = 0x8n
+  const HWND_TOPMOST = -1n
+  // NOSIZE(0x1)|NOMOVE(0x2)|NOACTIVATE(0x10)：只改 z-order，不动位置/尺寸/不抢焦点
+  const SWP_TOPMOST_FLAGS = 0x0001 | 0x0002 | 0x0010
+  assertPetTopmost = (win) => {
+    try {
+      if (!win || win.isDestroyed() || !win.isVisible()) return
+      const hwnd = win.getNativeWindowHandle().readBigUInt64LE(0)
+      const ex = BigInt(GetWindowLongPtrW(hwnd, GWL_EXSTYLE))
+      if (!(ex & WS_EX_TOPMOST)) {
+        const ok = SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_TOPMOST_FLAGS)
+        diag('pet: TOPMOST missing -> restored ok=' + ok + ' ex=0x' + GetWindowLongPtrW(hwnd, GWL_EXSTYLE).toString(16))
+      }
+    } catch (e) { diag('assertPetTopmost err: ' + e) }
   }
 } catch (e) { diag('koffi init failed: ' + e) }
 
@@ -740,6 +762,18 @@ function startPetHitPoll() {
 function stopPetHitPoll() {
   if (petHitPoll) { clearInterval(petHitPoll); petHitPoll = null }
 }
+// 置顶自愈：每 5s 只读一次 EXSTYLE，仅在 TOPMOST 丢失时才 SetWindowPos 恢复，平时零干扰。
+let petTopmostPoll = null
+function startPetTopmostWatch() {
+  if (petTopmostPoll) return
+  petTopmostPoll = setInterval(() => {
+    if (!petWindow || petWindow.isDestroyed()) { stopPetTopmostWatch(); return }
+    assertPetTopmost(petWindow)
+  }, 5000)
+}
+function stopPetTopmostWatch() {
+  if (petTopmostPoll) { clearInterval(petTopmostPoll); petTopmostPoll = null }
+}
 function createPetWindow() {
   const DIST = path.join(__dirname, '..', 'dist')
   petWindow = new BrowserWindow({
@@ -795,9 +829,13 @@ function createPetWindow() {
     petWindow.setSkipTaskbar(true)
     // 加 WS_EX_TOOLWINDOW：让 Lume Dock 等第三方 Dock 也不再枚举到小伴窗口
     applyToolWindow(petWindow)
+    // 显式断言置顶：构造参数 alwaysOnTop 在 focusable:false 的透明窗口上可能未落到 Win32
+    try { petWindow.setAlwaysOnTop(true, 'floating') } catch (e) {}
+    assertPetTopmost(petWindow)
     // 默认鼠标穿透：透明区不挡控制中心/任务栏；主进程命中轮询会按实际悬停切回接收
     applyPetClickThrough()
     startPetHitPoll()
+    startPetTopmostWatch()
     // 测试自举：VOICE_CALENDAR_SELFTEST=1 时打开桌宠 DevTools 并通知渲染进程跑项3/项2 自检。
     // 主进程非沙箱能可靠读 env，再经 IPC 下发，绕开沙箱 preload 拿不到 process.env 的问题。
     if (process.env.VOICE_CALENDAR_SELFTEST) {
@@ -815,7 +853,7 @@ function createPetWindow() {
     if (isMainFrame) diag(`pet did-fail-load code=${errorCode} desc=${errorDescription} url=${validatedURL}`)
   })
   petWindow.webContents.on('crashed', (_e, killed) => diag('pet wc crashed killed=' + killed))
-  petWindow.on('closed', () => { diag('petWindow closed'); stopPetHitPoll(); petWindow = null })
+  petWindow.on('closed', () => { diag('petWindow closed'); stopPetHitPoll(); stopPetTopmostWatch(); petWindow = null })
 }
 
 // ── 进入服务页自动问候 + 导航态：12306 / 携程 / 飞猪 / 去哪儿 / 高德 ──
