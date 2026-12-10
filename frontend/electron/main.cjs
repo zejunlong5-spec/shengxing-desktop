@@ -670,6 +670,13 @@ function getReadabilitySrc() {
   return _readabilitySrc
 }
 
+// 解码文本中残留的 URL 百分号编码（如 12306 页面的「武汉%2CWHN」），
+// 仅当存在 %XX（百分号+两位十六进制）模式且解码成功时替换，避免误伤正常百分号。
+function decodePct(text) {
+  if (typeof text !== 'string' || !/%[0-9A-Fa-f]{2}/.test(text)) return text
+  try { return decodeURIComponent(text) } catch { return text }
+}
+
 // 正文切成适合朗读的小段：在句号/问号处断开，每段约 80~140 字
 function splitSegments(text) {
   const raw = String(text || '').replace(/\s+/g, ' ').trim()
