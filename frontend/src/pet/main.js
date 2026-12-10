@@ -17,6 +17,7 @@ import hover from '../assets/pet/hover.png'
 import dragging from '../assets/pet/dragging.png'
 import { watch } from 'vue'
 import { useWakeWord } from '../composables/useWakeWord'
+import { usePageReader } from '../composables/usePageReader'
 
 const IMGS = { idle, listening, speaking, confirm, gesture, puzzled,
   recording, thinking, welcome, reminder, navigate, located, error, goodbye, hover, dragging }
@@ -60,8 +61,21 @@ let inRecording = false  // 正在录音
 let stopRecordingFn = null
 let cancelRequested = false   // 录音/思考/播报中再点一下 = 取消本轮，回到待机（不识别、不重听）
 let mediaRecorder = null, audioChunks = []
+// 项3：ASR 置信度低于此值 → 反问「你说的是『XX』吗？」再确认
+// （whisper 置信度 = exp(avg_logprob)，干净音频通常 0.7+；调低可减少误触发反问）
+const ASR_CONFIRM_THRESHOLD = 0.5
 let audioCtx = null, energyActive = false
 let rafId = null, currentAudio = null
+
+// ── 项3/项2 测试支撑（仅 DevTools / 自检用，正常用户零影响）─────────
+let _injectedAsr = []        // 免麦注入的 ASR 结果队列，doAsr 依次消费
+let _injectNextBlob = false  // 录音中注入：让 onstop 解析出假 blob 走注入流程
+const _testEvents = []       // 测试事件日志（带时间戳），供 selfTest 断言
+function _tlog(...a){
+  const m = a.map(x => (x && typeof x === 'object') ? JSON.stringify(x) : String(x)).join(' ')
+  console.log('[test]', m)
+  _testEvents.push({ t: Date.now(), m })
+}
 
 function log(...a){ console.log('[pet]', ...a) }
 function el(id){ return document.getElementById(id) }
@@ -163,6 +177,13 @@ function init(){
   window.electron?.onPetShown?.(() => greetSummon())
   // 主进程检测到点到窗口外 → 关闭右键菜单（桌宠 focusable:false，不依赖 window.blur）
   window.electron?.onPetHideMenu?.(() => hideMenu())
+
+  // 统一会话：拉取当前活跃会话 id（与智能助手共用），并跟随其在助手页的切换
+  ;(async () => {
+    try { activeSessionId = await window.electron?.chatGetActiveSession?.() } catch(_){}
+    window.electron?.onChatActiveSessionChanged?.((id) => { if(id) activeSessionId = id })
+  })()
+  setupTestHarness()   // 项3/项2 测试入口（控制台调用 + 环境变量自启自检，正常用户零影响）
 }
 
 // ── 状态切换 ────────────────────────────────────────────
@@ -429,8 +450,7 @@ async function greetPage(text, nav){
     setState(nav ? 'navigate' : 'welcome')
     showBubble(text, 0)
     setState('speaking')
-    const audio = await doTts(text)
-    if(audio){ await playWithEnergy(audio) } else { await sleep(1200) }
+    await speakOut(text, true)   // 非主流程：自行暂停/恢复唤醒
   }catch(err){ log('greet error', err) }
   finally{
     setState(nav ? 'navigate' : 'idle')
@@ -458,6 +478,17 @@ function finishVoiceRound(){
   if(pageActive || navigating) scheduleContinue()
   else if(wake) wake.resume()   // 非页面模式：桌宠自己恢复唤醒监听
 }
+// 项3：低置信度反问后的「是/否」确认（只判短句，长句默认按原文本继续，避免误拦）
+function isConfirmYes(text){
+  const t = String(text || '').trim()
+  if(!t || t.length > 10) return false
+  return /^(对|是的|嗯|没错|就是|正确|可以|行|好|好的|对的|确认|是)$|对的|没错|是的/.test(t)
+}
+function isConfirmNo(text){
+  const t = String(text || '').trim()
+  if(!t || t.length > 10) return false
+  return /不是|不对|错了|错|没有|没说|别|否|重说|再说/.test(t)
+}
 // 短句退出（长句里出现「谢谢」不算，避免误退）
 function isExitPhrase(text){
   if(!text) return false
@@ -472,8 +503,7 @@ async function endPageMode(){
   const bye = wasNav ? '好的，已为你结束导航。有需要再叫我。' : '好的，有需要再叫我小伴。'
   showBubble(bye, 0)
   setState('speaking')
-  const audio = await doTts(bye)
-  if(audio){ await playWithEnergy(audio) } else { await sleep(1200) }
+  await speakOut(bye)   // 主流程内（wake 已暂停），不接管唤醒
   hideBubble()
 }
 // 单击 / 空转退出页面模式：停止续听，恢复唤醒监听，播报一句道别（视障可感知）
@@ -484,12 +514,12 @@ function exitPageMode(){
   pageActive = false
   navigating = false
   silentRounds = 0
-  if(wake) wake.resume()
   voiceBusy = true   // 播报期间加锁，防止续听/录音抢入
   const bye = wasNav ? '好的，已为你结束导航。有需要再叫我。' : '好的，先到这儿，有需要再叫我小伴。'
   showBubble(bye, 0)
   setState('speaking')
-  doTts(bye).then(async audio => { if(audio) await playWithEnergy(audio); else await sleep(1000) })
+  // 项2：道别播报期间暂停唤醒，播完再恢复（避免被自己的道别声吵醒）
+  speakOut(bye, true)
     .catch(()=>{}).finally(()=>{ setState('idle'); hideBubble(); voiceBusy = false })
 }
 // 从回复里提取订票/导航链接并自动打开（盲人无需复制）；识别导航链接 → 进入导航态
@@ -624,10 +654,37 @@ async function startVoiceFlow(){
     // 2. 语音识别
     setState('thinking')
     showBubble('识别中…', 0)
-    const text = await doAsr(blob)
-    log('asr 转写结果:', JSON.stringify(text))
+    const asr = await doAsr(blob)
+    let text = asr.text
+    log('asr 转写结果:', JSON.stringify(text), 'confidence=', asr.confidence)
     if(cancelRequested){ return }
     if(!text){ showBubble('没听清，再说一次？', 2200); setState('puzzled'); setTimeout(()=>{ if(currentState==='puzzled') setState('idle') }, 2200); return }
+
+    // 项3：低置信度 → 反问「你说的是『XX』吗？」再听一轮确认
+    if(asr.confidence < ASR_CONFIRM_THRESHOLD){
+      _tlog('项3 触发低置信度反问 text=', text, 'conf=', asr.confidence, '阈值=', ASR_CONFIRM_THRESHOLD)
+      const confirmSay = `你说的是「${text}」吗？`
+      showBubble(confirmSay, 0)
+      setState('speaking')
+      await speakOut(confirmSay)   // 主流程已暂停唤醒，speakOut 不再接管
+      if(cancelRequested){ return }
+      setState('recording'); showBubble('在听…', 0)
+      const cblob = await recordUntilSilence()
+      hideBubble()
+      if(cancelRequested){ return }
+      if(cblob){
+        const casr = await doAsr(cblob)
+        log('确认 asr:', JSON.stringify(casr.text), 'conf=', casr.confidence)
+        _tlog('项3 确认录音结果 text=', casr.text, 'isYes=', isConfirmYes(casr.text), 'isNo=', isConfirmNo(casr.text))
+        if(isConfirmNo(casr.text)){
+          showBubble('好的，那请再说一次', 2200); setState('puzzled')
+          setTimeout(()=>{ if(currentState==='puzzled') setState('idle') }, 2200)
+          return
+        }
+        // isConfirmYes 或没听清 → 默认按原文本继续（不阻塞主流程）
+      }
+    }
+
     showBubble('你：' + text, 0)
 
     // 退出页面模式 / 结束导航：说完道别即收尾，恢复唤醒
@@ -653,9 +710,13 @@ async function startVoiceFlow(){
 async function runReply(userText){
   setState('thinking')   // 大模型思考中
   showBubble('想一下…', 0)
-  const reply = await doChat(userText)
+  const sid = await ensureSessionId()   // 本轮固定一个会话：广播与后端请求共用同一 id，避免切换竞态岔开
+  broadcastChatMsg({ role: 'user', text: userText, steps: [] }, sid)   // 实时同步到智能助手页
+  const reply = await doChat(userText, sid)
+  _tlog('runReply 完成 reply=', (reply || '').slice(0, 50))
   if(cancelRequested){ return }
   if(!reply){ showBubble('我卡住了，稍后再试试', 2500); setState('error'); setTimeout(()=>{ if(currentState==='error') setState('idle') }, 1800); return }
+  broadcastChatMsg({ role: 'assistant', text: reply, steps: [] }, sid)   // 回复也实时同步（助手页仅展示，不重复播报）
   // 打开订票/导航链接（盲人无需复制）；识别到高德导航链接 → 进入持续导航态
   const wasPage = pageActive, wasNav = navigating
   const opened = openBookingLinks(reply)
@@ -669,10 +730,8 @@ async function runReply(userText){
       ? '。正在导航，我会持续听你指令，说停或点我一下可退出。'
       : '。已进入连续对话，直接说指令就行，想停就说停或点我一下。'
   }
-  const audio = await doTts(say)
   if(cancelRequested){ return }
-  if(audio){ await playWithEnergy(audio) }
-  else { await sleep(1500) }
+  await speakOut(say)   // 主流程内：wake 已由 startVoiceFlow 暂停
   if(cancelRequested){ return }
   // 播报结束：导航中保持「引路」形象，否则竖拇指确认一下再回待机
   setState(navigating ? 'navigate' : 'confirm')
@@ -702,6 +761,8 @@ async function answerQuestion(q){
 
 function recordUntilSilence(){
   return new Promise(async (resolve)=>{
+    // 测试：有待注入 ASR → 免麦，直接给一个假 blob（不碰麦克风）
+    if(_injectedAsr.length){ resolve(new Blob(['x'], { type: 'audio/webm' })); return }
     let stream
     try{
       stream = await navigator.mediaDevices.getUserMedia({
@@ -745,18 +806,20 @@ function recordUntilSilence(){
       log(`[vad] 录音结束 时长=${Date.now()-t0}ms blob=${blob.size}B 取消=${cancelRequested}`)
       try{ stream.getTracks().forEach(t=>t.stop()) }catch(_){}
       try{ recStream.getTracks().forEach(t=>t.stop()) }catch(_){}
-      resolve(cancelRequested ? null : (blob.size > 500 ? blob : null))   // 取消时丢弃录音
+      const fakeInject = _injectNextBlob; _injectNextBlob = false
+      resolve(cancelRequested ? null : (fakeInject ? new Blob(['x'], { type: 'audio/webm' }) : (blob.size > 500 ? blob : null)))   // 取消时丢弃；测试注入走假 blob
     }
     const buf = new Uint8Array(an.fftSize)
     let silenceStart = 0, started = false, voiced = false, voiceStart = 0
     let dbgLast = 0   // 诊断日志节流
-    // 自适应底噪：实测部分麦克风说话 rms 仅 ~0.015、底噪 ~0.01，固定阈值 0.04 会让
-    // VAD 全程听不见 → started 永不翻转 → 录音只能撞 MAX 墙停 → 话没说完就被掐断。
-    // 改为动态估计底噪 + 平滑能量 + 连续帧确认，适配不同电平的麦克风。
-    let noiseFloor = 0.015   // 初始底噪，安静段会自适应下调
-    let energyAvg = 0        // 平滑能量，抗单帧抖动
-    let speechFrames = 0     // 连续高于阈值的帧数，需累计到确认门限才算真正开口（滤除噪声尖峰）
-    const SPEECH_CONFIRM = 6 // 约 6 帧（~100ms）连续高能量才确认开口
+    // 自适应底噪（最小跟随器）+ 滞回阈值：实测部分麦克风说话 rms 仅 ~0.015、环境底噪 ~0.012，
+    // 固定阈值要么听不见（0.04 太高）要么把环境噪声当说话（0.010 太低）。
+    // 用最小跟随器稳定跟踪真实环境底噪（向下快捕获、向上极慢释放），再用「开口阈值」与「静音释放
+    // 阈值」分离的滞回，确保：说话时能被听见，停顿时能量回到基线附近才判静音，不再撞 MAX 墙。
+    let noiseFloor = 0          // 0 = 未初始化，首帧播种
+    let energyAvg = 0           // 平滑能量，抗单帧抖动
+    let speechFrames = 0        // 连续高于开口阈值的帧数，累计到门限才算真正开口（滤除噪声尖峰）
+    const SPEECH_CONFIRM = 5    // 约 5 帧（~80ms）连续高能量确认开口
     const MAX_MS = 15000, SILENCE_MS = 2500, MIN_VOICE_MS = 1000   // 开口至少 1s 才允许静音停；静音 2.5s 判结束；最长 15s 兜底
     const t0 = Date.now()
     log(`[vad] 录音开始 t0=${t0} MAX=${MAX_MS} SILENCE=${SILENCE_MS}`)
@@ -766,16 +829,27 @@ function recordUntilSilence(){
     if(cancelRequested){ try{ mediaRecorder.stop() }catch(_){} resolve(null); return }   // 启动前已被取消：必须 resolve，否则 Promise 永不结束 → voiceBusy 卡死 → 拖不动/唤不醒
     const vad = ()=>{
       if(cancelRequested){ try{ mediaRecorder.stop() }catch(_){ resolve(null) } return }
+      // 测试：录音中途注入了 ASR → 立即结束本轮录音，交给注入结果
+      if(_injectedAsr.length){ _injectNextBlob = true; try{ mediaRecorder.stop() }catch(_){} return }
       an.getByteTimeDomainData(buf)
       let sum = 0
       for(let i=0;i<buf.length;i++){ const v=(buf[i]-128)/128; sum += v*v }
       const rms = Math.sqrt(sum / buf.length)
       const now = Date.now()
-      // 低通平滑能量，避免单帧尖峰/跌落误判
-      energyAvg = energyAvg === 0 ? rms : energyAvg * 0.6 + rms * 0.4
-      // 动态阈值：底噪的 1.35 倍加绝对下限，取较大者。下限压低保证轻声也能被听见。
-      const threshold = Math.max(0.010, noiseFloor * 1.35 + 0.003)
-      const speaking = energyAvg > threshold
+      // 平滑能量：开口快速跟上、停顿较快回落，避免单帧尖峰/跌落误判
+      energyAvg = energyAvg === 0 ? rms : energyAvg * 0.55 + rms * 0.45
+      // 最小跟随器跟踪环境底噪：碰到更低能量立即捕获（fast attack），高于底噪时极慢上抬（slow release），
+      // 使底噪稳定代表真实环境噪声。跳过近零异常帧（设备瞬断），并限幅防止被拉到 0。
+      if(noiseFloor === 0){ noiseFloor = rms }
+      else if(rms < 0.001){ /* 近零异常帧，不更新 */ }
+      else if(rms < noiseFloor){ noiseFloor = rms }
+      else { noiseFloor += (rms - noiseFloor) * 0.002 }
+      noiseFloor = Math.min(Math.max(noiseFloor, 0.006), 0.06)
+      // 滞回：开口阈值 = 底噪+0.004（保证环境噪声本身不会触发说话）；
+      // 静音释放阈值 = 底噪+0.0015（停顿时能量回到基线附近才判静音，与开口阈值拉开差距防抖）。
+      const speakThr = Math.max(noiseFloor + 0.004, 0.010)
+      const silenceThr = noiseFloor + 0.0015
+      const speaking = energyAvg > speakThr
       if(speaking){
         if(++speechFrames >= SPEECH_CONFIRM){
           voiced = true; silenceStart = 0
@@ -783,19 +857,18 @@ function recordUntilSilence(){
         }
       } else {
         speechFrames = 0
-        // 安静段缓慢下调底噪（只跟低不跟高，防止说话段把底噪抬上去）
-        if(energyAvg < noiseFloor * 1.3){ noiseFloor = noiseFloor * 0.92 + energyAvg * 0.08 }
-        if(started && !silenceStart) silenceStart = now
+        // 已开口后，能量跌回静音释放阈值以下才开始计静音（真正停顿才停录，环境噪声不会误触发）
+        if(started && !silenceStart && energyAvg < silenceThr) silenceStart = now
       }
       // 诊断：每 400ms 打一次，验证阈值/底噪/开口状态是否合理
       if(now - dbgLast > 400){
         dbgLast = now
-        log(`[vad] rms=${rms.toFixed(4)} avg=${energyAvg.toFixed(4)} thr=${threshold.toFixed(4)} noise=${noiseFloor.toFixed(4)} spk=${speaking} started=${started} silenceDur=${silenceStart?now-silenceStart:0} voiceDur=${started?now-voiceStart:0}`)
+        log(`[vad] rms=${rms.toFixed(4)} avg=${energyAvg.toFixed(4)} spkThr=${speakThr.toFixed(4)} silThr=${silenceThr.toFixed(4)} noise=${noiseFloor.toFixed(4)} spk=${speaking} started=${started} silenceDur=${silenceStart?now-silenceStart:0} voiceDur=${started?now-voiceStart:0}`)
       }
       const over = (started && voiced && silenceStart && (now - silenceStart > SILENCE_MS) && (now - voiceStart > MIN_VOICE_MS)) || (now - t0 > MAX_MS)
       if(over){
         const reason = (now - t0 > MAX_MS) ? '超时MAX' : '静音SILENCE'
-        log(`[vad] 停止原因=${reason} avg=${energyAvg.toFixed(4)} thr=${threshold.toFixed(4)} silenceDur=${silenceStart?now-silenceStart:0} voiceDur=${started?now-voiceStart:0} 总时长=${now-t0}`)
+        log(`[vad] 停止原因=${reason} avg=${energyAvg.toFixed(4)} spkThr=${speakThr.toFixed(4)} silThr=${silenceThr.toFixed(4)} silenceDur=${silenceStart?now-silenceStart:0} voiceDur=${started?now-voiceStart:0} 总时长=${now-t0}`)
         try{ mediaRecorder.stop() }catch(_){} return
       }
       rafId = requestAnimationFrame(vad)
@@ -810,19 +883,40 @@ function ensureAudioCtx(){
 }
 
 async function doAsr(blob){
+  // 测试：有待注入的 ASR → 免麦直接返回（不请求后端）
+  if(_injectedAsr.length){ const o = _injectedAsr.shift(); _tlog('doAsr 免麦注入:', o); return o }
   const fd = new FormData()
   fd.append('file', blob, 'wake.webm')
   try{
     const r = await fetch(API + '/voice/asr', { method: 'POST', body: fd })
     const j = await r.json().catch(()=>({}))
-    return ((j && j.data && j.data.text) || '').trim()
-  }catch(e){ log('asr err', e); return '' }
+    const d = (j && j.data) || {}
+    const text = (d.text || '').trim()
+    // 项3：带回真实置信度（后端 whisper exp(avg_logprob)）；拿不到时给默认值不阻塞
+    const confidence = typeof d.confidence === 'number' ? d.confidence : (text ? 1 : 0)
+    return { text, confidence }
+  }catch(e){ log('asr err', e); return { text: '', confidence: 0 } }
 }
 
-async function doChat(text){
+// ── 统一会话：桌宠与智能助手共用主进程持有的 activeSessionId ──────────────
+let activeSessionId = null
+function genMsgId(){ return 'm_' + Date.now().toString(36) + '_' + Math.random().toString(36).slice(2,8) }
+// 把桌宠这端的消息广播给主窗口智能助手（实时同步进消息流；主端按 id 去重避免回显）
+function broadcastChatMsg(msg, sid){
+  sid = sid || activeSessionId
+  if(!sid) return
+  try { window.electron?.chatAppendMessage?.(sid, { ...msg, id: msg.id || genMsgId() }) } catch(_){}
+}
+async function ensureSessionId(){
+  if(!activeSessionId){ try { activeSessionId = await window.electron?.chatGetActiveSession?.() } catch(_){} }
+  return activeSessionId
+}
+
+async function doChat(text, sid){
   // 带上定位（高德 GCJ02），导航 / 附近搜索才准确；拿不到就不带（后端会降级）
+  sid = sid || (await ensureSessionId()) || 'pet'   // 兜底：主进程异常时退化为独立 pet 会话
   const loc = await getLocation()
-  const body = { message: text, session_id: 'pet' }
+  const body = { message: text, session_id: sid }
   if(loc){ body.lat = loc.lat; body.lon = loc.lon }
   log('chat 请求 message:', JSON.stringify(text), 'loc=', loc ? (loc.lat+','+loc.lon) : 'none')
   const ctrl = new AbortController()
@@ -852,6 +946,41 @@ async function doTts(text){
     if(!r.ok) return null
     return await r.blob()
   }catch(e){ log('tts err', e); return null }
+}
+
+// 统一播报：项4 优先让 NVDA 朗读，否则走自有 TTS + 能量驱动播放。
+// manageWake=true（非主流程，如问候/道别）时自行暂停/恢复唤醒；
+// 主流程内（startVoiceFlow 已暂停唤醒）传 false，避免与流程的 wake 所有权冲突。
+async function speakOut(text, manageWake=false){
+  if(!text) return
+  // 项4：NVDA 屏幕阅读器优先
+  try{
+    const r = await fetch(API + '/voice/nvda-speak', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ text }),
+    })
+    const j = await r.json().catch(()=>({}))
+    if(j && j.data && j.data.spoken){
+      // NVDA 异步朗读：按字数估时长，等它大致读完再继续流程，
+      // 避免主流程立刻进入下一轮录音、盖住 NVDA 正在说的话（项3 反问尤其需要）
+      const hold = Math.min(15000, Math.max(1500, text.length * 220 + 600))
+      if(manageWake && wake) wake.pause()
+      await sleep(hold)
+      if(manageWake && wake){ try{ wake.resume() }catch(_){} }
+      return
+    }
+  }catch(e){ /* NVDA 不可用 → 自有 TTS */ }
+  // 项2：非主流程播报时暂停唤醒，播完恢复（主流程已在 startVoiceFlow 暂停）
+  if(manageWake && wake) wake.pause()
+  try{
+    const audio = await doTts(text)
+    if(audio){ await playWithEnergy(audio) }
+    else { await sleep(1200) }
+  }catch(e){ log('speakOut err', e) }
+  finally {
+    if(manageWake && wake) wake.resume()
+  }
 }
 
 // 用真实音频能量驱动形象动作（比固定正弦自然得多）
@@ -909,5 +1038,105 @@ function cleanupMedia(){
 
 function sleep(ms){ return new Promise(r=>setTimeout(r, ms)) }
 
-if(document.readyState === 'loading') document.addEventListener('DOMContentLoaded', init)
-else init()
+// ── 项3/项2 测试入口 ───────────────────────────────────────────────
+// 正常使用完全不触发；仅在桌宠窗口 DevTools Console 调用 window.__petTest.xxx，
+// 或启动时设环境变量 VOICE_CALENDAR_SELFTEST=1 自动跑。
+// 桌宠 console 会被主进程转发到 crash.log，所以结果不开 DevTools 也能看。
+function setupTestHarness(){
+  // 观测唤醒暂停/恢复（项2 断言用）：包装一层打日志，不改变行为
+  if(wake){
+    const _p = wake.pause.bind(wake), _r = wake.resume.bind(wake)
+    wake.pause = function(){ _tlog('wake.pause() 调用'); return _p() }
+    wake.resume = function(){ _tlog('wake.resume() 调用'); return _r() }
+  }
+  const waitFor = (pred, timeout = 20000, interval = 120) => new Promise((res) => {
+    const t0 = Date.now()
+    const tick = () => { try { if (pred()) return res(true) } catch (_) {} if (Date.now() - t0 > timeout) return res(false); setTimeout(tick, interval) }
+    tick()
+  })
+  const evText = () => _testEvents.map(e => e.m).join(' || ')
+
+  window.__petTest = {
+    events: () => _testEvents.slice(),
+    clear: () => { _testEvents.length = 0 },
+
+    /** 项3：免麦注入一条低置信度(0.2) ASR，真实触发反问流程；随后用 answerConfirm 回应 */
+    lowConf(text){
+      _testEvents.length = 0
+      if (voiceBusy) { _tlog('项3 lowConf SKIP：voiceBusy=true，请先回到空闲态'); return false }
+      _injectedAsr = [{ text: String(text || '测试'), confidence: 0.2 }]
+      _tlog('项3 注入低置信度 ASR 并启动语音流程 text=', text)
+      startVoiceFlow()
+      return true
+    },
+    /** 项3：在反问后的确认环节提交应答（'是'继续 / '不是'取消） */
+    answerConfirm(ans){ _injectedAsr.push({ text: String(ans || ''), confidence: 0.95 }); _tlog('项3 提交确认应答:', ans) },
+
+    /** 项2：走 IPC 全链路（preload→main→pet）暂停/恢复唤醒，断言状态变化 */
+    async ipcWake(){
+      if (!window.electron?.petWakePause) { _tlog('项2 FAIL：window.electron.petWakePause 缺失'); return false }
+      try { if (wake) wake.resume() } catch (_) {}
+      await waitFor(() => wake && wake.state && wake.state.value === 'listening', 1500)
+      _tlog('项2 调用 petWakePause（IPC 全链路）')
+      window.electron.petWakePause()
+      const paused = await waitFor(() => wake && wake.state && wake.state.value === 'idle', 2500)
+      _tlog('项2 暂停后 wake.state=', wake && wake.state && wake.state.value, 'paused=', paused)
+      window.electron.petWakeResume()
+      const resumed = await waitFor(() => wake && wake.state && wake.state.value === 'listening', 2500)
+      _tlog('项2 恢复后 wake.state=', wake && wake.state && wake.state.value, 'resumed=', resumed)
+      return !!(paused && resumed)
+    },
+
+    /** 项2：播报期间唤醒应被压住（speakOut manageWake 路径：pause→播→resume） */
+    async wakeSpeak(text){
+      if (voiceBusy) { _tlog('项2 wakeSpeak SKIP：voiceBusy=true'); return false }
+      const t0 = _testEvents.length
+      _tlog('项2 speakOut(manageWake=true) 开始')
+      try { await speakOut(String(text || '声行自检播报，期间唤醒应被压住'), true) }
+      catch (e) { _tlog('项2 speakOut 异常:', e && e.message) }
+      const seg = _testEvents.slice(t0).map(e => e.m).join(' || ')
+      const hasPause = /wake\.pause\(\) 调用/.test(seg)
+      const hasResume = /wake\.resume\(\) 调用/.test(seg)
+      _tlog('项2 speakOut 结束 hasPause=', hasPause, 'hasResume=', hasResume)
+      return !!(hasPause && hasResume)
+    },
+
+    /** 一键自检：项2(ipcWake+wakeSpeak) + 项3(低置信度反问→确认是→得到回复)，打印 PASS/FAIL */
+    async selfTest(){
+      _tlog('========== 项3/项2 自检开始 ==========')
+      const R = {}
+      try { if (wake) wake.resume() } catch (_) {}
+      await waitFor(() => wake && wake.state && wake.state.value === 'listening', 1500)
+      R.项2_ipcWake = await window.__petTest.ipcWake()
+      await new Promise(r => setTimeout(r, 300))
+      R.项2_wakeSpeak = await window.__petTest.wakeSpeak('声行自检，播报期间唤醒应被压住，播完自动恢复')
+      await new Promise(r => setTimeout(r, 600))
+      const started = window.__petTest.lowConf('明天的日程')
+      if (started) {
+        R.项3_reAsk = await waitFor(() => /项3 触发低置信度反问/.test(evText()), 15000)
+        if (R.项3_reAsk) {
+          window.__petTest.answerConfirm('是')
+          R.项3_confirm = await waitFor(() => /项3 确认录音结果 text= 是/.test(evText()), 15000)
+          R.项3_gotReply = await waitFor(() => /runReply 完成/.test(evText()), 20000)
+        } else { R.项3_confirm = false; R.项3_gotReply = false }
+      } else { R.项3_reAsk = 'SKIP(voiceBusy)'; R.项3_confirm = false; R.项3_gotReply = false }
+      const allPass = Object.values(R).every(v => v === true)
+      _tlog('自检明细:', JSON.stringify(R))
+      _tlog('========== 自检结果: ' + (allPass ? 'PASS' : 'FAIL') + ' ==========')
+      return allPass
+    },
+  }
+
+  // 启动时设 VOICE_CALENDAR_SELFTEST=1 → 延迟自动跑自检，结果进 crash.log（免开 DevTools）
+  ;(async () => {
+    try {
+      const enabled = window.electron?.petSelfTestEnabled ? window.electron.petSelfTestEnabled() : false
+      if (enabled) {
+        _tlog('检测到 VOICE_CALENDAR_SELFTEST=1，6 秒后自动跑项3/项2 自检（请保持桌宠空闲、勿操作）')
+        setTimeout(() => { try { window.__petTest.selfTest() } catch (e) { _tlog('自检异常:', e && e.message) } }, 6000)
+      }
+    } catch (_) {}
+  })()
+}
+
+if(document.readyState === 'loading') document.addEventListener('DOM

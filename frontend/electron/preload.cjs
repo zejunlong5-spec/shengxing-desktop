@@ -82,8 +82,26 @@ contextBridge.exposeInMainWorld('electron', {
   petWakeResume: () => ipcRenderer.send('pet:wake-resume'),
   /** 桌宠监听：恢复唤醒 */
   onPetWakeResume: (cb) => ipcRenderer.on('pet:wake-resume', () => cb()),
+  /** 测试：启动时设 VOICE_CALENDAR_SELFTEST=1 → 桌宠自动跑项3/项2 自检（结果进 crash.log） */
+  petSelfTestEnabled: () => !!process.env.VOICE_CALENDAR_SELFTEST,
 
   // ── 页面感知：进入 12306 / 携程 / 高德 等服务页时主进程主动通知桌宠 ──
   /** 桌宠窗口监听：进入某服务页（自动问候 + 进入页面模式持续听指令） */
   onPageEntered: (cb) => ipcRenderer.on('pet:page-entered', (_e, payload) => cb(payload)),
+
+  // ── 智能助手会话跨窗口同步（桌宠/助手共用同一 active 会话）──────────
+  /** 取主进程持有的当前活跃会话 id（首次会从后端取最近会话或新建默认） */
+  chatGetActiveSession: () => ipcRenderer.invoke('chat:get-active-session'),
+  /** 设当前活跃会话（主进程广播给所有窗口） */
+  chatSetActiveSession: (id) => ipcRenderer.send('chat:set-active-session', id),
+  /** 一端 append 消息 → 广播给其它窗口实时显示（message 带 id 用于去重） */
+  chatAppendMessage: (sessionId, message) => ipcRenderer.send('chat:append-message', { sessionId, message }),
+  /** 会话列表变化（新建/删除/重命名）→ 通知其它窗口刷新 */
+  chatSessionsChanged: () => ipcRenderer.send('chat:sessions-changed'),
+  /** 监听：当前活跃会话被另一端切换 */
+  onChatActiveSessionChanged: (cb) => ipcRenderer.on('chat:active-session-changed', (_e, id) => cb(id)),
+  /** 监听：另一端 append 了消息 → { sessionId, message } */
+  onChatMessageAppended: (cb) => ipcRenderer.on('chat:message-appended', (_e, p) => cb(p)),
+  /** 监听：另一端改了会话列表 → 刷新 */
+  onChatSessionsChanged: (cb) => ipcRenderer.on('chat:sessions-changed', () => cb()),
 })

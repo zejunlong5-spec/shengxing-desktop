@@ -47,6 +47,106 @@ let registeredHotkey = ''   // 实际注册成功的全局快捷键（切换桌�
 let tray = null            // 系统托盘：关主窗口后驻留入口
 let isQuitting = false     // true 时 close 事件不再拦截，真正退出
 
+// ── 智能助手会话跨窗口同步：主进程持有「当前活跃会话 id」真相，桌宠/助手共用 ──
+let activeSessionId = null
+let _ensuringSession = null
+
+// 活跃会话 id 持久化：重启后恢复用户「上次正在聊」的会话，而不是跳到最近被触碰过的会话。
+// 修复「刷新后活跃会话消失」：原先 activeSessionId 只在内存，冷启动永远取 sessions[0]（最近活跃），
+// 一旦有别的会话（如桌宠/探测）更新过，用户原来的会话就被替换掉了。
+function activeSessionFilePath() {
+  try { return path.join(app.getPath('userData'), 'active_session.json') } catch { return null }
+}
+function loadPersistedActiveSession() {
+  const f = activeSessionFilePath()
+  if (!f) return null
+  try {
+    const obj = JSON.parse(fs.readFileSync(f, 'utf-8'))
+    return obj && typeof obj.id === 'string' && obj.id ? obj.id : null
+  } catch { return null }
+}
+function persistActiveSession(id) {
+  const f = activeSessionFilePath()
+  if (!f || !id) return
+  try { fs.writeFileSync(f, JSON.stringify({ id, ts: Date.now() })) } catch (e) { /* 写入失败不影响运行 */ }
+}
+
+/** 主进程内调用本地后端 JSON 接口（启动时取最近会话用）。 */
+function backendRequest(method, urlPath, body) {
+  return new Promise((resolve, reject) => {
+    const data = body ? JSON.stringify(body) : null
+    const req = http.request(
+      {
+        host: BACKEND_HOST,
+        port: BACKEND_PORT,
+        method,
+        path: '/api' + urlPath,
+        headers: data
+          ? { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(data) }
+          : {},
+      },
+      (res) => {
+        let buf = ''
+        res.on('data', (c) => (buf += c))
+        res.on('end', () => {
+          try { resolve(JSON.parse(buf)) } catch { resolve({}) }
+        })
+      }
+    )
+    req.on('error', reject)
+    if (data) req.write(data)
+    req.end()
+  })
+}
+
+/** 取当前活跃会话 id：已有则直接返回；否则从后端取最近会话，没有就新建默认。带并发守卫。 */
+function ensureActiveSession() {
+  if (activeSessionId) return Promise.resolve(activeSessionId)
+  if (_ensuringSession) return _ensuringSession
+  _ensuringSession = (async () => {
+    try {
+      const list = await backendRequest('GET', '/agent/sessions')
+      const sessions = (list && list.data) || []
+      // 优先恢复上次活跃的会话（若仍存在）；否则取最近活跃的。避免重启后跳到别的被触碰过的会话。
+      const persisted = loadPersistedActiveSession()
+      if (persisted && sessions.some((s) => s.id === persisted)) {
+        activeSessionId = persisted
+      } else if (sessions.length) {
+        activeSessionId = sessions[0].id   // 后端已按最近活跃倒序
+      }
+      if (activeSessionId) {
+        persistActiveSession(activeSessionId)
+        return activeSessionId
+      }
+      const created = await backendRequest('POST', '/agent/sessions', { title: '新对话' })
+      activeSessionId = created && created.data && created.data.id
+      if (activeSessionId) persistActiveSession(activeSessionId)
+    } catch (e) {
+      diag('ensureActiveSession 失败: ' + e)
+    }
+    return activeSessionId
+  })()
+  _ensuringSession.finally(() => { _ensuringSession = null })
+  return _ensuringSession
+}
+
+/** 把事件广播给除发送者外的其它窗口（主窗口 / 桌宠窗口）。 */
+function broadcastToOthers(sender, channel, payload) {
+  for (const win of [mainWindow, petWindow]) {
+    if (win && !win.isDestroyed() && win.webContents !== sender) {
+      try { win.webContents.send(channel, payload) } catch (e) {}
+    }
+  }
+}
+/** 广播给所有窗口。 */
+function broadcastAll(channel, payload) {
+  for (const win of [mainWindow, petWindow]) {
+    if (win && !win.isDestroyed()) {
+      try { win.webContents.send(channel, payload) } catch (e) {}
+    }
+  }
+}
+
 // ── 网页阅读器：用户说「读一下XX网页」时，在应用内打开页面、提取正文、读给盲人听 ──
 let readerWindow = null    // 阅读器窗口（可见，显示网页）
 let readerState = null     // { url, title, segments: string[], index } 当前朗读进度
@@ -633,6 +733,10 @@ async function loadAndExtract(url) {
   if (!result || !result.ok || !result.text) {
     return { ok: false, error: '这个页面的内容提取不了（可能是动态加载或被网站拦截），你可以换个页面试试。' }
   }
+  // 12306 等页面 DOM 文本可能含百分号编码（如「武汉%2CWHN」），提取后统一解码，
+  // 让 LLM 总结要点与后续朗读都拿到干净文本。
+  result.text = decodePct(result.text)
+  if (result.title) result.title = decodePct(result.title)
   const segments = splitSegments(result.text)
   if (!segments.length) return { ok: false, error: '页面没有可朗读的文字。' }
   readerState = { url, title: result.title || '', segments, index: 0 }
@@ -787,6 +891,23 @@ ipcMain.on('pet:hide', () => {
     try { petWindow.webContents.send('pet:wake-pause') } catch (e) {}
     diag('桌宠已隐藏（右键菜单）')
   }
+})
+
+// ── 智能助手会话跨窗口同步（桌宠/助手共用同一 activeSessionId）──────────
+ipcMain.handle('chat:get-active-session', async () => ensureActiveSession())
+ipcMain.on('chat:set-active-session', (_evt, id) => {
+  if (!id || id === activeSessionId) return
+  activeSessionId = id
+  persistActiveSession(id)   // 切换即落盘，重启后恢复
+  broadcastAll('chat:active-session-changed', id)
+})
+// 一端 append 消息 → 转发给其它窗口实时显示（发送端自己不收，避免重复）
+ipcMain.on('chat:append-message', (evt, payload) => {
+  broadcastToOthers(evt.sender, 'chat:message-appended', payload)
+})
+// 会话列表变化（新建/删除/重命名）→ 通知其它窗口刷新
+ipcMain.on('chat:sessions-changed', (evt) => {
+  broadcastToOthers(evt.sender, 'chat:sessions-changed', null)
 })
 
 // ── 单实例锁：重复启动只聚焦已有窗口 ───────────────────────────────
