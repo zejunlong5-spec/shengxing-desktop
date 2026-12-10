@@ -1190,7 +1190,9 @@ if (!gotLock) {
         permission === 'camera'
       )
     })
-    await startBackend()
+    // 后端在后台启动，不阻塞主窗口/桌宠显示：前端本地优先，
+    // useBackend 会自动重试探活，后端就绪后日历 store 补一次同步。
+    startBackend().catch((e) => logBackend('后台启动后端异常: ' + e + '\n'))
     createWindow()
     createPetWindow()
     startClipboardWatch()   // 监听剪贴板新网址，主动提醒盲人说「读一下」
