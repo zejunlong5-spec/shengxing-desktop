@@ -9,7 +9,8 @@
     "build": "vite build",
     "preview": "vite preview",
     "electron": "electron .",
-    "test": "vitest run",
+    "test": "vitest run src",
+    "test:electron": "node --test electron/computerControl.test.cjs",
     "test:watch": "vitest",
     "dist:win": "vite build && electron-builder --win --x64"
   },

@@ -7,6 +7,7 @@ const fs = require('fs')
 const { spawn, exec } = require('child_process')
 const http = require('http')
 const { toClipboardText, extractHttpUrl } = require('./clipboardText.cjs')
+const { registerComputerControlIpc } = require('./computerIpc.cjs')
 
 // ── 崩溃诊断：定位静默退出 ────────────────────────────────────────
 let crashLog = null
@@ -1102,6 +1103,9 @@ ipcMain.handle('screen:capture', async () => {
     return { ok: false, error: String(e && e.message || e) }
   }
 })
+
+// ── 安全电脑控制：音量 / 媒体键 / 截屏保存 / 固定应用白名单 ──────────
+registerComputerControlIpc({ app, diag })
 
 // ── 桌宠状态转发：主窗口语音状态 → pet 切形象状态 ─────────────────
 ipcMain.on('pet:set-state', (_evt, state) => {

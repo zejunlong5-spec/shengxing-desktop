@@ -825,6 +825,29 @@ async def run_agent(
         }
     effective_text = ctx.text
 
+    # 安全电脑控制：在 LLM 前确定性识别，返回结构化动作由受控 IPC 执行。
+    # 危险请求直接拒绝；普通日程/导航/网页指令不会命中。
+    try:
+        from agent.computer_control import parse_command as parse_computer_command
+        computer = parse_computer_command(effective_text)
+    except Exception:
+        computer = None
+    if computer is not None:
+        if computer.get("rejected"):
+            return {
+                "reply": computer["reply"], "steps": [], "usage": {},
+                "highlights": [], "read_pages": [], "event_changes": [],
+                "computer_action": None, "session_id": session_id,
+            }
+        _append_history(session_id, {"role": "user", "content": user_text})
+        reply = "好的，我来操作。"
+        _append_history(session_id, {"role": "assistant", "content": reply})
+        return {
+            "reply": reply, "steps": [{"tool": "computer_control", "method": "local"}],
+            "usage": {}, "highlights": [], "read_pages": [], "event_changes": [],
+            "computer_action": computer["action"], "session_id": session_id,
+        }
+
     _append_history(session_id, {"role": "user", "content": user_text})
 
     # 项5（B档）：高频无歧义指令走确定性快速通道（直调工具、跳过 LLM 省延迟）；

@@ -18,6 +18,8 @@ contextBridge.exposeInMainWorld('electron', {
   // ── 屏幕读取：截主屏 → 后端视觉模型提取关键信息 ────────────────
   /** 截取当前主屏，返回 {ok, image(base64)} 或 {ok:false,error} */
   screenCapture: () => ipcRenderer.invoke('screen:capture'),
+  /** 安全电脑控制：只接受 {action, appId?} 白名单动作，不接受命令、路径或参数 */
+  computerAction: (payload) => ipcRenderer.invoke('computer:action', payload),
   /** 当前实际生效的全局快捷键（如 Control+Shift+H）→ {ok,hotkey} */
   getActiveHotkey: () => ipcRenderer.invoke('app:get-hotkey'),
   /** 读系统剪贴板文本（盲人复制网址后朗读用）→ {ok,text} 或 {ok:false,error} */

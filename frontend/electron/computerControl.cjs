@@ -1,0 +1,689 @@
+'use strict'
+
+// 声行安全电脑控制：只执行固定动作和固定应用。
+// 请求中不允许出现 command、path、args、url、script 等执行输入；
+// runner / captureScreenshot / app 等依赖只能由主进程在服务端注入。
+
+const fs = require('node:fs')
+const fsp = fs.promises
+const os = require('node:os')
+const path = require('node:path')
+const { execFile: nodeExecFile } = require('node:child_process')
+
+const ACTIONS = Object.freeze([
+  'volume_up',
+  'volume_down',
+  'volume_mute',
+  'media_play_pause',
+  'media_next',
+  'media_previous',
+  'screenshot',
+  'open_app',
+])
+
+const APP_WHITELIST = Object.freeze([
+  'browser',
+  'notepad',
+  'calculator',
+  'explorer',
+  'wechat',
+])
+
+// 兼容仅需要应用 ID 列表的调用方；与 APP_WHITELIST 是同一个冻结数组。
+const APP_IDS = APP_WHITELIST
+
+const ACTION_SET = new Set(ACTIONS)
+const APP_ID_SET = new Set(APP_WHITELIST)
+const OPEN_APP = 'open_app'
+const SCREENSHOT = 'screenshot'
+
+const APP_LABELS = Object.freeze({
+  browser: '浏览器',
+  notepad: '记事本',
+  calculator: '计算器',
+  explorer: '文件资源管理器',
+  wechat: '微信',
+})
+
+const SUCCESS_MESSAGES = Object.freeze({
+  volume_up: '已调高音量。',
+  volume_down: '已调低音量。',
+  volume_mute: '已切换静音。',
+  media_play_pause: '已切换播放或暂停。',
+  media_next: '已切换到下一首。',
+  media_previous: '已切换到上一首。',
+  screenshot: '截图已保存。',
+})
+
+const FAILURE_LABELS = Object.freeze({
+  volume_up: '调高音量失败',
+  volume_down: '调低音量失败',
+  volume_mute: '切换静音失败',
+  media_play_pause: '控制播放或暂停失败',
+  media_next: '切换下一首失败',
+  media_previous: '切换上一首失败',
+  screenshot: '截图失败',
+  open_app: '打开应用失败',
+})
+
+// 固定虚拟键码，请求内容只用于选择这里的常量，绝不进入脚本或命令行。
+const KEY_VK = Object.freeze({
+  volume_up: 0xaf,         // VK_VOLUME_UP
+  volume_down: 0xae,       // VK_VOLUME_DOWN
+  volume_mute: 0xad,       // VK_VOLUME_MUTE
+  media_play_pause: 0xb3,  // VK_MEDIA_PLAY_PAUSE
+  media_next: 0xb0,        // VK_MEDIA_NEXT_TRACK
+  media_previous: 0xb1,    // VK_MEDIA_PREV_TRACK
+})
+
+// start 的第一个空引号是窗口标题；其后的目标全部来自固定白名单。
+const APP_LAUNCH = Object.freeze({
+  browser: Object.freeze({ file: 'cmd.exe', args: ['/d', '/s', '/c', 'start', '', 'msedge.exe'] }),
+  notepad: Object.freeze({ file: 'cmd.exe', args: ['/d', '/s', '/c', 'start', '', 'notepad.exe'] }),
+  calculator: Object.freeze({ file: 'cmd.exe', args: ['/d', '/s', '/c', 'start', '', 'calc.exe'] }),
+  explorer: Object.freeze({ file: 'cmd.exe', args: ['/d', '/s', '/c', 'start', '', 'explorer.exe'] }),
+})
+
+const EXEC_OPTIONS = Object.freeze({
+  windowsHide: true,
+  timeout: 15000,
+  maxBuffer: 1024 * 1024,
+})
+
+const PNG_SIGNATURE = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a])
+const PICTURES_FOLDER_NAME = '声行'
+
+let screenshotSequence = 0
+
+function failure(error) {
+  return { ok: false, error }
+}
+
+function ownDataDescriptor(object, key) {
+  const descriptor = Object.getOwnPropertyDescriptor(object, key)
+  return descriptor && 'value' in descriptor ? descriptor : null
+}
+
+/**
+ * 校验渲染层请求。
+ * 只接受普通对象（或 null 原型对象）上的 action，以及 open_app 必需的 appId。
+ * Reflect.ownKeys 同时拒绝不可枚举字段和 Symbol 字段；访问器属性也不读取。
+ */
+function validateRequest(payload) {
+  try {
+    if (!payload || typeof payload !== 'object' || Array.isArray(payload)) {
+      return failure('请求格式无效，必须是对象。')
+    }
+
+    const prototype = Object.getPrototypeOf(payload)
+    if (prototype !== Object.prototype && prototype !== null) {
+      return failure('请求格式无效，必须是普通对象。')
+    }
+
+    const keys = Reflect.ownKeys(payload)
+    for (const key of keys) {
+      if (typeof key !== 'string' || (key !== 'action' && key !== 'appId')) {
+        return failure('请求包含不支持的字段，只能使用 action 和 appId。')
+      }
+    }
+
+    const actionDescriptor = ownDataDescriptor(payload, 'action')
+    if (!actionDescriptor) {
+      return failure('请求缺少有效的 action。')
+    }
+
+    const action = actionDescriptor.value
+    if (typeof action !== 'string' || !ACTION_SET.has(action)) {
+      return failure('不支持的电脑操作。')
+    }
+
+    const hasAppId = keys.includes('appId')
+    if (action === OPEN_APP) {
+      const appIdDescriptor = ownDataDescriptor(payload, 'appId')
+      if (!hasAppId || !appIdDescriptor || typeof appIdDescriptor.value === 'undefined') {
+        return failure('打开应用时必须指定 appId。')
+      }
+
+      const appId = appIdDescriptor.value
+      if (typeof appId !== 'string' || !APP_ID_SET.has(appId)) {
+        return failure('不支持的应用，只能打开浏览器、记事本、计算器、文件资源管理器或微信。')
+      }
+      return { ok: true, action, appId }
+    }
+
+    if (hasAppId) {
+      return failure('只有 open_app 操作允许提供 appId。')
+    }
+
+    return { ok: true, action }
+  } catch {
+    return failure('请求格式无效，无法读取。')
+  }
+}
+
+function keyScript(vk) {
+  const hex = `0x${vk.toString(16).toUpperCase()}`
+  return `$ErrorActionPreference = 'Stop'
+Add-Type -TypeDefinition @'
+using System;
+using System.Runtime.InteropServices;
+public static class ShengXingComputerKey {
+  [DllImport("user32.dll")]
+  public static extern void keybd_event(byte bVk, byte bScan, uint dwFlags, UIntPtr dwExtraInfo);
+}
+'@
+[ShengXingComputerKey]::keybd_event(${hex}, 0, 0, [UIntPtr]::Zero)
+[ShengXingComputerKey]::keybd_event(${hex}, 0, 2, [UIntPtr]::Zero)
+`
+}
+
+function encodePowerShell(script) {
+  return Buffer.from(script, 'utf16le').toString('base64')
+}
+
+// 模块加载时一次性生成固定脚本，执行期没有任何请求字符串拼接。
+const ENCODED_KEY_COMMANDS = Object.freeze(
+  Object.fromEntries(
+    Object.entries(KEY_VK).map(([action, vk]) => [action, encodePowerShell(keyScript(vk))]),
+  ),
+)
+
+// 微信目标只经本次子进程环境变量传给固定脚本，不拼进脚本或命令行；Start-Process 处理空格和快捷方式。
+const ENCODED_WECHAT_LAUNCH = encodePowerShell(`$ErrorActionPreference = 'Stop'
+$target = $env:SHENGXING_WECHAT_TARGET
+if ([string]::IsNullOrWhiteSpace($target)) { throw 'Missing WeChat target' }
+if (-not (Test-Path -LiteralPath $target -PathType Leaf)) { throw 'WeChat target not found' }
+Start-Process -FilePath $target
+`)
+
+function makeError(code, publicMessage) {
+  const error = new Error(publicMessage || code || '电脑操作失败')
+  if (code) error.code = code
+  if (publicMessage) error.publicMessage = publicMessage
+  return error
+}
+
+function assertRunnerSuccess(result) {
+  if (result === false) {
+    throw makeError('RUNNER_FAILED')
+  }
+  if (typeof result === 'number' && result !== 0) {
+    throw makeError('RUNNER_FAILED')
+  }
+  if (result && typeof result === 'object') {
+    if (result.ok === false) {
+      const error = makeError(
+        typeof result.code === 'string' ? result.code : 'RUNNER_FAILED',
+        result.code === 'APP_NOT_INSTALLED' ? '没有找到微信，可能尚未安装。' : '',
+      )
+      error.dependencyError = result.error
+      throw error
+    }
+    if (typeof result.code === 'number' && result.code !== 0) {
+      throw makeError('RUNNER_FAILED')
+    }
+  }
+}
+
+function runNodeExecFile(execFileImpl, file, args, execOptions = EXEC_OPTIONS) {
+  return new Promise((resolve, reject) => {
+    let settled = false
+    const finish = (error, stdout, stderr) => {
+      if (settled) return
+      settled = true
+      if (error) {
+        if (error && !error.stderr && typeof stderr === 'string' && stderr) {
+          try { error.stderr = stderr } catch { /* 只读错误对象忽略 */ }
+        }
+        reject(error)
+        return
+      }
+      resolve({ stdout: stdout || '', stderr: stderr || '' })
+    }
+
+    let returned
+    try {
+      if (execFileImpl === nodeExecFile || execFileImpl.length >= 4) {
+        returned = execFileImpl(file, args, execOptions, finish)
+      } else {
+        returned = execFileImpl(file, args, finish)
+      }
+    } catch (error) {
+      finish(error)
+      return
+    }
+
+    // 也兼容返回 Promise 的 execFile 测试替身。
+    if (returned && typeof returned.then === 'function') {
+      returned.then(
+        (result) => {
+          if (settled) return
+          if (result === false) {
+            finish(makeError('RUNNER_FAILED'))
+          } else if (result && typeof result === 'object' && result.ok === false) {
+            finish(makeError(result.code || 'RUNNER_FAILED'))
+          } else {
+            finish(null, result && result.stdout, result && result.stderr)
+          }
+        },
+        (error) => finish(error),
+      )
+    }
+  })
+}
+
+async function runFixedCommand(options, file, args, extraEnv) {
+  const fixedArgs = [...args]
+  const execOptions = extraEnv
+    ? { ...EXEC_OPTIONS, env: { ...process.env, ...extraEnv } }
+    : EXEC_OPTIONS
+
+  if (typeof options.runner === 'function') {
+    // runner: async (file, args, options) => void | {ok?:boolean}
+    if (options.runner.length >= 4) {
+      await runNodeExecFile(options.runner, file, fixedArgs, execOptions)
+    } else {
+      const result = await options.runner(file, fixedArgs, execOptions)
+      assertRunnerSuccess(result)
+    }
+    return
+  }
+
+  if (typeof options.execFile === 'function') {
+    await runNodeExecFile(options.execFile, file, fixedArgs, execOptions)
+    return
+  }
+
+  await runNodeExecFile(nodeExecFile, file, fixedArgs, execOptions)
+}
+
+function uniqueStrings(values) {
+  return [...new Set(values.filter((value) => typeof value === 'string' && value))]
+}
+
+function buildWechatCandidates() {
+  const programRoots = uniqueStrings([
+    'C:\\Program Files',
+    'C:\\Program Files (x86)',
+    process.env.ProgramFiles,
+    process.env['ProgramFiles(x86)'],
+  ])
+  const localAppData = process.env.LOCALAPPDATA
+  const roamingAppData = process.env.APPDATA
+  const programData = process.env.ProgramData || 'C:\\ProgramData'
+
+  const executables = []
+  for (const root of programRoots) {
+    executables.push(path.join(root, 'Tencent', 'WeChat', 'WeChat.exe'))
+    executables.push(path.join(root, 'Tencent', 'Weixin', 'Weixin.exe'))
+  }
+  if (localAppData) {
+    executables.push(path.join(localAppData, 'Programs', 'Tencent', 'WeChat', 'WeChat.exe'))
+    executables.push(path.join(localAppData, 'Programs', 'Tencent', 'Weixin', 'Weixin.exe'))
+  }
+  if (roamingAppData) {
+    executables.push(path.join(roamingAppData, 'Tencent', 'WeChat', 'WeChat.exe'))
+    executables.push(path.join(roamingAppData, 'Tencent', 'Weixin', 'Weixin.exe'))
+  }
+
+  const startMenuRoots = uniqueStrings([
+    path.join(programData, 'Microsoft', 'Windows', 'Start Menu', 'Programs'),
+    roamingAppData
+      ? path.join(roamingAppData, 'Microsoft', 'Windows', 'Start Menu', 'Programs')
+      : '',
+  ])
+  const folders = ['', '微信', 'WeChat', 'Weixin', 'Tencent', '腾讯', '腾讯软件']
+  const names = ['微信.lnk', 'WeChat.lnk', 'Weixin.lnk']
+  const shortcuts = []
+
+  for (const root of startMenuRoots) {
+    for (const folder of folders) {
+      for (const name of names) {
+        shortcuts.push(path.join(root, folder, name))
+      }
+    }
+  }
+
+  return uniqueStrings([...executables, ...shortcuts])
+}
+
+function normalizeWechatTarget(target) {
+  if (
+    typeof target !== 'string' ||
+    !target.trim() ||
+    target.length > 520 ||
+    !path.isAbsolute(target) ||
+    !/\.(?:exe|lnk)$/i.test(target) ||
+    /[\0\r\n&|<>^%!"]/.test(target)
+  ) {
+    throw makeError('WECHAT_TARGET_INVALID', '打开微信失败：找到的启动路径不受信任。')
+  }
+  return path.normalize(target)
+}
+
+async function resolveWechatTarget(options) {
+  if (Object.prototype.hasOwnProperty.call(options, 'wechatPath')) {
+    if (typeof options.wechatPath !== 'string' || !options.wechatPath.trim()) return ''
+    return normalizeWechatTarget(options.wechatPath)
+  }
+  if (options.wechatInstalled === false) return ''
+
+  if (typeof options.findWechatTarget === 'function') {
+    const target = await options.findWechatTarget()
+    if (target === false || target === null || typeof target === 'undefined' || target === '') return ''
+    return normalizeWechatTarget(target)
+  }
+
+  if (typeof options.appExists === 'function') {
+    const installed = await options.appExists('wechat')
+    if (!installed) return ''
+  }
+
+  const fileExists = typeof options.fileExists === 'function'
+    ? options.fileExists
+    : async (candidate) => {
+      try {
+        return fs.statSync(candidate).isFile()
+      } catch {
+        return false
+      }
+    }
+
+  for (const candidate of buildWechatCandidates()) {
+    try {
+      if (await fileExists(candidate)) return normalizeWechatTarget(candidate)
+    } catch {
+      // 无权访问或注入检查失败时，继续检查下一个固定位置。
+    }
+  }
+  return ''
+}
+
+function ensureShengxingFolder(directory) {
+  return path.basename(directory) === PICTURES_FOLDER_NAME
+    ? directory
+    : path.join(directory, PICTURES_FOLDER_NAME)
+}
+
+function electronApp() {
+  try {
+    // 仅在 Electron 主进程内运行时取得 app；普通 Node 测试不依赖 electron。
+    const electron = require('electron')
+    return electron && electron.app && typeof electron.app.getPath === 'function'
+      ? electron.app
+      : null
+  } catch {
+    return null
+  }
+}
+
+async function resolvePicturesDirectory(options) {
+  if (typeof options.picturesDir === 'string' && options.picturesDir.trim()) {
+    // picturesDir 是测试或主进程明确指定的最终输出目录。
+    return path.resolve(options.picturesDir)
+  }
+
+  if (typeof options.picturesRoot === 'string' && options.picturesRoot.trim()) {
+    return ensureShengxingFolder(path.resolve(options.picturesRoot))
+  }
+
+  if (typeof options.getPicturesDir === 'function') {
+    const directory = await options.getPicturesDir()
+    if (typeof directory === 'string' && directory.trim()) {
+      return ensureShengxingFolder(path.resolve(directory))
+    }
+  }
+
+  const app = options.app || electronApp()
+  if (app && typeof app.getPath === 'function') {
+    try {
+      const pictures = app.getPath('pictures')
+      if (typeof pictures === 'string' && pictures.trim()) {
+        return path.join(pictures, PICTURES_FOLDER_NAME)
+      }
+    } catch {
+      // app.getPath 不可用时使用 os.homedir() 兜底。
+    }
+  }
+
+  return path.join(os.homedir(), 'Pictures', PICTURES_FOLDER_NAME)
+}
+
+function decodePng(raw) {
+  let buffer
+
+  if (Buffer.isBuffer(raw)) {
+    buffer = raw
+  } else if (typeof raw === 'string') {
+    let base64 = raw.trim()
+    const dataUrl = /^data:image\/png;base64,([\s\S]*)$/i.exec(base64)
+    if (dataUrl) base64 = dataUrl[1]
+    base64 = base64.replace(/\s+/g, '')
+
+    if (!base64 || base64.length % 4 !== 0 || !/^[A-Za-z0-9+/]*={0,2}$/.test(base64)) {
+      throw makeError('INVALID_PNG', '截图失败：截屏实现没有返回有效的 PNG 数据。')
+    }
+
+    buffer = Buffer.from(base64, 'base64')
+  } else {
+    throw makeError('INVALID_PNG', '截图失败：截屏实现没有返回有效的 PNG 数据。')
+  }
+
+  if (buffer.length <= PNG_SIGNATURE.length || !buffer.subarray(0, 8).equals(PNG_SIGNATURE)) {
+    throw makeError('INVALID_PNG', '截图失败：截屏实现没有返回有效的 PNG 图片。')
+  }
+  return buffer
+}
+
+function dependencyChinese(value, prefix) {
+  if (typeof value !== 'string') return ''
+  const clean = value.replace(/\s+/g, ' ').trim().slice(0, 100)
+  if (!clean || !/[\u3400-\u9fff]/.test(clean)) return ''
+  return `${prefix}${clean.replace(/[。.!！?？]+$/, '')}。`
+}
+
+async function saveScreenshot(options) {
+  if (typeof options.captureScreenshot !== 'function') {
+    throw makeError('CAPTURE_UNAVAILABLE', '截图失败：主进程未提供截屏能力。')
+  }
+
+  let captured
+  try {
+    captured = await options.captureScreenshot()
+  } catch (error) {
+    const chinese = dependencyChinese(error && error.message, '截图失败：')
+    if (chinese) throw makeError('CAPTURE_FAILED', chinese)
+    throw makeError('CAPTURE_FAILED', '截图失败，请稍后重试。')
+  }
+
+  if (captured && typeof captured === 'object' && captured.ok === false) {
+    const chinese = dependencyChinese(captured.error, '截图失败：')
+    if (captured.code === 'APP_NOT_INSTALLED') {
+      throw makeError('APP_NOT_INSTALLED')
+    }
+    throw makeError('CAPTURE_FAILED', chinese || '截图失败，请稍后重试。')
+  }
+
+  let raw
+  if (typeof captured === 'string' || Buffer.isBuffer(captured)) {
+    raw = captured
+  } else if (captured && typeof captured === 'object') {
+    if (captured.ok !== true && typeof captured.ok !== 'undefined') {
+      throw makeError('CAPTURE_FAILED', '截图失败，请稍后重试。')
+    }
+    raw = captured.image || captured.base64
+  }
+
+  const png = decodePng(raw)
+  const directory = await resolvePicturesDirectory(options)
+
+  try {
+    await fsp.mkdir(directory, { recursive: true })
+  } catch {
+    throw makeError('SCREENSHOT_SAVE', '截图保存失败：无法创建图片目录，请检查权限或磁盘空间。')
+  }
+
+  for (let attempt = 0; attempt < 20; attempt++) {
+    screenshotSequence += 1
+    const filePath = path.join(
+      directory,
+      `shengxing-${Date.now()}-${process.pid}-${screenshotSequence}.png`,
+    )
+    try {
+      await fsp.writeFile(filePath, png, { flag: 'wx' })
+      return filePath
+    } catch (error) {
+      if (error && error.code === 'EEXIST') continue
+      throw makeError('SCREENSHOT_SAVE', '截图保存失败：无法写入图片文件，请检查目录权限或磁盘空间。')
+    }
+  }
+
+  throw makeError('SCREENSHOT_SAVE', '截图保存失败：无法生成唯一文件名，请稍后重试。')
+}
+
+async function openApplication(appId, options) {
+  if (typeof options.openApp === 'function') {
+    const result = await options.openApp(appId)
+
+    if (result === false || (result && typeof result === 'object' && result.ok === false)) {
+      const code = result && result.code
+      if (code === 'APP_NOT_INSTALLED' || (result && /未安装|未找到/.test(String(result.error || '')))) {
+        throw makeError('APP_NOT_INSTALLED')
+      }
+      const chinese = result && dependencyChinese(result.error, '打开应用失败：')
+      throw makeError(code || 'OPEN_APP_FAILED', chinese || '')
+    }
+
+    // Electron shell.openPath 的约定：成功返回 ''，失败返回非空错误字符串。
+    if (typeof result === 'string' && result.trim()) {
+      throw makeError('OPEN_APP_FAILED')
+    }
+    return
+  }
+
+  let file
+  let args
+  let extraEnv
+
+  if (appId === 'wechat') {
+    const target = await resolveWechatTarget(options)
+    if (!target) throw makeError('APP_NOT_INSTALLED')
+    file = 'powershell.exe'
+    args = [
+      '-NoProfile',
+      '-NonInteractive',
+      '-ExecutionPolicy',
+      'Bypass',
+      '-EncodedCommand',
+      ENCODED_WECHAT_LAUNCH,
+    ]
+    extraEnv = { SHENGXING_WECHAT_TARGET: target }
+  } else {
+    const launch = APP_LAUNCH[appId]
+    if (!launch) throw makeError('APP_NOT_WHITELISTED')
+    file = launch.file
+    args = launch.args
+  }
+
+  await runFixedCommand(options, file, args, extraEnv)
+}
+
+function catchFailure(action, error) {
+  try {
+    if (error && typeof error === 'object' && typeof error.publicMessage === 'string' && error.publicMessage) {
+      return failure(error.publicMessage)
+    }
+
+    let code = ''
+    try { code = error && error.code } catch { /* 异常错误对象按未知失败处理 */ }
+
+    if (code === 'APP_NOT_INSTALLED') {
+      return failure('没有找到微信，可能尚未安装。')
+    }
+    if (code === 'ENOENT') {
+      return failure(`${FAILURE_LABELS[action] || '电脑操作'}失败：所需的系统程序不存在或无法启动。`)
+    }
+
+    const label = FAILURE_LABELS[action] || '电脑操作'
+    return failure(`${label}，请稍后重试。`)
+  } catch {
+    return failure('电脑操作失败，请稍后重试。')
+  }
+}
+
+/**
+ * 执行固定动作，永不 reject。
+ *
+ * @param {object} payload 仅允许 {action} 或 {action:'open_app',appId}
+ * @param {object|Function} [deps]
+ *   - runner(file,args,options)：异步执行固定命令，测试注入首选
+ *   - execFile(file,args,callback)：兼容 child_process.execFile 风格
+ *   - captureScreenshot()：返回 {ok:true,image(base64)}、{ok:true,base64} 或 base64
+ *   - app：Electron app，用于 app.getPath('pictures')
+ *   - picturesRoot：图片根目录，默认在其下创建“声行”
+ *   - picturesDir：直接指定最终保存目录（主要供测试）
+ *   - openApp(appId)：替代默认启动实现
+ *   - findWechatTarget() / wechatPath / wechatInstalled / appExists / fileExists：微信检查注入
+ * @returns {Promise<{ok:true,path?:string}|{ok:false,error:string}>}
+ */
+async function executeAction(payload, deps = {}) {
+  let action = ''
+
+  try {
+    const validated = validateRequest(payload)
+    if (!validated.ok) return validated
+
+    action = validated.action
+    const options = typeof deps === 'function' ? { runner: deps } : (deps || {})
+    if (typeof options !== 'object') {
+      return failure('电脑操作失败：执行依赖格式无效。')
+    }
+
+    if (action === SCREENSHOT) {
+      const filePath = await saveScreenshot(options)
+      return {
+        ok: true,
+        action,
+        path: filePath,
+        message: SUCCESS_MESSAGES.screenshot,
+      }
+    }
+
+    if (action === OPEN_APP) {
+      await openApplication(validated.appId, options)
+      return {
+        ok: true,
+        action,
+        appId: validated.appId,
+        message: `已打开${APP_LABELS[validated.appId]}。`,
+      }
+    }
+
+    const encoded = ENCODED_KEY_COMMANDS[action]
+    if (!encoded) throw makeError('UNSUPPORTED_ACTION')
+
+    await runFixedCommand(options, 'powershell.exe', [
+      '-NoProfile',
+      '-NonInteractive',
+      '-ExecutionPolicy',
+      'Bypass',
+      '-EncodedCommand',
+      encoded,
+    ])
+
+    return { ok: true, action, message: SUCCESS_MESSAGES[action] }
+  } catch (error) {
+    return catchFailure(action, error)
+  }
+}
+
+module.exports = Object.freeze({
+  ACTIONS,
+  APP_WHITELIST,
+  APP_IDS,
+  APP_LABELS,
+  validateRequest,
+  executeAction,
+  // 保留语义明确的别名，便于主进程按既有命名接入。
+  executeComputerControl: executeAction,
+})
