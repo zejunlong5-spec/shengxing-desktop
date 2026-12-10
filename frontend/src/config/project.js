@@ -17,9 +17,9 @@ export const projectInfo = {
 
   // 申报信息
   school: '武汉工程大学武昌校区 · 计算机与信息工程学院',
-  team: '龙泽俊（队长）、尚子浩、李翰林、蔡亭',
+  team: '龙泽俊（队长）、尚子浩、李瀚林、蔡亭',
   advisors: '朱思斯',
-  contact: '（负责人及联系方式 待填写）',
+  contact: '龙泽俊 17798372787',
 }
 
 export default projectInfo
