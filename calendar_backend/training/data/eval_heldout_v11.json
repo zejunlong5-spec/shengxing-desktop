@@ -1,0 +1,78 @@
+[
+  ["time", "这会儿几点钟", "get_current_time"],
+  ["time", "今儿礼拜几", "get_current_time"],
+  ["time", "此刻几点了", "get_current_time"],
+
+  ["create", "后天上午九点提醒我去缴费", "get_current_time"],
+  ["create", "下周三下午两点帮我约个理发", "get_current_time"],
+  ["create", "周五晚上六点有个聚餐，帮我记下", "get_current_time"],
+  ["create", "明天中午十二点提醒我吃维生素", "get_current_time"],
+
+  ["query_event", "我今天的日程有哪些", "get_current_time"],
+  ["query_event", "帮我看看下周有什么安排", "get_current_time"],
+  ["query_event", "我有没有和产品评审相关的会", "query_events"],
+  ["query_event", "把我所有的日程都列出来", "query_events"],
+
+  ["mod_event", "把后天的部门例会改到下午三点", "get_current_time"],
+  ["mod_event", "我想改前天创建的那条备忘", "get_current_time"],
+  ["mod_event", "把我那个牙科预约删掉", "query_events"],
+  ["mod_event", "取消下周四的团队建设", "get_current_time"],
+
+  ["train", "帮我查明早北京西到上海虹桥的高铁", "get_current_time"],
+  ["train", "查一下后天广州南到武汉的动车", "get_current_time"],
+  ["train", "上海到北京的高铁还有票吗", null],
+  ["train", "查下周六深圳北到长沙南的城际", "get_current_time"],
+  ["train", "帮我看看杭州到南京的火车", null],
+
+  ["flight", "查一下成都到厦门的机票", null],
+  ["flight", "帮我订一张后天杭州飞北京的机票", "get_current_time"],
+  ["flight", "查下周二重庆到西安的航班", "get_current_time"],
+  ["flight", "有没有明天南京到深圳的机票", "get_current_time"],
+
+  ["flight_status", "MU5102 现在飞到哪了", "query_flight_status"],
+  ["flight_status", "帮我查下 CA981 的航班状态", "query_flight_status"],
+  ["flight_status", "今天的 CZ3102 有没有延误", "query_flight_status"],
+
+  ["weather", "上海今天天气如何", "query_weather"],
+  ["weather", "广州后天会下雨吗", "get_current_time"],
+  ["weather", "北京此刻气温多少", "query_weather"],
+  ["weather", "成都冷不冷呀", "query_weather"],
+  ["weather", "武汉出门要带伞吗", "query_weather"],
+
+  ["location", "我现在在哪里", "get_location"],
+  ["location", "帮我定位一下", "get_location"],
+  ["location", "我当前的位置是什么", "get_location"],
+
+  ["poi", "这附近有卫生间吗", "search_poi"],
+  ["poi", "周边哪里可以加油", "search_poi"],
+  ["poi", "附近有没有社区医院", "search_poi"],
+  ["poi", "找找这附近的公园", "search_poi"],
+
+  ["nav", "导航到上海外滩", "navigate_to"],
+  ["nav", "带我去天河机场", "navigate_to"],
+  ["nav", "到西湖景区怎么走", "navigate_to"],
+
+  ["set_loc", "我在光谷步行街", "set_location"],
+  ["set_loc", "我现在的位置是北京西站", "set_location"],
+  ["set_loc", "定位偏了，我其实在深圳北站", "set_location"],
+  ["set_loc", "我目前在杭州东站进站口", "set_location"],
+
+  ["remember", "我家住在武汉市洪山区", "remember"],
+  ["remember", "我经常坐 G2 次列车", "remember"],
+  ["remember", "帮我记住，我喜欢靠过道的位置", "remember"],
+  ["remember", "我儿子叫小明，今年上小学", "remember"],
+  ["remember", "以后回复短一点", "remember"],
+
+  ["recall", "我之前存的家地址在哪", "recall"],
+  ["recall", "我记过的常用航班有哪些", "recall"],
+  ["recall", "我之前说的饮食偏好是什么", "recall"],
+
+  ["clarify", "帮我查下火车票", null],
+  ["clarify", "明天记得提醒我哈", null],
+  ["clarify", "查下天气怎么样", null],
+  ["clarify", "导航一下", null],
+
+  ["chat", "嗨，小伴", null],
+  ["chat", "你是哪位呀", null],
+  ["chat", "讲个笑话听听", null]
+]

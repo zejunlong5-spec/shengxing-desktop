@@ -79,5 +79,14 @@
       "system": "system",
       "tools": "tools"
     }
+  },
+  "shengxing_toolcall_v11": {
+    "file_name": "shengxing_toolcall_v11.jsonl",
+    "formatting": "sharegpt",
+    "columns": {
+      "messages": "conversations",
+      "system": "system",
+      "tools": "tools"
+    }
   }
 }

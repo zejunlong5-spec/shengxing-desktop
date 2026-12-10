@@ -37,7 +37,15 @@ from agent.tools import get_tools, get_tool_names  # noqa: E402
 _BASE = os.getenv("STUDENT_BASE_URL", "http://127.0.0.1:8001/v1")
 _MODEL = os.getenv("STUDENT_MODEL", "qwen3b-toolcall")
 _API_KEY = os.getenv("STUDENT_API_KEY", "local")
-_REPORT = os.path.join(tempfile.gettempdir(), "student_eval_report.txt")
+_REPORT = os.getenv("EVAL_REPORT_PATH") or os.path.join(tempfile.gettempdir(), "student_eval_report.txt")
+
+# 可选：自定义用例集 JSON，格式 [[label, text, expected], ...]，expected 可为 null。
+# 未设置时沿用 run_eval.CASES（61 条原始金标）。
+_CASES_FILE = os.getenv("EVAL_CASES_FILE", "").strip()
+if _CASES_FILE:
+    with open(_CASES_FILE, encoding="utf-8") as _f:
+        CASES = [tuple(x) for x in json.load(_f)]
+_CASES_NAME = Path(_CASES_FILE).name if _CASES_FILE else "run_eval.CASES(原始61条)"
 
 
 def _compact_prefix():
@@ -103,6 +111,7 @@ async def main() -> None:
     t0 = time.time()
     hit, miss = 0, 0
     header = [f"学生模型评测  base={_BASE}  model={_MODEL}",
+              f"用例集={_CASES_NAME}",
               f"话术数={len(CASES)}  时间={time.strftime('%Y-%m-%d %H:%M:%S')}", ""]
     lines = list(header)
     # 增量写报告：即使中途崩溃也保留已完成的结果
