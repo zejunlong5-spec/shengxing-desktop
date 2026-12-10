@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import json
 import os
+import threading
 
 # 让直接 `python -m agent.llm` 自测时也能读到 .env；
 # 生产环境 main.py 已加载 .env，这里重复调用无害。
@@ -98,6 +99,8 @@ class LLMResponse:
 
 # 按 (base_url, api_key) 缓存 AsyncOpenAI 客户端，避免重复建连
 _clients: dict[tuple[str, str], AsyncOpenAI] = {}
+# 保护 _clients 的 check-then-act：并发首次访问同一 provider 时只建一个客户端
+_clients_lock = threading.Lock()
 
 # 运行时覆盖：前端可在不重启后端的情况下切换供应商（存内存，重启后恢复 .env 默认）
 _runtime_provider: Optional[str] = None
@@ -161,14 +164,15 @@ def get_provider(name: Optional[str] = None) -> Provider:
 def _get_client(provider: Provider) -> AsyncOpenAI:
     """按 base_url+api_key 取/建 AsyncOpenAI 客户端。"""
     key = (provider.base_url, provider.api_key)
-    if key not in _clients:
-        _clients[key] = AsyncOpenAI(
-            api_key=provider.api_key,
-            base_url=provider.base_url,
-            timeout=60.0,
-            max_retries=2,
-        )
-    return _clients[key]
+    with _clients_lock:
+        if key not in _clients:
+            _clients[key] = AsyncOpenAI(
+                api_key=provider.api_key,
+                base_url=provider.base_url,
+                timeout=60.0,
+                max_retries=2,
+            )
+        return _clients[key]
 
 
 def _normalize_tool_calls(message: Any) -> list[dict]:
