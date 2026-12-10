@@ -47,11 +47,55 @@ def _group_by_day(events: List[Dict[str, Any]], start: str, end: str) -> List[Di
     return [buckets[k] for k in sorted(buckets)]
 
 
+def _normalize_event(raw: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+    """把前端 IndexedDB 事件归一化成统计/简报/出行规划期望的结构。
+
+    容错：缺日期/时间的脏数据直接丢弃（否则会让 min()/strptime 崩掉整份报告）；
+    reminder 统一成 0/1（SQLite 是整数，IndexedDB 是布尔，两者都能被 truthy 判断）；
+    id 原样保留（可能是 UUID 字符串，仅用于排查，不参与计算）。
+    """
+    if not isinstance(raw, dict):
+        return None
+    d = str(raw.get("event_date") or "").strip()
+    t = str(raw.get("event_time") or "").strip()
+    if not d or not t:
+        return None
+    # 兼容 "2026-12-11T10:00:00.000Z" / "10:00:00" 这类格式
+    if len(t) >= 5 and t[2] == ":":
+        t = t[:5]
+    try:
+        datetime.strptime(d, "%Y-%m-%d")
+        datetime.strptime(t, "%H:%M")
+    except ValueError:
+        return None
+    return {
+        "id": raw.get("id"),
+        "title": str(raw.get("title") or "").strip() or "未命名日程",
+        "description": str(raw.get("description") or ""),
+        "event_date": d,
+        "event_time": t,
+        "category": raw.get("category") or "default",
+        "reminder": 1 if raw.get("reminder", 1) else 0,
+    }
+
+
+def _events_from_payload(events: List[Dict[str, Any]],
+                         start: str, end: str) -> List[Dict[str, Any]]:
+    """使用前端上传的事件（日历同源），过滤到闭区间并按日期/时间排序。"""
+    out: List[Dict[str, Any]] = []
+    for raw in events:
+        ev = _normalize_event(raw)
+        if ev and start <= ev["event_date"] <= end:
+            out.append(ev)
+    return sorted(out, key=lambda x: (x["event_date"], x["event_time"]))
+
+
 def build_agenda_report(
     start_date: Optional[str] = None,
     end_date: Optional[str] = None,
     home_city: Optional[str] = None,
     sections: Optional[List[str]] = None,
+    events: Optional[List[Dict[str, Any]]] = None,
 ) -> Dict[str, Any]:
     d_start, d_end = _default_range()
     start_date = start_date or d_start
@@ -59,7 +103,12 @@ def build_agenda_report(
     home_city = (home_city or DEFAULT_HOME_CITY).strip()
     want = set(sections) if sections else set(ALL_SECTIONS)
 
-    events = get_events_by_range(start_date, end_date)
+    # events is not None（含空列表）→ 以前端日历数据为准；
+    # 为 None 时才回退查 SQLite，兼容老客户端与内部直接调用。
+    if events is not None:
+        events = _events_from_payload(events, start_date, end_date)
+    else:
+        events = get_events_by_range(start_date, end_date)
 
     report: Dict[str, Any] = {
         "scope": {"start_date": start_date, "end_date": end_date},

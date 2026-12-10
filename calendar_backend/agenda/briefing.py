@@ -48,7 +48,7 @@ def _fallback(by_day: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
         items = d.get("items", [])
         if not items:
             out.append({"date": d["date"], "weekday": d.get("weekday", ""),
-                        "summary": "今天没有安排，可以好好休息或处理积压事项。", "tips": []})
+                        "summary": "当天没有安排，可以好好休息或处理积压事项。", "tips": []})
             continue
         head = "、".join(f'{i["time"]}{i["title"]}' for i in items[:3])
         more = f" 等 {len(items)} 项" if len(items) > 3 else ""
@@ -80,6 +80,12 @@ def generate_briefing(by_day: List[Dict[str, Any]],
     """
     today = today or datetime.now().strftime("%Y-%m-%d")
 
+    # 整个区间零事件：直接用确定性空天模板，不调 LLM。
+    # 否则模型可能把「没有安排」的空天幻觉成「有去北京开会的安排」。
+    if not any(d.get("items") for d in by_day):
+        logger.info("简报：所选区间无任何事件，使用空安排模板（跳过 LLM）")
+        return {"briefs": _fallback(by_day), "method": "empty"}
+
     try:
         from agent.llm import chat_sync
         resp = chat_sync(
@@ -97,11 +103,31 @@ def generate_briefing(by_day: List[Dict[str, Any]],
 
         # 用 by_day 的 weekday 回填，确保前端能显示星期
         wmap = {d["date"]: d.get("weekday", "") for d in by_day}
+        empty_dates = {d["date"] for d in by_day if not d.get("items")}
+        fb_by_date = {b["date"]: b for b in _fallback(by_day)}
+
+        # 只保留真实请求范围内、且不重复的日期；空天一律用确定性文案覆盖，
+        # 防止模型给「没有事件的那天」编造会议/出行；漏掉的日期用模板补齐。
+        clean: List[Dict[str, Any]] = []
+        seen = set()
         for b in arr:
+            ds = b.get("date")
+            if ds not in wmap or ds in seen:
+                continue
+            seen.add(ds)
+            if ds in empty_dates:
+                clean.append(dict(fb_by_date[ds]))
+                continue
             b.setdefault("tips", [])
-            b["weekday"] = wmap.get(b.get("date"), "")
-        logger.info(f"简报 LLM 生成 {len(arr)} 天")
-        return {"briefs": arr, "method": "llm"}
+            b["weekday"] = wmap[ds]
+            clean.append(b)
+        for d in by_day:
+            if d["date"] not in seen:
+                clean.append(dict(fb_by_date[d["date"]]))
+        clean.sort(key=lambda x: x.get("date", ""))
+
+        logger.info(f"简报 LLM 生成 {len(clean)} 天（空天已强制为无安排）")
+        return {"briefs": clean, "method": "llm"}
     except Exception as e:
         logger.warning(f"简报 LLM 失败，降级模板: {e}")
         return {"briefs": _fallback(by_day), "method": "fallback"}

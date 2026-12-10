@@ -1,5 +1,5 @@
 from pydantic import BaseModel, Field, field_validator
-from typing import Optional, List, Dict
+from typing import Optional, List, Dict, Any
 from datetime import date as date_type
 
 
@@ -112,6 +112,9 @@ class AgendaRequest(BaseModel):
     end_date:   Optional[str] = Field(None, pattern=r"^\d{4}-\d{2}-\d{2}$")
     home_city:  Optional[str] = Field(None, max_length=20)
     sections:   Optional[List[str]] = None    # 子集：["analysis","briefing","booking"]
+    # 前端 IndexedDB 中的事件（日历唯一真相源）。显式传 [] 也表示「零事件」，
+    # 此时绝不能回退查 SQLite；只有 None（老客户端/内部调用）才查后端库。
+    events:     Optional[List[Dict[str, Any]]] = Field(None, max_length=5000)
 
 
 # ── 响应模型（文档型，仅说明 data 结构；路由实际返回 dict，风格同 Day1）──

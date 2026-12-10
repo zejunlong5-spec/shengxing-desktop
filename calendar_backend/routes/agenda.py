@@ -31,6 +31,7 @@ def analyze(body: AgendaRequest):
         end_date=body.end_date,
         home_city=body.home_city,
         sections=body.sections,
+        events=body.events,
     )
     return ok(report)
 
