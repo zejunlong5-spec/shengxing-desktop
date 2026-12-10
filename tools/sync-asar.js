@@ -53,6 +53,15 @@ function norm(f) { return f.replace(/^[\\/]+/, '').replace(/\//g, '\\'); }
     if (fs.existsSync(dstDist)) fs.rmSync(dstDist, { recursive: true, force: true });
     copyDir(srcDist, dstDist);
     L('[3/5] dist 已替换为 ' + srcDist);
+    // 3b. 替换 electron 主进程/预加载脚本（main.cjs / preload.cjs），让 IPC 改动也生效
+    const srcElectron = path.join(path.dirname(srcDist), 'electron');
+    const dstElectron = path.join(tempDir, 'electron');
+    if (fs.existsSync(srcElectron) && fs.existsSync(dstElectron)) {
+      for (const name of ['main.cjs', 'preload.cjs']) {
+        const s = path.join(srcElectron, name), d = path.join(dstElectron, name);
+        if (fs.existsSync(s)) { fs.copyFileSync(s, d); L('      electron/' + name + ' 已替换'); }
+      }
+    }
 
     // 4. 重 pack
     asar.uncacheAll();
@@ -68,8 +77,14 @@ function norm(f) { return f.replace(/^[\\/]+/, '').replace(/\//g, '\\'); }
     for (const f of distJs) {
       try { txt += asar.extractFile(newAsar, norm(f)).toString('utf8'); } catch (e) { L('      读取失败 ' + f + ': ' + e.message); }
     }
-    const ok = txt.includes('/agent/summarize-page') && txt.includes('read_pages');
-    L('[5/5] 验证: 应用 dist js=' + distJs.length + ' 含reader代码=' + ok);
+    let mainTxt = '', preTxt = '';
+    try { mainTxt = asar.extractFile(newAsar, 'electron\\main.cjs').toString('utf8'); } catch (e) {}
+    try { preTxt = asar.extractFile(newAsar, 'electron\\preload.cjs').toString('utf8'); } catch (e) {}
+    const ok = txt.includes('/agent/summarize-page') && txt.includes('read_pages')
+      && mainTxt.includes('clipboard:read-text') && preTxt.includes('readClipboardText');
+    L('[5/5] 验证: 应用 dist js=' + distJs.length + ' 含reader代码=' + ok
+      + ' | main含clipboard=' + mainTxt.includes('clipboard:read-text')
+      + ' preload含readClipboard=' + preTxt.includes('readClipboardText'));
     if (!ok) {
       L('!! 验证未通过，放弃替换。新 asar 留在 ' + newAsar + ' 供检查。');
       L('!! 旧 asar 未动: ' + appAsar);
