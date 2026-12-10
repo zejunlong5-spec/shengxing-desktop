@@ -203,6 +203,60 @@ def _sanitize_raw_dump(reply: str) -> str:
     return reply
 
 
+# ── ④ 危险操作确认硬闸门：删除/修改日程前必须用户明确确认 ──────
+_DESTRUCTIVE_TOOLS = ("delete_event", "update_event")
+_CONFIRM_WORDS = ("确定", "确认", "好的", "好", "对", "是的", "是", "删", "改",
+                  "行", "嗯", "可以", "没错", "就这个", "就它", "行吧", "可以的")
+_EDIT_DIRECTIVE = ("改", "修改", "换成", "调整", "推迟", "提前", "挪到", "改到",
+                   "更新", "变更", "改在", "改期")
+
+
+def _last_user_and_prev_assistant(history):
+    last_user, prev_asst = None, None
+    for m in reversed(history or []):
+        if not isinstance(m, dict):
+            continue
+        role = m.get("role")
+        content = (m.get("content") or "")
+        if role == "user" and last_user is None:
+            last_user = content
+        elif role == "assistant" and last_user is not None and prev_asst is None:
+            prev_asst = content
+            break
+    return last_user, prev_asst
+
+
+def _confirm_ok(history, tool_name: str) -> bool:
+    """破坏性工具是否已获用户确认。
+    - update_event：用户本回合直接下了修改指令（含「改/推迟/提前…」）→ 视为已授权，
+      保留「一句话改日程」的核心体验；
+    - 其余情况：必须上一轮助手已询问确认 + 用户本回合给出短句确认。"""
+    if tool_name not in _DESTRUCTIVE_TOOLS:
+        return True
+    last_user, prev_asst = _last_user_and_prev_assistant(history)
+    if not last_user:
+        return False
+    if tool_name == "update_event" and any(w in last_user for w in _EDIT_DIRECTIVE):
+        return True
+    if not prev_asst:
+        return False
+    asst_asked = bool(re.search(r"(删除|删掉|去掉|移除|修改|改到|改期|取消)", prev_asst)) and (
+        "？" in prev_asst or "?" in prev_asst or "吗" in prev_asst
+        or "确认" in prev_asst or "确定" in prev_asst
+    )
+    if not asst_asked:
+        return False
+    u = last_user.strip()
+    if not (len(u) <= 16 and any(w in u for w in _CONFIRM_WORDS)):
+        return False
+    # 排除否定答复：不确定 / 不要 / 不是 / 不对 / 不好 / 不行 / 算了 / 不用 等
+    # （「不确定」含子串「确定」，需单独排除，否则会被误判为确认）
+    if re.search(r"(不确定|不要|不是|不对|不好|不行|不可以|没有|没确认|"
+                 r"别删|别改|不删|不改|算了|不用|再想想|考虑一下|等等)", u):
+        return False
+    return True
+
+
 # ── 重点标注：LLM 用【】把关键数据括起来 → 前端加粗高亮、朗读时停顿强调 ──
 _HIGHLIGHT_RE = re.compile(r"【([^】]+)】")
 
@@ -354,6 +408,7 @@ async def run_agent(
     provider: Optional[str] = None,
     model: Optional[str] = None,
     location: Optional[Dict[str, Any]] = None,
+    confirm_gate: bool = True,
 ) -> Dict[str, Any]:
     """跑一轮 agent。返回 {reply, steps, usage, session_id}。
 
@@ -378,6 +433,7 @@ async def run_agent(
         return fast
 
     steps: List[Dict[str, Any]] = []
+    event_changes: List[Dict[str, Any]] = []   # 日程写操作 → 前端回写 IndexedDB
     total_usage: Dict[str, Any] = {}
     tool_outputs: List[str] = []   # 工具完整结果，用于链接兜底补进回复
     read_pages: List[str] = []     # read_webpage 标记的网址 → 前端用内嵌浏览器打开并朗读
@@ -414,6 +470,7 @@ async def run_agent(
                 "usage": total_usage,
                 "highlights": [],
                 "read_pages": read_pages,
+                "event_changes": event_changes,
                 "session_id": session_id,
             }
 
@@ -435,6 +492,7 @@ async def run_agent(
                 "usage": total_usage,
                 "highlights": _extract_highlights(reply),
                 "read_pages": read_pages,
+                "event_changes": event_changes,
                 "session_id": session_id,
             }
 
@@ -462,6 +520,12 @@ async def run_agent(
                 return name, {}, f"工具参数不是合法 JSON：{raw_args}", False
             if name not in get_tool_names():
                 return name, args, f"未知工具：{name}", False
+            # ④ 危险操作确认硬闸门：未获用户确认则不执行，把提示喂回模型让它先问
+            if confirm_gate and name in _DESTRUCTIVE_TOOLS and not _confirm_ok(history, name):
+                verb = "删除" if name == "delete_event" else "修改"
+                result = ('{"ok": false, "msg": "请先向用户确认是否要' + verb +
+                          '这条日程，等用户明确回答「确定」后再执行，不要直接操作。"}')
+                return name, args, result, False
             t0 = time.time()
             # execute_tool 是同步函数（内部可能阻塞 IO），丢线程池避免卡住事件循环
             result = await asyncio.to_thread(execute_tool, name, args, session_id)
@@ -476,6 +540,17 @@ async def run_agent(
         results = await asyncio.gather(*[_run_one(tc) for tc in resp.tool_calls])
         for (name, args, result, ok), tc in zip(results, resp.tool_calls):
             tool_outputs.append(result)
+            if ok and name in ("create_event", "update_event", "delete_event"):
+                try:
+                    envelope = json.loads(result)
+                    if envelope.get("data") and not envelope["data"].get("conflict"):
+                        event_changes.append({
+                            "action": name.replace("_event", ""),
+                            "event": envelope.get("data"),
+                            "before": envelope.get("before"),
+                        })
+                except Exception:
+                    pass
             if name == "read_webpage" and ok:
                 try:
                     _u = json.loads(result).get("data", {}).get("url")
@@ -505,6 +580,7 @@ async def run_agent(
         "usage": total_usage,
         "highlights": _extract_highlights(reply),
         "read_pages": read_pages,
+        "event_changes": event_changes,
         "session_id": session_id,
     }
 

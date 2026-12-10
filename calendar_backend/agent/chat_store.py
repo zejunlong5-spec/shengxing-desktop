@@ -244,7 +244,12 @@ def append_message(session_id: str, msg: Dict[str, Any]) -> bool:
 
 
 def get_messages(session_id: str) -> List[Dict[str, Any]]:
-    """取某会话全部消息（按时间正序），meta 字段展开。供前端 UI 渲染。"""
+    """取可展示的聊天消息（按时间正序），meta 字段展开。供前端 UI 渲染。
+
+    注意：这里不能把 tool 结果和只有 tool_calls 的空 assistant 中间消息返回给界面。
+    它们是给 LLM 重建上下文用的（见 load_history），直接显示会把大段原始 JSON
+    当成聊天气泡，还会产生空气泡。UI 只展示用户消息和最终的非空助手回复。
+    """
     if not session_id:
         return []
     try:
@@ -256,6 +261,10 @@ def get_messages(session_id: str) -> List[Dict[str, Any]]:
             ).fetchall()
             out: List[Dict[str, Any]] = []
             for r in rows:
+                if r["role"] not in ("user", "assistant"):
+                    continue
+                if r["role"] == "assistant" and not (r["content"] or "").strip():
+                    continue
                 d = {"id": r["id"], "role": r["role"], "text": r["content"],
                      "created_at": r["created_at"]}
                 d.update(_parse_meta(r["meta"]))

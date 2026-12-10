@@ -23,9 +23,10 @@ except ImportError:
 
 
 # ── 结果统一信封（喂回 LLM 的字符串）───────────────────────────────
-def _ok(data: Any, msg: str = "") -> str:
-    return json.dumps({"ok": True, "msg": msg, "data": data},
-                      ensure_ascii=False, default=str)
+def _ok(data: Any, msg: str = "", **extra: Any) -> str:
+    payload = {"ok": True, "msg": msg, "data": data}
+    payload.update(extra)
+    return json.dumps(payload, ensure_ascii=False, default=str)
 
 
 def _err(msg: str) -> str:
@@ -149,9 +150,11 @@ def _update_event(args: Dict) -> str:
     try:
         from crud import update_event, get_event_by_id
         from conflict import check_conflict, describe_conflicts
+        # 修改前快照：随结果返回给前端，用于匹配 IndexedDB 里的旧记录
+        before = get_event_by_id(event_id)
         # 改了日期/时间 → 重新冲突检查
         if ("event_date" in fields or "event_time" in fields) and not force:
-            cur = get_event_by_id(event_id) or {}
+            cur = before or {}
             nd = fields.get("event_date", cur.get("event_date"))
             nt = fields.get("event_time", cur.get("event_time"))
             conflicts = check_conflict(nd, nt, exclude_id=event_id)
@@ -163,7 +166,7 @@ def _update_event(args: Dict) -> str:
                 )
         if not update_event(event_id, **fields):
             return _err("更新失败，事件可能不存在")
-        return _ok(get_event_by_id(event_id), "日程已更新")
+        return _ok(get_event_by_id(event_id), "日程已更新", before=before)
     except Exception as e:
         logger.exception("update_event 失败")
         return _err(f"修改日程失败：{e}")

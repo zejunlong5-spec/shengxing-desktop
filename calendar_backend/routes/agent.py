@@ -34,6 +34,7 @@ class ChatReq(BaseModel):
     session_id: Optional[str] = Field("default", max_length=64)
     lat: Optional[float] = Field(None, description="用户当前纬度（前端定位）")
     lon: Optional[float] = Field(None, description="用户当前经度（前端定位）")
+    confirm_gate: Optional[bool] = Field(True, description="是否开启删除/修改日程的确认闸门")
 
 
 class ResetReq(BaseModel):
@@ -49,7 +50,10 @@ async def agent_chat(body: ChatReq):
     sid = body.session_id or "default"
     # 同会话串行：避免并发请求交错读写 _SESSIONS 导致历史错乱
     async with await _get_session_lock(sid):
-        result = await run_agent(body.message, sid, location=location)
+        result = await run_agent(
+            body.message, sid, location=location,
+            confirm_gate=body.confirm_gate if body.confirm_gate is not None else True,
+        )
     return ok(result)
 
 
