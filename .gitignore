@@ -50,3 +50,9 @@ db_snapshot.json
 
 # Local ASR model (download separately)
 calendar_backend/models/
+
+# Training dataset dumps (large, regenerated) — keep dataset_info.json tracked
+calendar_backend/training/data/*.jsonl
+
+# Trae spec working artifacts (internal, not source)
+.trae/specs/
