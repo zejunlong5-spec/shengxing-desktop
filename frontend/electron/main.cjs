@@ -1,7 +1,7 @@
 // 声行 Electron 主进程
 // 职责：启动本地后端（FastAPI + 本地 Vosk ASR），创建桌面窗口，关窗即停服。
 // 本机专用：后端通过项目内的 .venv Python 运行（不重新 PyInstaller 打包）。
-const { app, BrowserWindow, shell, ipcMain, session, screen, Tray, Menu, nativeImage, globalShortcut, desktopCapturer, clipboard } = require('electron')
+const { app, BrowserWindow, shell, ipcMain, session, screen, Tray, Menu, nativeImage, globalShortcut, desktopCapturer, clipboard, crashReporter } = require('electron')
 const path = require('path')
 const fs = require('fs')
 const { spawn, exec } = require('child_process')
@@ -15,7 +15,21 @@ function diag(s) { try { if (crashLog) crashLog.write(`[${new Date().toISOString
 diag('==== main 启动 ====')
 process.on('uncaughtException', (e) => diag('uncaughtException: ' + (e && e.stack ? e.stack : e)))
 process.on('unhandledRejection', (e) => diag('unhandledRejection: ' + (e && e.stack ? e.stack : e)))
-app.on('render-process-gone', (_e, _wc, details) => diag('render-process-gone: ' + JSON.stringify(details)))
+// 开发终端关闭/管道断开时，stdout 写入会异步抛 EPIPE；它与渲染崩溃无关，
+// 但未处理时会在日志里形成异常刷屏。文件日志 diag() 不受影响。
+for (const s of [process.stdout, process.stderr]) {
+  if (s && typeof s.on === 'function') {
+    s.on('error', (e) => {
+      if (e && e.code === 'EPIPE') { try { s.destroy() } catch (_) {} }
+      else diag('stdio error: ' + (e && e.stack ? e.stack : e))
+    })
+  }
+}
+app.on('render-process-gone', (_e, wc, details) => {
+  let url = '', pid = 0
+  try { url = wc && wc.getURL ? wc.getURL() : ''; pid = wc && wc.getProcessId ? wc.getProcessId() : 0 } catch (_) {}
+  diag(`render-process-gone: ${JSON.stringify(details)} pid=${pid} url=${url}`)
+})
 app.on('child-process-gone', (_e, details) => diag('child-process-gone: ' + JSON.stringify(details)))
 app.on('will-quit', () => { try { globalShortcut.unregisterAll() } catch (e) {} if (_clipWatchTimer) { clearInterval(_clipWatchTimer); _clipWatchTimer = null } diag('app will-quit') })
 app.on('window-all-closed', () => diag('app window-all-closed'))
@@ -25,6 +39,24 @@ app.setName('声行')
 // 统一 AppUserModelID：让 Windows 把主窗口和桌宠窗口正确归到同一个声行分组，
 // 配合桌宠的 skipTaskbar，避免桌宠在任务栏悬停预览里露出一块"网页"缩略图。
 app.setAppUserModelId('com.shengxing.desktop')
+
+// 本地原生崩溃转储：只存 %APPDATA%\声行\Crashpad，不上传任何服务器。
+// 以前只有 render-process-gone 的 exitCode=-1，无法判断是 GPU、音频还是前端模块；
+// 有了 minidump，下次可直接用 cdb/WinDbg 分析崩溃模块。必须在 ready 和创建窗口前启动。
+try {
+  crashReporter.start({
+    productName: '声行',
+    uploadToServer: false,
+    compress: true,
+    globalExtra: {
+      appVersion: app.getVersion(),
+      electronVersion: process.versions.electron || '',
+      platform: `${process.platform}-${process.arch}`,
+      gpuMode: 'disable-hardware-acceleration+disable-gpu',
+    },
+  })
+  diag('crashReporter 已启动（仅本地，不上传） dumps=' + app.getPath('crashDumps'))
+} catch (e) { diag('crashReporter 启动失败: ' + e) }
 
 // 禁用硬件加速：本机 NVIDIA 驱动（nvlddmkm）频发 TDR 超时重置（事件查看器 Id=153），
 // 会拖垮 Electron 的 GPU 进程，引发 renderer/network/audio 连锁崩溃、整个进程树
@@ -41,7 +73,9 @@ app.commandLine.appendSwitch('disable-gpu')
 const _reloadCooldown = {}
 function attachCrashRecovery(win, name) {
   win.webContents.on('render-process-gone', (_e, details) => {
-    diag(`${name} wc render-gone: ` + JSON.stringify(details))
+    let url = '', pid = 0
+    try { url = win.webContents.getURL(); pid = win.webContents.getProcessId() } catch (_) {}
+    diag(`${name} wc render-gone: ` + JSON.stringify(details) + ` pid=${pid} url=${url}`)
     if (details && details.reason === 'crashed' && win && !win.isDestroyed()) {
       const now = Date.now()
       const last = _reloadCooldown[name] || 0
@@ -299,7 +333,9 @@ function openBackendLog() {
 
 function logBackend(chunk) {
   const text = chunk.toString()
-  if (isDev) process.stdout.write('[backend] ' + text)
+  if (isDev && process.stdout && !process.stdout.destroyed) {
+    try { process.stdout.write('[backend] ' + text) } catch (e) { if (e && e.code !== 'EPIPE') diag('backend stdout write err: ' + e) }
+  }
   if (backendLogStream) {
     try { backendLogStream.write(text) } catch (e) {}
   }
@@ -557,7 +593,15 @@ function createWindow() {
   })
   mainWindow.on('closed', () => { mainWindow = null })
   attachCrashRecovery(mainWindow, 'main')
-  mainWindow.webContents.on('unresponsive', () => diag('main wc unresponsive'))
+  mainWindow.webContents.on('unresponsive', () => {
+    let url = ''
+    try { url = mainWindow.webContents.getURL() } catch (_) {}
+    diag('main wc unresponsive url=' + url)
+  })
+  mainWindow.webContents.on('responsive', () => diag('main wc responsive'))
+  mainWindow.webContents.on('did-fail-load', (_e, errorCode, errorDescription, validatedURL, isMainFrame) => {
+    if (isMainFrame) diag(`main did-fail-load code=${errorCode} desc=${errorDescription} url=${validatedURL}`)
+  })
   mainWindow.webContents.on('crashed', (_e, killed) => diag('main wc crashed killed=' + killed))
   mainWindow.on('closed', () => diag('mainWindow closed'))
 
@@ -765,6 +809,11 @@ function createPetWindow() {
     }
   })
   attachCrashRecovery(petWindow, 'pet')
+  petWindow.webContents.on('unresponsive', () => diag('pet wc unresponsive'))
+  petWindow.webContents.on('responsive', () => diag('pet wc responsive'))
+  petWindow.webContents.on('did-fail-load', (_e, errorCode, errorDescription, validatedURL, isMainFrame) => {
+    if (isMainFrame) diag(`pet did-fail-load code=${errorCode} desc=${errorDescription} url=${validatedURL}`)
+  })
   petWindow.webContents.on('crashed', (_e, killed) => diag('pet wc crashed killed=' + killed))
   petWindow.on('closed', () => { diag('petWindow closed'); stopPetHitPoll(); petWindow = null })
 }
