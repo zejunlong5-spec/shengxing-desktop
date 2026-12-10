@@ -80,11 +80,15 @@
           </el-alert>
         </section>
  
-        <!-- ② 每日简报 -->
-        <section v-if="report.daily_briefing" class="agenda-section">
+        <!-- ② 每日简报（独立加载，不阻塞统计/订票首屏） -->
+        <section v-if="report.daily_briefing || store.briefingLoading" class="agenda-section">
           <div class="sec-head">
             <h3> 每日简报</h3>
+            <span v-if="store.briefingLoading" class="muted small">AI 生成中…</span>
           </div>
+          <div v-if="store.briefingLoading && !brief.briefs.length"
+               v-loading="true" element-loading-text="正在生成每日简报…"
+               class="brief-loading"></div>
           <div v-for="b in brief.briefs" :key="b.date" class="brief-card">
             <div class="brief-date">
               {{ mmdd(b.date) }} {{ b.weekday }}
@@ -1293,6 +1297,7 @@ watch(() => store.agendaVisible, (visible) => {
 .tight { font-size: 13px; }
  
 .brief-card { background: var(--el-fill-color-light); border-radius: 8px; padding: 10px 12px; margin-bottom: 8px; }
+.brief-loading { min-height: 96px; margin-bottom: 8px; border-radius: 8px; background: var(--el-fill-color-lighter); }
 .brief-date { font-weight: 600; font-size: 13px; display: flex; align-items: center; justify-content: space-between; }
 .brief-summary { margin: 6px 0 0; font-size: 13px; line-height: 1.6; color: #303133; }
 .brief-tip { margin: 4px 0 0; font-size: 12px; color: #e6a23c; }

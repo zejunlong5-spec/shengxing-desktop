@@ -20,6 +20,10 @@ import {
   queryFlightStatusApi,
 } from '@/api'
 
+// 议程请求序号：快速切换日期区间时，只让最后一次请求写入结果，避免旧响应覆盖新选择
+let _agendaReqSeq = 0
+let _agendaLastRange = ''   // 上次分析范围；范围变化时清掉旧简报，避免显示上一区间内容
+
 // ── 本地事件工厂：统一补齐三个口子字段 ──────────────────────
 function nowISO() { return new Date().toISOString() }
 function makeLocalEvent(data) {
@@ -93,7 +97,8 @@ export const useCalendarStore = defineStore('calendar', {
     // ---- [Day4] 行程分析 ----
     homeCity: (typeof localStorage !== 'undefined' && localStorage.getItem('homeCity')) || '北京',
     agendaVisible: false,
-    agendaLoading: false,
+    agendaLoading: false,      // 首屏（统计 + 订票计划）加载；本地计算，通常很快
+    briefingLoading: false,    // 每日简报独立加载（LLM，可能数秒）
     agendaReport: null,
 
     // ---- [Day4 增强] 火车票查询 ----
@@ -557,35 +562,67 @@ export const useCalendarStore = defineStore('calendar', {
     openAgenda() { this.agendaVisible = true },
     closeAgenda() { this.agendaVisible = false },
 
-    /** 拉取一份报告；范围由调用方（面板）算好传入。后端离线则静默跳过。 */
+    /** 拉取一份报告；范围由调用方（面板）算好传入。后端离线则静默跳过。
+     *  拆成两个并行请求：
+     *   ① analysis+booking：纯本地计算，秒回，先出统计与订票计划（agendaLoading）
+     *   ② briefing：LLM 生成，可能数秒，独立 loading，不再拖住整个面板
+     *  简报失败不弹全局 toast（silent），保留上一次简报；序号防止旧响应覆盖新范围。 */
     async runAgenda({ start_date, end_date } = {}) {
       const backend = useBackend()
       if (!backend.online.value) { this.agendaReport = null; return }
-      this.agendaLoading = true
+      const s = start_date || dayjs().format('YYYY-MM-DD')
+      const e = end_date || s
+      const seq = ++_agendaReqSeq
+
+      // 日历唯一真相源是 IndexedDB：把区间内事件随请求传给后端，
+      // 避免后端 SQLite 残留副本（如已删除/仅 agent 写过的事件）污染统计与简报。
+      let events = []
       try {
-        // 日历唯一真相源是 IndexedDB：把区间内事件随请求传给后端，
-        // 避免后端 SQLite 残留副本（如已删除/仅 agent 写过的事件）污染统计与简报。
-        const s = start_date || dayjs().format('YYYY-MM-DD')
-        const e = end_date || s
-        let events = []
-        try {
-          events = (await calendarDB.getAllEvents())
-            .filter(ev => ev && ev.event_date >= s && ev.event_date <= e)
-        } catch (err) {
-          console.error('[store] 读取本地事件用于日程分析失败：', err)
-        }
-        const res = await analyzeAgenda({
-          start_date: s,
-          end_date: e,
-          home_city: this.homeCity,
-          events,
-        })
-        this.agendaReport = res.data
-      } catch {
-        // 拦截器已 toast；保留上一次报告，避免面板闪空
-      } finally {
-        this.agendaLoading = false
+        events = (await calendarDB.getAllEvents())
+          .filter(ev => ev && ev.event_date >= s && ev.event_date <= e)
+      } catch (err) {
+        console.error('[store] 读取本地事件用于日程分析失败：', err)
       }
+
+      const base = { start_date: s, end_date: e, home_city: this.homeCity, events }
+
+      // 日期范围变了：旧简报属于上一区间，先移除并进入独立 loading；
+      // 同范围刷新则保留旧简报，等新结果回来再替换（避免闪烁）。
+      const rangeKey = `${s}~${e}`
+      if (rangeKey !== _agendaLastRange && this.agendaReport) {
+        this.agendaReport = { ...this.agendaReport, daily_briefing: null }
+      }
+      _agendaLastRange = rangeKey
+
+      // ① 首屏：统计 + 订票计划（快）
+      this.agendaLoading = true
+      analyzeAgenda({ ...base, sections: ['analysis', 'booking'] })
+        .then((res) => {
+          if (seq !== _agendaReqSeq) return
+          // 保留已有 briefing（可能是上一范围的），等新简报到达后替换
+          this.agendaReport = {
+            ...(this.agendaReport || {}),
+            ...(res.data || {}),
+            daily_briefing: this.agendaReport?.daily_briefing || null,
+          }
+        })
+        .catch(() => { /* 拦截器已 toast；保留上一次报告 */ })
+        .finally(() => { if (seq === _agendaReqSeq) this.agendaLoading = false })
+
+      // ② 简报：独立请求、独立 loading、静默错误
+      this.briefingLoading = true
+      analyzeAgenda({ ...base, sections: ['briefing'] }, { silent: true })
+        .then((res) => {
+          if (seq !== _agendaReqSeq) return
+          const briefing = res.data?.daily_briefing
+          if (!briefing) return
+          this.agendaReport = {
+            ...(this.agendaReport || {}),
+            ...(res.data || {}),
+          }
+        })
+        .catch(() => { /* 静默：保留旧简报，不打扰用户 */ })
+        .finally(() => { if (seq === _agendaReqSeq) this.briefingLoading = false })
     },
 
     /** 从 IndexedDB 重新加载当前选中日/当月（agent 回写或跨窗口变更后调用） */

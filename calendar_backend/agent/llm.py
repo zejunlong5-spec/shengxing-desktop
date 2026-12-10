@@ -210,6 +210,8 @@ async def chat(
     temperature: float = 0.3,
     max_tokens: int = 1024,
     tools: Optional[list[dict]] = None,
+    timeout: Optional[float] = None,
+    max_retries: Optional[int] = None,
     _fresh_client: bool = False,
 ) -> LLMResponse:
     """
@@ -246,7 +248,17 @@ async def chat(
         prov.name, kwargs["model"], len(msgs), len(tools) if tools else 0,
     )
     try:
-        resp = await client.chat.completions.create(**kwargs)
+        # 可选 per-request 覆盖（如日程简报要求短超时、不重试）；
+        # None 时沿用客户端默认（60s / 2 次重试），不影响 agent 主链路。
+        req_client = client
+        if timeout is not None or max_retries is not None:
+            opts: dict[str, Any] = {}
+            if timeout is not None:
+                opts["timeout"] = timeout
+            if max_retries is not None:
+                opts["max_retries"] = max_retries
+            req_client = client.with_options(**opts)
+        resp = await req_client.chat.completions.create(**kwargs)
     finally:
         if _fresh_client:
             await client.close()
@@ -334,9 +346,12 @@ def chat_sync(
     model: Optional[str] = None,
     temperature: float = 0.3,
     max_tokens: int = 1024,
+    timeout: Optional[float] = None,
+    max_retries: Optional[int] = None,
 ) -> LLMResponse:
     """chat() 的同步版本：provider 不传则跟随运行时切换（UI 切哪家就用哪家）。
-    用一次性独立客户端，与异步路径的事件循环隔离，避免跨 loop 复用崩溃。"""
+    用一次性独立客户端，与异步路径的事件循环隔离，避免跨 loop 复用崩溃。
+    timeout/max_retries 可选覆盖默认值（简报等可降级场景用短超时 + 不重试）。"""
     return run_async(
         chat(
             messages,
@@ -345,6 +360,8 @@ def chat_sync(
             model=model,
             temperature=temperature,
             max_tokens=max_tokens,
+            timeout=timeout,
+            max_retries=max_retries,
             _fresh_client=True,
         )
     )

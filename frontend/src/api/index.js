@@ -161,9 +161,10 @@ export const recognizeTripVoice = (audioBlob) => {
  * payload: { start_date?, end_date?, home_city?, sections? }
  * 响应 data = AgendaReport（见后端 schemas）。
  * 超时放宽到 60s：简报走 LLM，跨多天可能较慢；纯离线（无 key）会走模板，很快。
+ * config: 额外 axios 配置（如 { silent: true } 静默错误提示）。
  */
-export const analyzeAgenda = (payload = {}) =>
-  http.post('/agenda/analyze', payload, { timeout: 60000 })
+export const analyzeAgenda = (payload = {}, config = {}) =>
+  http.post('/agenda/analyze', payload, { timeout: 60000, ...config })
 
 /** 火车票实时查询（Day4 增强） */
 /** 火车票查询（慢接口：后端需请求 12306，单天 ~4s，多天并发） */
