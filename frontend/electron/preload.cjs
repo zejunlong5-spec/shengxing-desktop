@@ -7,6 +7,14 @@ contextBridge.exposeInMainWorld('electron', {
   /** 用系统默认浏览器打开任意外链（12306/携程/高德导航等，盲人友好：无需复制链接） */
   openExternalUrl: (url) => ipcRenderer.invoke('open-external-url', url),
 
+  // ── 网页阅读器（读任意网页给盲人听）────────────────────────────────
+  /** 在应用内打开 url 并提取正文首段 → {ok,title,segment,total} 或 {ok:false,error} */
+  readPage: (url) => ipcRenderer.invoke('read:load', url),
+  /** 取下一段正文 → {ok,segment,index,total,hasMore} 或 {ok:false,error} */
+  readNextSegment: () => ipcRenderer.invoke('read:next'),
+  /** 关闭阅读器窗口 */
+  closeReader: () => ipcRenderer.invoke('read:close'),
+
   // ── 桌宠「小伴」──────────────────────────────────────────────
   /** 主窗口 → 桌宠：把语音状态（idle/listening/speaking/...）同步给形象 */
   petSetState: (state) => ipcRenderer.send('pet:set-state', state),

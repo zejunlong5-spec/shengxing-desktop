@@ -4,7 +4,7 @@ from pydantic import BaseModel, Field
 from typing import Optional
 
 from response import ok
-from agent.agent import run_agent, reset_session
+from agent.agent import run_agent, reset_session, summarize_for_speech
 from agent.tools import get_tools
 
 router = APIRouter(prefix="/api/agent", tags=["智能助手"])
@@ -43,3 +43,14 @@ def agent_reset(body: ResetReq):
 def agent_tools():
     """返回当前 agent 可用的工具名列表（前端展示能力用）。"""
     return ok([t["function"]["name"] for t in get_tools()])
+
+
+class SummarizePageReq(BaseModel):
+    text: str = Field(..., min_length=1, max_length=20000)
+
+
+@router.post("/summarize-page")
+async def summarize_page(body: SummarizePageReq):
+    """把阅读器提取的网页正文提炼成 2~4 个口语化要点（关键数据用【】标注），供朗读。"""
+    result = await summarize_for_speech(body.text)
+    return ok(result)

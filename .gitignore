@@ -38,6 +38,11 @@ Thumbs.db
 # Backup files
 *.bak
 
+# Build / install marker files (e.g. training workspace *.done flags)
+*.done
+# Temp network test artifact in training workspace (not source)
+calendar_backend/training/net_test.txt
+
 # Snapshot files
 db_snapshot.json
 

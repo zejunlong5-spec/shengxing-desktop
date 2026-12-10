@@ -23,6 +23,7 @@ openai>=1.40           # Agent LLM 调用层（智谱/DeepSeek 均走 OpenAI 兼
 python-dotenv          # .env 加载（main.py / agent 自测均依赖）
 dateparser             # 时间解析 fallback
 borax                  # 节日解析 fallback
+hassil                 # 确定性意图快速通道（LLM 前置分类，匹配失败回退 LLM；见 intent_parser.py）
 
 # 提醒播报
 pyttsx3

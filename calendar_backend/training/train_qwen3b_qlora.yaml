@@ -1,0 +1,68 @@
+# =====================================================================
+# LLaMA-Factory 训练配置：Qwen2.5-1.5B-Instruct + 4-bit QLoRA
+# 目标机器：RTX 5070 Laptop 8GB（Blackwell，需 PyTorch cu128）
+#   注：本机 GPU 被桌面/常驻 app 占用约 4.3GB，仅 ~3.8GB 空闲，
+#       故选用 1.5B（4-bit 约 2.5GB）稳跑；显存腾出后可改 3B/7B。
+# 任务：function-calling SFT 自蒸馏（工具路由 + 执行）
+# 用法：
+#   training\.venv\Scripts\llamafactory-cli train training/train_qwen3b_qlora.yaml
+# 数据由 training/gen_distill_data.py 生成到 training/data/
+# =====================================================================
+
+### 模型
+# 国内从 ModelScope 下到本地再填本地路径，避免 HF 下载慢：
+#   git clone https://www.modelscope.cn/Qwen/Qwen2.5-1.5B-Instruct.git D:\models\Qwen2.5-1.5B-Instruct
+model_name_or_path: D:/models/Qwen2.5-1.5B-Instruct
+trust_remote_code: true
+
+### 方法
+stage: sft
+do_train: true
+finetuning_type: lora
+lora_target: all          # SWIFT 实测：all 线性层效果最好
+lora_rank: 8
+lora_alpha: 16
+lora_dropout: 0.0
+# 4-bit QLoRA：让 1.5B 模型在仅 ~3.8GB 空闲显存下训得动
+quantization_bit: 4
+quantization_method: bitsandbytes
+quantization_type: nf4
+double_quantization: true
+
+### 数据集
+dataset: shengxing_toolcall
+dataset_dir: training/data
+template: qwen             # qwen 模板原生支持 function calling
+cutoff_len: 2048           # 单条最大 token；系统提示+工具较大，必要时调到 3072
+overwrite_cache: true
+preprocessing_num_workers: 4
+
+### 输出
+output_dir: training/saves/qwen1.5b-toolcall
+logging_steps: 5
+save_steps: 100
+save_total_limit: 2
+
+### 训练超参（8GB 显存档位）
+per_device_train_batch_size: 1
+gradient_accumulation_steps: 8    # 等效 batch=8；batch=1 受显存限制，降 accum 提步数
+learning_rate: 5.0e-5
+num_train_epochs: 5
+lr_scheduler_type: cosine
+warmup_steps: 8
+bf16: true                       # RTX 5070 支持 bf16
+gradient_checkpointing: true     # 省显存（开了后禁用 flash_attn 更稳）
+# Windows 上 flash-attn 编译常失败，关掉用 sdpa；Linux 可改 auto
+flash_attn: disabled
+
+### 评测（用验证集监控）
+val_size: 0.05
+eval_strategy: steps
+eval_steps: 100
+per_device_eval_batch_size: 1
+predict_with_generate: false     # 函数调用评测用外部脚本 eval_student.py
+
+### 杂项
+ddp_timeout: 180000000
+report_to: none
+seed: 42

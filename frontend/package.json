@@ -13,6 +13,7 @@
   },
   "dependencies": {
     "@element-plus/icons-vue": "^2.3.0",
+    "@mozilla/readability": "^0.6.0",
     "@sherpaw/kws": "^0.3.0",
     "axios": "^1.7.0",
     "dayjs": "^1.11.0",

@@ -476,13 +476,21 @@ async function endPageMode(){
   if(audio){ await playWithEnergy(audio) } else { await sleep(1200) }
   hideBubble()
 }
-// 单击桌宠退出页面/导航模式：不播「结束导航」长话术，只简短道别并恢复唤醒监听
+// 单击 / 空转退出页面模式：停止续听，恢复唤醒监听，播报一句道别（视障可感知）
 function exitPageMode(){
+  if(voiceBusy) return
   clearTimeout(continueTimer)
+  const wasNav = navigating
   pageActive = false
   navigating = false
+  silentRounds = 0
   if(wake) wake.resume()
-  showBubble('好的，先到这儿。', 0)
+  voiceBusy = true   // 播报期间加锁，防止续听/录音抢入
+  const bye = wasNav ? '好的，已为你结束导航。有需要再叫我。' : '好的，先到这儿，有需要再叫我小伴。'
+  showBubble(bye, 0)
+  setState('speaking')
+  doTts(bye).then(async audio => { if(audio) await playWithEnergy(audio); else await sleep(1000) })
+    .catch(()=>{}).finally(()=>{ setState('idle'); hideBubble(); voiceBusy = false })
 }
 // 从回复里提取订票/导航链接并自动打开（盲人无需复制）；识别导航链接 → 进入导航态
 function openBookingLinks(text){
@@ -492,18 +500,23 @@ function openBookingLinks(text){
   for(const u of urls){
     if(n >= 2) break
     if(_openedLinks.has(u)) continue
-    if(/12306|ctrip|amap|uri\.amap|fliggy|qunar|travel/i.test(u)){
+    if(/12306|ctrip|amap|uri\.amap|fliggy|qunar|travel|weather|airchina|ceair|csair|hainanairlines|xiamenair|shenzhenairlines|sichuanair|shandongair|ch\.com|juneyaoair|flychinaunited|cdal|loongair|9air|donghaiair|chongqingairlines|hbhk|qdairlines|okair|westair|tianjin-air|variflight/i.test(u)){
       _openedLinks.add(u)
       window.electron?.openExternalUrl?.(u)
       opened = true; n++
-      pageActive = true
-      if(/uri\.amap\.com\/navigation|amap/i.test(u)){ navigating = true; setState('navigate') }
+      // 天气是单次查询，链接照开但不进入持续对话；订票/导航/12306 等才需要连续下指令
+      if(!/weather/i.test(u)){
+        pageActive = true
+        if(/uri\.amap\.com\/navigation|amap/i.test(u)){ navigating = true; setState('navigate') }
+      }
     }
   }
   return opened
 }
-// URL 直接删掉（不读成"相关页面"），打开动作由 runReply/openBookingLinks 单独提示，避免话术重复
-function stripUrls(text){ return (text || '').replace(/https?:\/\/[^\s，。、）)\]]+/g, '') }
+function stripUrls(text){ return (text || '').replace(/https?:\/\/[^\s，。、）)\]]+/g, '') }   // 直接删 URL，不替换为"相关页面"（避免与前端提示重复）
+// 【】是后端 LLM 标注的关键数据：气泡显示去掉括号，朗读时 】→ 短停顿以示强调
+function stripMarkers(text){ return (text || '').replace(/[【】]/g, '') }
+function markersToSpeech(text){ return (text || '').replace(/】/g, '，').replace(/【/g, '') }
 
 // ── 定位（WGS84 → 高德 GCJ02），发请求时带上，导航/附近搜索才准确 ──
 let userLocation = null
@@ -606,7 +619,7 @@ async function startVoiceFlow(){
       }
       return
     }
-    silentRounds = 0   // 听到声音了，重置空转计数
+    silentRounds = 0   // 有声音，重置空转计数
 
     // 2. 语音识别
     setState('thinking')
@@ -646,13 +659,16 @@ async function runReply(userText){
   // 打开订票/导航链接（盲人无需复制）；识别到高德导航链接 → 进入持续导航态
   const wasPage = pageActive, wasNav = navigating
   const opened = openBookingLinks(reply)
-  showBubble(reply, 0)   // 气泡留原文（含链接，明眼人可看）
+  showBubble(stripMarkers(reply), 0)   // 气泡显示去掉【】括号（链接保留，明眼人可看）
   setState('speaking')
-  let say = stripUrls(reply)   // 语音不读一长串字母
-  if(opened) say += '。已为你打开。'
-  // 首次进入页面/导航模式：补一句状态说明，让视障知道现在会持续听
-  if(!wasPage && pageActive) say += '已进入连续对话，你可以直接说下一步。'
-  else if(!wasNav && navigating) say += '已开始导航，我会持续听你指挥。'
+  let say = markersToSpeech(stripUrls(reply))   // 语音不读字母，关键数据处短停顿强调
+  if(opened) say += '。已为你打开。'   // 只提示一次，不与正文重复
+  // 新进入页面/导航模式：补一句状态说明，让视障用户知道在连续对话、如何退出
+  if((pageActive && !wasPage) || (navigating && !wasNav)){
+    say += navigating
+      ? '。正在导航，我会持续听你指令，说停或点我一下可退出。'
+      : '。已进入连续对话，直接说指令就行，想停就说停或点我一下。'
+  }
   const audio = await doTts(say)
   if(cancelRequested){ return }
   if(audio){ await playWithEnergy(audio) }

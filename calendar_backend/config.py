@@ -44,6 +44,12 @@ WHISPER_MODEL_PATH = os.getenv(
 WHISPER_DEVICE = os.getenv("WHISPER_DEVICE", "cpu")
 WHISPER_COMPUTE_TYPE = os.getenv("WHISPER_COMPUTE_TYPE", "int8")
 WHISPER_LANGUAGE = os.getenv("WHISPER_LANGUAGE", "zh")
+# 热词偏置：把领域词（唤醒词/城市名/日程词）喂给 beam search，减少专名误听
+# （如「小伴→小半」「北京→武汉」）。空格分隔；留空则用 whisper_asr 内置默认词表。
+WHISPER_HOTWORDS = os.getenv("WHISPER_HOTWORDS", "")
+# 解码前缀提示：种子一段符合领域风格的文本，进一步引导用词与标点；留空用内置默认。
+# 注意：超过 ~150 token 效果会下降，保持精简。
+WHISPER_INITIAL_PROMPT = os.getenv("WHISPER_INITIAL_PROMPT", "")
 
 # ── 音频前端预处理 ────────────────────────────────────────────────
 # WebRTC 降噪(NS)+自动增益(AGC)，ASR 前清洗 PCM；设 AUDIO_PREPROCESS=0 关闭

@@ -10,6 +10,7 @@
 """
 import json
 import inspect
+import urllib.parse
 import urllib.request
 from datetime import datetime
 from typing import Dict, Any, List, Callable
@@ -221,6 +222,44 @@ def _query_trains(args: Dict) -> str:
         return _err(f"查火车票失败：{e}")
 
 
+# 航司二字码 → 官网首页。航班结果里附带，前端自动打开对应航司官网；
+# 未命中的回退飞常准该航班动态页（可直接看实时状态，比盲开官网首页有用）。
+_AIRLINE_OFFICIAL_URLS: Dict[str, str] = {
+    "CA": "https://www.airchina.com.cn/",            # 中国国际航空
+    "MU": "https://www.ceair.com/",                  # 中国东方航空
+    "FM": "https://www.ceair.com/",                  # 上海航空（东航系）
+    "CZ": "https://www.csair.com/cn/",               # 中国南方航空
+    "HU": "https://www.hainanairlines.com/",         # 海南航空
+    "MF": "https://www.xiamenair.com/",              # 厦门航空
+    "ZH": "https://www.shenzhenairlines.com/",       # 深圳航空
+    "3U": "https://www.sichuanair.com/",             # 四川航空
+    "SC": "https://www.shandongair.com.cn/",         # 山东航空
+    "9C": "https://www.ch.com/",                     # 春秋航空
+    "HO": "https://www.juneyaoair.com/",             # 吉祥航空
+    "KN": "https://www.flychinaunited.com/",         # 中国联合航空
+    "EU": "https://www.cdal.com.cn/",                # 成都航空
+    "GJ": "https://www.loongair.cn/",                # 长龙航空
+    "AQ": "https://www.9air.com/",                   # 九元航空
+    "DZ": "https://www.donghaiair.com/",             # 东海航空
+    "OQ": "https://www.chongqingairlines.com.cn/",   # 重庆航空
+    "NS": "https://www.hbhk.com.cn/",                # 河北航空
+    "QW": "https://www.qdairlines.com/",             # 青岛航空
+    "BK": "https://www.okair.net/",                  # 奥凯航空
+    "PN": "https://www.westair.cn/",                 # 西部航空
+    "GS": "https://www.tianjin-air.com/",            # 天津航空
+}
+
+
+def _airline_page_url(flightno: str) -> str:
+    """航班号（如 MU5102）→ 对应航司官网 URL；未命中回退飞常准该航班页。"""
+    code = (flightno or "")[:2].upper()
+    if code in _AIRLINE_OFFICIAL_URLS:
+        return _AIRLINE_OFFICIAL_URLS[code]
+    if flightno:
+        return f"https://www.variflight.com/flight/{urllib.parse.quote(flightno.upper())}.html"
+    return ""
+
+
 def _query_flights(args: Dict) -> str:
     from_city = (args.get("from_city") or "").strip()
     to_city = (args.get("to_city") or "").strip()
@@ -261,6 +300,7 @@ def _query_flights(args: Dict) -> str:
                 "stopnum": f.get("stopnum"),
                 "price": f.get("price") or f.get("minprice"),
                 "ctrip_url": f.get("ctrip_url") or ctrip_url,
+                "airline_page_url": _airline_page_url(f.get("flightno")),
             })
         msg = f"找到 {len(slim)} 个航班"
         if cached:
@@ -273,6 +313,8 @@ def _query_flights(args: Dict) -> str:
             "configured": data.get("configured", True),
             "ctrip_url": ctrip_url,
             "cached": cached,
+            # 首个航班的航司官网页：前端识别到航司域名/飞常准会自动打开
+            "page_url": _airline_page_url(slim[0]["flightno"]) if slim else (ctrip_url or ""),
             "flights": slim,
         }, msg)
     except Exception as e:
@@ -331,6 +373,11 @@ def _query_flight_status(args: Dict) -> str:
         "cached": bool(data.get("cached", False)),
         "credits_used": data.get("credits_used", 0),
         "fetched_at": data.get("fetched_at"),
+        # 飞常准该航班实时动态页（看轨迹/延误最直观）+ 对应航司官网，
+        # 两者域名（variflight / 各航司）均在 agent.py 与前端的开链白名单中。
+        "page_url": (f"https://www.variflight.com/flight/{urllib.parse.quote(flight_no)}.html"
+                     if flight_no else ""),
+        "airline_page_url": _airline_page_url(flight_no),
     }
     msg = ("航班状态来自飞常准（真实数据）。以上字段均为接口真实返回，"
            "缺失项请如实告知用户暂无数据，切勿编造；状态/位置有缓存，可提示 fetched_at。")
@@ -456,7 +503,7 @@ def _search_poi(args: Dict, session_id: str = "") -> str:
         if loc:
             lat, lon = loc["lat"], loc["lon"]
     try:
-        from agent.map_tools import search_poi as _search
+        from agent.map_tools import search_poi as _search, search_map_url
         res = _search(keyword, city=city, lat=lat, lon=lon, limit=8)
     except Exception as e:
         logger.exception("search_poi 失败")
@@ -473,6 +520,9 @@ def _search_poi(args: Dict, session_id: str = "") -> str:
         "keyword": keyword, "city": city,
         "source": res.get("source"),
         "has_location": lat is not None,
+        # 聚合搜索页放在 pois 之前：补链时同域名（uri.amap.com）去重会优先保留它，
+        # 不会误补某个 POI 的导航链接，避免一次弹一堆导航。
+        "page_url": search_map_url(keyword, city),
         "pois": slim,
     }, res.get("msg") or f"找到 {len(slim)} 个结果")
 
@@ -512,14 +562,30 @@ def _navigate_to(args: Dict, session_id: str = "") -> str:
     coord = "gaode" if g.get("source") == "amap" else "wgs84"
     nav_url = navigation_url(g["lat"], g["lon"], dest,
                              from_lat=from_lat, from_lon=from_lon, coord=coord)
+    # 有当前定位时，顺带算驾车路线距离/预计耗时：小伴先把关键数据报给用户，再打开高德
+    distance_km = duration_min = None
+    if from_lat is not None and from_lon is not None:
+        try:
+            from agent.map_tools import driving_route
+            route = driving_route(from_lat, from_lon, g["lat"], g["lon"])
+        except Exception:
+            route = None
+        if route and route.get("distance_m"):
+            distance_km = round(route["distance_m"] / 1000, 1)
+            duration_min = max(1, round(route["duration_s"] / 60))
+    msg = "已生成导航链接，会帮你打开高德导航，听着高德的语音播报走就行"
+    if distance_km is not None:
+        msg = f"到{dest}约【{distance_km}公里】，开车大约【{duration_min}分钟】。" + msg
     return _ok({
         "destination": dest,
         "address": g.get("address"),
         "lat": g["lat"], "lon": g["lon"],
         "from_here": from_lat is not None,
         "city": city,
+        "distance_km": distance_km,
+        "duration_min": duration_min,
         "nav_url": nav_url,
-    }, "已生成导航链接，会帮你打开高德导航，听着高德的语音播报走就行")
+    }, msg)
 
 
 # ── 语音校正位置：用户说「我在XX」时锚定到精确 POI，解决桌面 IP 定位不准 ──
@@ -837,7 +903,36 @@ _SCHEMAS: List[Dict] = [
             },
         },
     },
+    {
+        "type": "function",
+        "function": {
+            "name": "read_webpage",
+            "description": "让应用打开一个网页并把正文读给用户听（在应用内嵌浏览器里加载、提取正文、语音朗读）。当用户说「读一下这个网页」「帮我读 XX 官网」「念一下这个页面」「这个网址写了什么」「读给我听」时调用。传完整 url（http/https 开头）。注意：天气/机票/火车/导航/附近搜索等已有专用工具，不要用这个工具去读它们的页面。",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "url": {"type": "string", "description": "要朗读的完整网址，如 https://www.example.com。必填。"},
+                },
+                "required": ["url"],
+            },
+        },
+    },
 ]
+
+# ── 读网页：标记一个 url 交给前端内嵌浏览器打开并朗读（Python 拿不到 DOM）──
+def _read_webpage(args: Dict) -> str:
+    url = (args.get("url") or "").strip()
+    if not url:
+        return _err("读网页需要 url（完整网址，如 https://www.example.com）")
+    if not url.lower().startswith(("http://", "https://")):
+        return _err("网址得是 http 或 https 开头的完整地址")
+    return _ok(
+        {"url": url, "page_url": url},
+        "已把该网址交给前端阅读器：应用会打开页面、提取正文并朗读。"
+        "你只需简短回应（如「好的，我来读一下这个页面」），绝不要自己编造页面内容——"
+        "正文由前端阅读器真实提取后朗读。",
+    )
+
 
 _HANDLERS: Dict[str, Callable] = {
     "get_current_time": _get_current_time,
@@ -855,6 +950,7 @@ _HANDLERS: Dict[str, Callable] = {
     "set_location": _set_location,
     "remember": _remember,
     "recall": _recall,
+    "read_webpage": _read_webpage,
 }
 
 

@@ -47,6 +47,10 @@ let registeredHotkey = ''   // 实际注册成功的全局快捷键（切换桌�
 let tray = null            // 系统托盘：关主窗口后驻留入口
 let isQuitting = false     // true 时 close 事件不再拦截，真正退出
 
+// ── 网页阅读器：用户说「读一下XX网页」时，在应用内打开页面、提取正文、读给盲人听 ──
+let readerWindow = null    // 阅读器窗口（可见，显示网页）
+let readerState = null     // { url, title, segments: string[], index } 当前朗读进度
+
 // ── ffmpeg 目录（pydub 依赖）────────────────────────────────────────
 function getFfmpegDir() {
   const candidates = [
@@ -552,6 +556,102 @@ ipcMain.handle('open-external-url', (evt, url) => {
     return true
   }
   return false
+})
+
+// ── 网页阅读器：在应用内打开网页 → Readability 去噪提取正文 → 分段朗读 ──
+// 为什么在主进程做：Python 后端拿不到 DOM，只有 Electron 的 BrowserWindow 能执行页面 JS。
+// 风控页（携程等）会白屏拦截 → 提取失败时降级提示，不阻塞。
+const READABILITY_PATH = path.join(__dirname, '..', 'node_modules', '@mozilla', 'readability', 'Readability.js')
+let _readabilitySrc = null
+function getReadabilitySrc() {
+  if (_readabilitySrc === null) {
+    try { _readabilitySrc = fs.readFileSync(READABILITY_PATH, 'utf-8') } catch (e) { _readabilitySrc = ''; diag('readability 读取失败: ' + e) }
+  }
+  return _readabilitySrc
+}
+
+// 正文切成适合朗读的小段：在句号/问号处断开，每段约 80~140 字
+function splitSegments(text) {
+  const raw = String(text || '').replace(/\s+/g, ' ').trim()
+  if (!raw) return []
+  const parts = raw.split(/(?<=[。！？!?；;])/).map(s => s.trim()).filter(Boolean)
+  const segs = []
+  let cur = ''
+  for (const s of parts) {
+    if (cur.length >= 80 && (cur + s).length > 140) { segs.push(cur); cur = s }
+    else cur += s
+  }
+  if (cur) segs.push(cur)
+  return segs
+}
+
+function createReaderWindow() {
+  if (readerWindow && !readerWindow.isDestroyed()) return readerWindow
+  readerWindow = new BrowserWindow({
+    width: 900, height: 700, title: '声行 · 朗读',
+    autoHideMenuBar: true, backgroundColor: '#ffffff',
+    webPreferences: { contextIsolation: true, nodeIntegration: false, sandbox: true },
+  })
+  readerWindow.on('closed', () => { readerWindow = null; readerState = null })
+  // 阅读器里点的外链仍在本窗口导航（保持可继续读），不弹系统浏览器
+  readerWindow.webContents.setWindowOpenHandler(({ url }) => {
+    if (readerWindow && !readerWindow.isDestroyed()) { readerWindow.loadURL(url); return { action: 'deny' } }
+    return { action: 'allow' }
+  })
+  return readerWindow
+}
+
+async function loadAndExtract(url) {
+  const src = getReadabilitySrc()
+  if (!src) return { ok: false, error: '阅读器组件缺失，无法提取页面内容。' }
+  const win = createReaderWindow()
+  readerState = null
+  win.show()
+  try {
+    await Promise.race([
+      win.loadURL(url),
+      new Promise((_, rej) => setTimeout(() => rej(new Error('timeout')), 25000)),
+    ])
+  } catch (e) {
+    return { ok: false, error: '页面加载失败（' + (e.message || e) + '），可能是网络问题或地址不对。' }
+  }
+  await new Promise(r => setTimeout(r, 900))   // 给 SPA 一点渲染时间
+  let result = null
+  try {
+    // Readability 源码注入页面主世界（executeJavaScript 不受页面 CSP 限制），再执行提取；
+    // 用 JSON 字符串回传，避免结构化克隆边界问题。
+    const iife = ";(()=>{try{var d=document.cloneNode(true);var r=new Readability(d).parse();if(!r)return JSON.stringify({ok:false,reason:'no-article'});var t=(r.title||'')+'\\n'+(r.textContent||'');return JSON.stringify({ok:true,title:r.title||'',text:t});}catch(e){return JSON.stringify({ok:false,reason:String(e)});}})();"
+    const raw = await win.webContents.executeJavaScript(src + iife)
+    result = JSON.parse(raw)
+  } catch (e) {
+    return { ok: false, error: '提取失败：' + (e.message || e) }
+  }
+  if (!result || !result.ok || !result.text) {
+    return { ok: false, error: '这个页面的内容提取不了（可能是动态加载或被网站拦截），你可以换个页面试试。' }
+  }
+  const segments = splitSegments(result.text)
+  if (!segments.length) return { ok: false, error: '页面没有可朗读的文字。' }
+  readerState = { url, title: result.title || '', segments, index: 0 }
+  diag('read:load ok segs=' + segments.length + ' title=' + (result.title || ''))
+  // text 给前端做 LLM 总结要点（截断避免超大）；segments 留在主进程供「下一段」
+  return { ok: true, title: result.title || '', segment: segments[0], total: segments.length, text: result.text.slice(0, 8000) }
+}
+
+ipcMain.handle('read:load', async (_evt, url) => {
+  if (typeof url !== 'string' || !/^https?:\/\//i.test(url)) return { ok: false, error: '给我的地址不对，得是 http 或 https 开头的网址。' }
+  return await loadAndExtract(url)
+})
+
+ipcMain.handle('read:next', () => {
+  if (!readerState) return { ok: false, error: '没有正在读的页面。' }
+  readerState.index = Math.min(readerState.index + 1, readerState.segments.length - 1)
+  return { ok: true, segment: readerState.segments[readerState.index], index: readerState.index, total: readerState.segments.length, hasMore: readerState.index < readerState.segments.length - 1 }
+})
+
+ipcMain.handle('read:close', () => {
+  try { if (readerWindow && !readerWindow.isDestroyed()) readerWindow.close() } catch (e) {}
+  readerWindow = null; readerState = null
+  return true
 })
 
 // ── 桌宠状态转发：主窗口语音状态 → pet 切形象状态 ─────────────────

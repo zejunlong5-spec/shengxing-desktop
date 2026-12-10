@@ -93,6 +93,7 @@ import { ref, nextTick, onMounted, onBeforeUnmount, watch } from 'vue'
 import { ElMessage } from 'element-plus'
 import { agentChat, agentReset, getLlmStatus, switchLlm } from '@/api'
 import { useSpeech } from '@/composables/useSpeech'
+import { usePageReader } from '@/composables/usePageReader'
 import { useRecorder } from '@/composables/useRecorder'
 import assistantAvatar from '@/assets/assistant-avatar.png'
 
@@ -105,6 +106,8 @@ const props = defineProps({
 const emit = defineEmits(['update:modelValue', 'consumed'])
 
 const { speak, stop: stopSpeak } = useSpeech()
+// 网页阅读器：读任意网页 → 抓重点朗读 + 「继续/下一段」本地指令
+const pageReader = usePageReader({ speak, stop: stopSpeak, pushMsg })
 // onResult：VAD 静音自动停止时，识别结果通过回调送达（手动停止仍走 stopRecording 的 Promise）
 const { startRecording, stopRecording, cancelRecording, finishRecording } = useRecorder({
   onResult: (r) => handleVoiceResult(r),
@@ -240,7 +243,7 @@ function openBookingLinks(text) {
     if (openedThisTurn >= 2) break   // 单轮最多开 2 个，避免一下弹一堆标签页
     if (_openedLinks.has(u)) continue
     // 只打开订票/导航相关链接，避免误开普通网址
-    if (/12306|ctrip|amap|uri\.amap|fliggy|qunar|travel/i.test(u)) {
+    if (/12306|ctrip|amap|uri\.amap|fliggy|qunar|travel|weather|airchina|ceair|csair|hainanairlines|xiamenair|shenzhenairlines|sichuanair|shandongair|ch\.com|juneyaoair|flychinaunited|cdal|loongair|9air|donghaiair|chongqingairlines|hbhk|qdairlines|okair|westair|tianjin-air|variflight/i.test(u)) {
       _openedLinks.add(u)
       window.electron?.openExternalUrl?.(u)
       opened = true
@@ -251,16 +254,23 @@ function openBookingLinks(text) {
   }
   return opened
 }
-// URL 直接删掉（不读成"相关页面"），打开动作由下方单独提示，避免话术重复
+// 去掉 URL，避免语音读出一堆字母；直接删除（不替换成"相关页面"，避免与前端追加提示重复）
 function stripUrls(text) {
   return (text || '').replace(/https?:\/\/[^\s，。、）)\]]+/g, '')
 }
 function escapeHtml(s) {
   return String(s).replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]))
 }
-// 明眼人可点击的链接渲染
+// 明眼人可点击的链接渲染；【】是后端 LLM 标注的关键数据 → 渲染成高亮 mark
+function highlightMarkers(text) {
+  return text.replace(/【([^】]+)】/g, '<mark class="hl">$1</mark>')
+}
 function linkify(text) {
-  return escapeHtml(text).replace(/(https?:\/\/[^\s，。、）)\]]+)/g, '<a href="$1" target="_blank" rel="noopener" class="bubble-link">$1</a>')
+  return highlightMarkers(escapeHtml(text)).replace(/(https?:\/\/[^\s，。、）)\]]+)/g, '<a href="$1" target="_blank" rel="noopener" class="bubble-link">$1</a>')
+}
+// 朗读用：】→ 短停顿（逗号）、去掉【，让关键数据念完自然停顿一下以示强调
+function markersToSpeech(text) {
+  return (text || '').replace(/】/g, '，').replace(/【/g, '')
 }
 
 // 即时语音应答：盲人说完话立刻听到反馈，消除等待期间的静默焦虑。
@@ -302,6 +312,8 @@ function _scheduleProgress() {
 async function send(text) {
   const content = (text || '').trim()
   if (!content || loading.value) return
+  // 阅读器激活时，「继续/下一段/不念了」本地处理，不走 agent
+  if (pageReader.tryHandleCommand(content)) return
   await ensureLocation()   // 导航/附近搜索需要新鲜定位；已有 2 分钟内定位则立即返回不卡
   input.value = ''
   pushMsg('user', content)
@@ -313,15 +325,20 @@ async function send(text) {
     const res = await agentChat(content, getSessionId(), userLocation.value)
     const data = res.data || {}
     pushMsg('assistant', data.reply || '（没有回复）', data.steps || [])
-    // 自动打开订票/导航链接（盲人无需复制）
-    const opened = openBookingLinks(data.reply || '')
-    // 语音播报：去掉 URL 避免读字母；打开了页面就补一句提示
-    let speakText = stripAckEcho(stripUrls(data.reply || ''))
-    if (opened) speakText += '。已为你打开。'
-    if (speakText.trim()) {
-      speak(speakText, undefined, _autoContinueAfterSpeak)
+    // 网页朗读：agent 标记了要读的页面 → 阅读器接管（打开页面→抓重点→朗读）
+    if (data.read_pages && data.read_pages.length) {
+      pageReader.handleReadPages(data.read_pages)
     } else {
-      _autoContinueAfterSpeak()
+      // 自动打开订票/导航链接（盲人无需复制）
+      const opened = openBookingLinks(data.reply || '')
+      // 语音播报：去掉 URL 避免读字母；打开了页面就补一句提示
+      let speakText = stripAckEcho(markersToSpeech(stripUrls(data.reply || '')))
+      if (opened) speakText += '。已为你打开。'
+      if (speakText.trim()) {
+        speak(speakText, undefined, _autoContinueAfterSpeak)
+      } else {
+        _autoContinueAfterSpeak()
+      }
     }
   } catch {
     pushMsg('assistant', '抱歉，我这边没连上，你再说一次试试。')
@@ -564,5 +581,13 @@ onBeforeUnmount(() => {
   color: #409eff;
   text-decoration: underline;
   word-break: break-all;
+}
+/* 关键数据高亮：LLM 用【】标注的重点，视觉上加粗着色，方便老人/明眼人一眼抓到 */
+.bubble :deep(.hl) {
+  color: #e6a23c;
+  font-weight: 700;
+  background: rgba(230, 162, 60, 0.14);
+  padding: 0 3px;
+  border-radius: 3px;
 }
 </style>

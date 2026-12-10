@@ -131,6 +131,48 @@ def map_marker_url(lat: float, lon: float, name: str = "目的地",
             f"&coordinate={coord}&src=voice-calendar")
 
 
+def search_map_url(keyword: str, city: str = "") -> str:
+    """高德地图搜索结果页：让用户在地图上看关键词的分布（附近 POI 等）。
+
+    单个 POI 的导航用 navigation_url；批量结果统一开这个聚合搜索页，
+    避免一次弹一堆导航把用户淹没。uri.amap.com 域名已在前端开链白名单。
+    """
+    kw = urllib.parse.quote((keyword or "").strip() or "附近")
+    url = f"https://uri.amap.com/search?keyword={kw}&src=voice-calendar"
+    if city:
+        url += f"&city={urllib.parse.quote(city)}"
+    return url
+
+
+# ── 驾车路线规划：距离 / 预计耗时（供小伴朗读关键数据，需 AMAP_KEY）──
+def driving_route(from_lat: float, from_lon: float,
+                  to_lat: float, to_lon: float) -> Optional[Dict[str, Any]]:
+    """返回 {distance_m, duration_s, tactic}；无 key 或失败返回 None。
+
+    高德 REST direction/driving，origin/destination 均为 经度,纬度。
+    只取第一条推荐路线的距离与耗时，够小伴报「还有X公里、大约Y分钟」。
+    """
+    if not AMAP_KEY:
+        return None
+    try:
+        url = (f"https://restapi.amap.com/v3/direction/driving?key={AMAP_KEY}"
+               f"&origin={from_lon},{from_lat}&destination={to_lon},{to_lat}"
+               f"&extensions=base&strategy=0")
+        d = _get_json(url)
+        if d and d.get("status") == "1":
+            paths = d.get("route", {}).get("paths", []) or []
+            if paths:
+                p = paths[0]
+                return {
+                    "distance_m": int(p.get("distance") or 0),
+                    "duration_s": int(p.get("duration") or 0),
+                    "tactic": p.get("strategy"),
+                }
+    except Exception as e:
+        logger.warning(f"driving_route 失败: {e}")
+    return None
+
+
 # ── POI 搜索 ──────────────────────────────────────────────────────
 def search_poi(keyword: str, city: str = "",
                lat: Optional[float] = None, lon: Optional[float] = None,
