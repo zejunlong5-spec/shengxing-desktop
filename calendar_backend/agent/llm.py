@@ -340,6 +340,58 @@ async def chat_stream(
 
 
 # ──────────────────────────────────────────────────────────────
+
+# ──────────────────────────────────────────────────────────────
+# 多模态：把一张图发给视觉模型，返回文本（屏幕截图读取用）
+# ──────────────────────────────────────────────────────────────
+# 各供应商默认视觉模型，可用环境变量 <PROVIDER>_VISION_MODEL 覆盖（如 ZHIPU_VISION_MODEL）
+_VISION_DEFAULTS: dict[str, str] = {
+    "zhipu": "glm-4v-plus",
+    "qwen": "qwen-vl-max",
+}
+
+
+async def chat_with_image(
+    image_b64: str,
+    prompt: str,
+    *,
+    provider: str = "zhipu",
+    model: Optional[str] = None,
+    max_tokens: int = 512,
+    temperature: float = 0.3,
+) -> str:
+    """多模态调用：一张图（base64）+ 提示词 → 文本。
+
+    image_b64 可带或不带 data: 前缀。provider 默认 zhipu（用 ZHIPU_API_KEY）。
+    模型优先级：传入 model > <PROVIDER>_VISION_MODEL 环境变量 > _VISION_DEFAULTS。
+    """
+    prov = get_provider(provider)
+    client = _get_client(prov)
+    if not model:
+        model = (
+            os.getenv(f"{provider.upper()}_VISION_MODEL", "").strip()
+            or _VISION_DEFAULTS.get(provider)
+        )
+    if not model:
+        raise RuntimeError(f"供应商 {provider} 暂不支持视觉模型，可选: {list(_VISION_DEFAULTS)}")
+    src = image_b64.strip()
+    if not src.startswith("data:"):
+        src = f"data:image/jpeg;base64,{src}"
+    msgs = [{
+        "role": "user",
+        "content": [
+            {"type": "text", "text": prompt},
+            {"type": "image_url", "image_url": {"url": src}},
+        ],
+    }]
+    logger.info("LLM vision -> provider={} model={}", prov.name, model)
+    resp = await client.chat.completions.create(
+        model=model, messages=msgs,
+        temperature=temperature, max_tokens=max_tokens,
+    )
+    return (resp.choices[0].message.content or "").strip()
+
+
 # 连通性自测：填好 key 后在 calendar_backend 目录执行
 #     python -m agent.llm
 # 即可验证当前默认供应商是否可用。

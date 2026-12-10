@@ -15,6 +15,10 @@ contextBridge.exposeInMainWorld('electron', {
   /** 关闭阅读器窗口 */
   closeReader: () => ipcRenderer.invoke('read:close'),
 
+  // ── 屏幕读取：截主屏 → 后端视觉模型提取关键信息 ────────────────
+  /** 截取当前主屏，返回 {ok, image(base64)} 或 {ok:false,error} */
+  screenCapture: () => ipcRenderer.invoke('screen:capture'),
+
   // ── 桌宠「小伴」──────────────────────────────────────────────
   /** 主窗口 → 桌宠：把语音状态（idle/listening/speaking/...）同步给形象 */
   petSetState: (state) => ipcRenderer.send('pet:set-state', state),

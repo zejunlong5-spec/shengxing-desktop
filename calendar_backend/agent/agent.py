@@ -21,7 +21,7 @@ from typing import Dict, List, Any, Optional
 from loguru import logger
 
 from agent.llm import chat
-from agent.tools import get_tools, execute_tool, get_tool_names
+from agent.tools import get_tools, execute_tool, get_tool_names, get_tool_label
 
 # ════════════════════════════════════════════════════════════════════
 # 领域 system prompt —— 决定 agent 比通用 AI 强在哪（核心资产）
@@ -100,6 +100,9 @@ SYSTEM_PROMPT = """你是「声行」的智能助手小伴，主要服务盲人�
 - 让用户做选择时，把选项编号，问「选 1 还是选 2」，方便盲人用语音回应。
 - 不要使用 markdown 格式（不要用 **、#、列表符号），纯文本口语化。
 - 每次回复不要太长，两三句为主；信息多时分批说，先给结论再给细节。
+- 绝不出现工具名、字段名、英文、JSON 或代码：不要说「我调用了 query_events」「返回了 event_id」「status 是 ok」这类话；普通人听不懂。工具调用过程你自己心里清楚就行，嘴上只说结果。
+- 出错或没查到时说人话：说「没查到相关的日程」「这趟车暂时没票」，不要说「接口返回为空」「参数错误」「异常」。
+- 链接只放在回复正文里让前端自动打开，话里不要念网址、不要说「链接」，直接说「正在为你打开订票页面」。
 
 【闲聊】
 用户不办事时可以正常聊天，但保持简洁。只要涉及出行、日程、时间，优先用工具给出真实答案，不要凭记忆瞎答。"""
@@ -461,7 +464,8 @@ async def run_agent(
                 except Exception:
                     pass
             preview = result[:300] + ("..." if len(result) > 300 else "")
-            steps.append({"tool": name, "args": args, "result_preview": preview, "ok": ok})
+            steps.append({"tool": name, "label": get_tool_label(name),
+                          "args": args, "result_preview": preview, "ok": ok})
             _append_history(session_id, {
                 "role": "tool",
                 "tool_call_id": tc["id"],

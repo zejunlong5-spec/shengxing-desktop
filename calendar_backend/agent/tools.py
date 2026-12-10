@@ -963,6 +963,32 @@ def get_tool_names() -> List[str]:
     return list(_HANDLERS.keys())
 
 
+# 工具函数名 → 普通人看得懂的中文显示名（对话里「调用了 N 个工具」面板用）
+TOOL_LABELS: Dict[str, str] = {
+    "get_current_time": "查看当前时间",
+    "create_event": "添加日程提醒",
+    "query_events": "查询日程",
+    "update_event": "修改日程",
+    "delete_event": "删除日程",
+    "query_trains": "查询火车票",
+    "query_flights": "查询机票",
+    "query_flight_status": "查询航班动态",
+    "query_weather": "查询天气",
+    "get_location": "查看我的位置",
+    "search_poi": "搜索周边地点",
+    "navigate_to": "开始导航",
+    "set_location": "校正我的位置",
+    "remember": "记住这条信息",
+    "recall": "查找已记住的信息",
+    "read_webpage": "朗读网页内容",
+}
+
+
+def get_tool_label(name: str) -> str:
+    """返回工具的中文显示名，未注册则原样返回。"""
+    return TOOL_LABELS.get(name, name)
+
+
 def execute_tool(name: str, args: Dict, session_id: str = "") -> str:
     """执行工具，返回字符串结果（喂回 LLM）。未知工具返回错误描述。
 

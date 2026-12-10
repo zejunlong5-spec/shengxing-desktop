@@ -249,6 +249,12 @@ export const renameAgentSession = (sessionId, title) =>
 export const summarizePage = (text, exclude = '') =>
   http.post('/agent/summarize-page', { text, exclude }, { timeout: 30000 })
 
+// ---- 屏幕读取（截图 → 视觉模型提取关键信息） ----
+
+/** 把屏幕截图 base64 发给后端视觉模型，返回口语化文本。data = { text } */
+export const readScreen = (image, prompt = '', provider = 'zhipu') =>
+  http.post('/vision/read-screen', { image, prompt, provider }, { timeout: 45000 })
+
 // ---- LLM 模型状态 / 切换 ----
 
 /** 查询当前 LLM 供应商/模型及可用列表。data = { current, model, runtime_override, available } */

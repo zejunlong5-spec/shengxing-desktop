@@ -22,6 +22,7 @@ from routes.flights  import router as flights_router    # 机票查询
 from routes.stats    import router as stats_router      # 参赛成果统计
 from routes.agent    import router as agent_router      # 智能助手（LLM agent）
 from routes.llm      import router as llm_router        # LLM 供应商状态/切换
+from routes.vision   import router as vision_router     # 屏幕读取（截图→视觉模型→朗读文本）
 from routes.sse      import broadcast, bind_loop
 from config import CORS_ORIGINS, REMINDER_SCAN_INTERVAL
 
@@ -79,6 +80,7 @@ app.include_router(flights_router)                    # 机票查询
 app.include_router(stats_router)                      # 参赛成果统计
 app.include_router(agent_router)                      # 智能助手（LLM agent）
 app.include_router(llm_router)                        # LLM 供应商状态/切换
+app.include_router(vision_router)                     # 屏幕读取（截图→视觉模型→朗读文本）
 
 # 部署模式：提供前端静态文件（API 路由未命中时回退到 SPA）
 _FRONTEND_DIR = os.path.join(os.path.dirname(__file__), "frontend_dist")

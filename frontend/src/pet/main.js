@@ -241,6 +241,7 @@ const MENU_ITEMS = [
   { label:'附近有什么好吃的', action:'food',    state:'located' },
   { label:'帮我订火车票/机票', action:'ticket', state:'navigate' },
   { label:'给我讲个笑话',    action:'joke',    state:'welcome' },
+  { label:'读取屏幕信息',    action:'read-screen', state:'thinking' },
   { sep:true },
   { label:'快速记一句话',    action:'note',    state:'recording' },
   { label:'打开声行主界面',  action:'open-main', state:'gesture' },
@@ -295,6 +296,7 @@ function onMenuAction(action, state){
   if(action === 'food'){ answerQuestion('附近有什么好吃的？'); return }
   if(action === 'ticket'){ answerQuestion('帮我订一张火车票'); return }
   if(action === 'joke'){ answerQuestion('给我讲个笑话吧'); return }
+  if(action === 'read-screen'){ answerReadScreen(); return }
   if(action === 'note'){ pendingPrefix = '帮我记一下：'; startVoiceFlow(); return }
   window.electron?.petOpenMain?.()
 }
@@ -687,6 +689,11 @@ async function startVoiceFlow(){
       await pageReader.flush().catch(()=>{})   // 等本地指令触发的播报完成
       return   // finally 收尾：voiceBusy=false + finishVoiceRound
     }
+    // 屏幕读取：读屏幕/念一下这个页面 → 截图给视觉模型，不走 agent、不打开聊天页
+    if(_isScreenReadCmd(finalText)){
+      await doReadScreenPet(finalText)
+      return   // finally 收尾
+    }
     await runReply(finalText)
   }catch(err){
     log('voice flow error', err)
@@ -701,6 +708,55 @@ async function startVoiceFlow(){
 }
 
 // 对话 → 气泡 + TTS 播报（菜单快捷问答复用，跳过录音）
+// 屏幕读取触发词（与智能助手页 AgentChat 保持一致）
+function _isScreenReadCmd(text){
+  return /(读|念|看).{0,3}(屏幕|画面|当前页面|这个页面|页面内容)|屏幕上.{0,4}(什么|内容|有啥|显示)|读取屏幕/.test(text || '')
+}
+
+// 截主屏 → 后端视觉模型提取关键信息 → 气泡显示 + TTS 朗读（桌宠语音唤醒触发，不打开聊天页）
+async function doReadScreenPet(userText){
+  setState('thinking')
+  showBubble('好的，我看一下屏幕……', 0)
+  try{
+    if(!window.electron?.screenCapture){
+      showBubble('当前环境不支持读取屏幕', 2500); setState('error')
+      setTimeout(()=>{ if(currentState==='error') setState('idle') }, 1800); return
+    }
+    const cap = await window.electron.screenCapture()
+    if(!cap || !cap.ok){
+      showBubble('截屏失败了', 2500); setState('error')
+      setTimeout(()=>{ if(currentState==='error') setState('idle') }, 1800); return
+    }
+    const sid = await ensureSessionId()
+    broadcastChatMsg({ role: 'user', text: userText, steps: [] }, sid)   // 同步到助手页留痕
+    const ctrl = new AbortController()
+    const t = setTimeout(()=> ctrl.abort(), 50000)
+    let text = ''
+    try{
+      const r = await fetch(API + '/vision/read-screen', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ image: cap.image, provider: 'zhipu' }),
+        signal: ctrl.signal,
+      })
+      const j = await r.json().catch(()=>({}))
+      text = ((j && j.data && j.data.text) || '').trim()
+    }catch(e){ log('read-screen err', e) }
+    finally{ clearTimeout(t) }
+    if(!text) text = '没看清屏幕上有什么。'
+    broadcastChatMsg({ role: 'assistant', text, steps: [] }, sid)   // 助手页同步展示（不重复播报）
+    showBubble(stripMarkers(text), 0)
+    setState('speaking')
+    await speakOut(markersToSpeech(text))   // 主流程内 wake 已暂停，manageWake 默认 false
+    setState('confirm')
+    setTimeout(()=>{ setState('idle'); hideBubble() }, 800)
+  }catch(err){
+    log('read screen flow error', err)
+    showBubble('读取屏幕时出了点问题，再说一次？', 2500)
+    setState('error'); setTimeout(()=>{ if(currentState==='error') setState('idle') }, 1800)
+  }
+}
+
 async function runReply(userText){
   setState('thinking')   // 大模型思考中
   showBubble('想一下…', 0)
@@ -762,6 +818,27 @@ async function answerQuestion(q){
     voiceBusy = false
     cleanupMedia()
     finishVoiceRound()   // 页面/导航模式自动续听，否则恢复唤醒监听
+  }
+}
+
+// 右键菜单「读取屏幕信息」：截屏 → 视觉模型 → 朗读（不录音、不开聊天页）
+async function answerReadScreen(){
+  if(voiceBusy) return
+  voiceBusy = true
+  cancelRequested = false
+  hideMenu()
+  avatar.classList.remove('hover')
+  try{
+    await doReadScreenPet('读取屏幕信息')
+  }catch(err){
+    log('read-screen menu error', err)
+    showBubble('读取屏幕时出了点小问题，稍后再试试', 2500)
+    resetImgStyle()
+    setState('error'); setTimeout(()=>{ if(currentState==='error') setState('idle') }, 1800)
+  }finally{
+    voiceBusy = false
+    cleanupMedia()
+    finishVoiceRound()   // 恢复唤醒监听
   }
 }
 

@@ -1,7 +1,7 @@
 // 声行 Electron 主进程
 // 职责：启动本地后端（FastAPI + 本地 Vosk ASR），创建桌面窗口，关窗即停服。
 // 本机专用：后端通过项目内的 .venv Python 运行（不重新 PyInstaller 打包）。
-const { app, BrowserWindow, shell, ipcMain, session, screen, Tray, Menu, nativeImage, globalShortcut } = require('electron')
+const { app, BrowserWindow, shell, ipcMain, session, screen, Tray, Menu, nativeImage, globalShortcut, desktopCapturer } = require('electron')
 const path = require('path')
 const fs = require('fs')
 const { spawn, exec } = require('child_process')
@@ -780,6 +780,24 @@ ipcMain.handle('read:close', () => {
   try { if (readerWindow && !readerWindow.isDestroyed()) readerWindow.close() } catch (e) {}
   readerWindow = null; readerState = null
   return true
+})
+
+
+// ── 屏幕读取：截当前主屏 → JPEG base64，交给后端视觉模型提取关键信息 ──
+ipcMain.handle('screen:capture', async () => {
+  try {
+    const primary = screen.getPrimaryDisplay()
+    const { width, height } = primary.workAreaSize || primary.size
+    const sources = await desktopCapturer.getSources({
+      types: ['screen'],
+      thumbnailSize: { width, height },
+    })
+    if (!sources.length) throw new Error('没找到屏幕')
+    // 取主屏（sources[0]）；JPEG 质量 70 压缩，控制体积让后端好处理
+    return { ok: true, image: sources[0].thumbnail.toJPEG(70).toString('base64') }
+  } catch (e) {
+    return { ok: false, error: String(e && e.message || e) }
+  }
 })
 
 // ── 桌宠状态转发：主窗口语音状态 → pet 切形象状态 ─────────────────
