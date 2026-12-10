@@ -508,12 +508,48 @@ def _fallback_trains(from_station: str, to_station: str,
 
 
 # ── 主查询入口 ────────────────────────────────────────────────────────
+def _train_matches_filters(t: Dict[str, Any], train_type: str = "",
+                           departure_time: str = "") -> bool:
+    """按车型与出发时段过滤；无法识别的过滤值不擅自排除车次。"""
+    number = str(t.get("train_no") or "").upper()
+    kind = (train_type or "").strip()
+    if kind:
+        if "高铁" in kind or "高速" in kind:
+            if not number.startswith(("G", "C")):
+                return False
+        elif "动车" in kind:
+            if not number.startswith("D"):
+                return False
+        elif any(k in kind for k in ("普速", "火车", "卧铺", "直达", "特快")):
+            if number.startswith(("G", "C", "D")):
+                return False
+
+    period = (departure_time or "").strip()
+    if period:
+        m = re.match(r"^(\d{1,2}):(\d{2})", str(t.get("depart_time") or ""))
+        if not m:
+            return False
+        hour = int(m.group(1))
+        ranges = {
+            "凌晨": (0, 5), "夜间": (0, 6), "早上": (5, 9),
+            "上午": (8, 12), "中午": (11, 14), "下午": (12, 18),
+            "傍晚": (17, 19), "晚上": (18, 24),
+        }
+        if period in ranges:
+            start, end = ranges[period]
+            if not (start <= hour < end):
+                return False
+    return True
+
+
 def query_trains(
     from_station: str,
     to_station: str,
     start_date: Optional[str] = None,
     end_date: Optional[str] = None,
     events: Optional[List[Dict[str, Any]]] = None,
+    train_type: str = "",
+    departure_time: str = "",
 ) -> Dict[str, Any]:
     """
     查询火车票：按天返回 top 3 空闲车次，按空闲数量排序。
@@ -597,6 +633,8 @@ def query_trains(
             t["available"] = (not is_fb) and _has_available_seat(t) and (not has_conflict)
 
         trains.sort(key=lambda t: (not t["available"], t["depart_time"]))
+        if train_type or departure_time:
+            trains = [t for t in trains if _train_matches_filters(t, train_type, departure_time)]
         available_trains = [t for t in trains if t["available"]]
         top3 = available_trains[:3]
         for t in top3:

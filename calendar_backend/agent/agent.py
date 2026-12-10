@@ -504,6 +504,15 @@ def _try_fast_path(user_text: str, session_id: str) -> Optional[Dict[str, Any]]:
     if hit is None:
         return None
 
+    # 出行/订票语义优先：intent_parser 会把含“明天/查”的火车句误判为日程查询。
+    # 此类句子必须交给 LLM/出行工具，并建立 trip 上下文供“改成高铁/后天的”继承。
+    if re.search(
+        r"(高铁|动车|火车票|火车|车次|机票|航班|飞机|"
+        r"(查|订|买|看).{0,14}票|从.{1,10}(到|去|飞).{1,10})",
+        user_text,
+    ):
+        return None
+
     steps: List[Dict[str, Any]] = [{
         "intent": hit.intent, "method": "fast_path", "slots": hit.slots,
     }]
@@ -843,11 +852,16 @@ async def run_agent(
     # 可选：本地学生给出首轮工具建议（默认关闭；任何不确定/异常返回 None 回退老师）
     local_resp = None
     if first_turn:
-        try:
-            local_resp = await local_router.first_tool_response(effective_text)
-        except Exception as e:
-            logger.warning(f"local_router 异常，回退老师: {e}")
+        # 与快速通道相同的出行优先级：本地小模型若把“火车”误判为查日程，
+        # 不得抢先执行 query_events；留给云端老师/出行工具。
+        if re.search(r"(高铁|动车|火车票|火车|车次|机票|航班|飞机)", effective_text):
             local_resp = None
+        else:
+            try:
+                local_resp = await local_router.first_tool_response(effective_text)
+            except Exception as e:
+                logger.warning(f"local_router 异常，回退老师: {e}")
+                local_resp = None
 
     # 注入用户长期记忆（跨会话持久化），让模型主动用上已知的用户信息
     system = SYSTEM_PROMPT

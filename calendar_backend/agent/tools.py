@@ -196,7 +196,11 @@ def _query_trains(args: Dict) -> str:
     end_date = args.get("end_date")
     try:
         from agenda.train_query import query_trains
-        result = query_trains(from_station, to_station, start_date, end_date)
+        result = query_trains(
+            from_station, to_station, start_date, end_date,
+            train_type=args.get("train_type") or "",
+            departure_time=args.get("departure_time") or "",
+        )
         days = result.get("days", [])
         slim_days = []
         for day in days:
@@ -784,6 +788,8 @@ _SCHEMAS: List[Dict] = [
                     "to_station": {"type": "string", "description": "到达城市或站名。必填。"},
                     "start_date": {"type": "string", "description": "出发日期 YYYY-MM-DD，默认今天。"},
                     "end_date": {"type": "string", "description": "结束日期 YYYY-MM-DD，查多天时传。"},
+                    "train_type": {"type": "string", "description": "可选车型筛选：高铁/动车/普速。"},
+                    "departure_time": {"type": "string", "description": "可选出发时段：凌晨/早上/上午/中午/下午/傍晚/晚上/夜间。"},
                 },
                 "required": ["from_station", "to_station"],
             },
