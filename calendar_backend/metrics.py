@@ -18,22 +18,117 @@ except ImportError:
 
 from db import DB_PATH, get_db
 
+try:
+    # 在模块加载时完成 agent.llm 的可选导入（其内部可能加载 .env），
+    # 避免首次查询状态时才发生配置加载副作用。运行时仍调用同一注册表函数。
+    from agent import llm as _agent_llm
+except Exception:
+    _agent_llm = None
+
 _START_TS = time.time()
+
+# 与 agent.llm 注册表对应的直接环境变量兜底；不要把未接入的
+# ANTHROPIC_API_KEY / OPENAI_API_KEY 当成当前 Agent 可用的供应商。
+_LLM_KEY_ENVS = (
+    "ZHIPU_API_KEY",
+    "DEEPSEEK_API_KEY",
+    "QWEN_API_KEY",
+    "DASHSCOPE_API_KEY",
+)
+_ALIYUN_ASR_KEY_ENVS = (
+    "ALI_NLS_APP_KEY",
+    "ALIBABA_ACCESS_KEY_ID",
+    "ALIBABA_ACCESS_KEY_SECRET",
+)
+
+
+def _env_has_value(name: str) -> bool:
+    return bool((os.getenv(name) or "").strip())
+
+
+def _llm_configured() -> bool:
+    """任一受支持的云端 LLM 是否有非空凭据；只查配置，不访问网络。"""
+    if _agent_llm is not None:
+        try:
+            if _agent_llm.list_available_providers():
+                return True
+        except Exception:
+            # 注册表异常不应让状态接口失败；下面继续直接检查凭据。
+            pass
+    return any(_env_has_value(name) for name in _LLM_KEY_ENVS)
+
+
+def _asr_backend() -> str:
+    """返回 asr_service 实际会选择的主后端名称。"""
+    try:
+        import config
+
+        default_backend = getattr(config, "ASR_BACKEND", "whisper")
+    except Exception:
+        default_backend = "whisper"
+    backend = (os.getenv("ASR_BACKEND") or default_backend or "whisper").strip()
+    # asr_service 只对 whisper / aliyun 特判，其余值都走 local_asr(vosk)。
+    return backend if backend in {"whisper", "vosk", "aliyun"} else "vosk"
+
+
+def _asr_model_paths() -> tuple[str, str, str]:
+    """读取当前 Vosk/Whisper 路径；环境变量优先于 config 的导入期常量。"""
+    import config
+
+    vosk_path = (
+        (os.getenv("VOSK_MODEL_PATH") or "").strip()
+        or getattr(config, "VOSK_MODEL_PATH", "")
+    )
+    whisper_path = (
+        (os.getenv("WHISPER_MODEL_PATH") or "").strip()
+        or getattr(config, "WHISPER_MODEL_PATH", "")
+    )
+    models_dir = getattr(config, "MODELS_DIR", "")
+    medium_path = os.path.join(models_dir, "faster-whisper-medium") if models_dir else ""
+    return vosk_path, whisper_path, medium_path
+
+
+def _vosk_configured(vosk_path: str) -> bool:
+    return bool(vosk_path and os.path.isdir(vosk_path))
+
+
+def _whisper_configured(whisper_path: str, medium_path: str) -> bool:
+    """本地 Whisper 模型目录是否完整（与 whisper_asr 一样要求 model.bin）。"""
+    for path in (medium_path, whisper_path):
+        if path and os.path.isdir(path) and os.path.isfile(os.path.join(path, "model.bin")):
+            return True
+    return False
+
+
+def _aliyun_configured() -> bool:
+    return all(_env_has_value(name) for name in _ALIYUN_ASR_KEY_ENVS)
+
+
+def _asr_status() -> tuple[str, bool]:
+    """返回主后端及统一识别入口是否有可用后端（含 Vosk 自动回退）。"""
+    backend = _asr_backend()
+    try:
+        vosk_path, whisper_path, medium_path = _asr_model_paths()
+        vosk_ok = _vosk_configured(vosk_path)
+        whisper_ok = _whisper_configured(whisper_path, medium_path)
+    except Exception:
+        vosk_ok = whisper_ok = False
+
+    if backend == "whisper":
+        primary_ok = whisper_ok
+    elif backend == "aliyun":
+        primary_ok = _aliyun_configured()
+    else:
+        primary_ok = vosk_ok
+
+    # asr_service 对非 vosk 主后端都会额外加载 Vosk 作为一次性回退。
+    fallback_ok = backend != "vosk" and vosk_ok
+    return backend, bool(primary_ok or fallback_ok)
 
 
 def _asr_configured() -> bool:
-    """当前语音后端是否可用（本地模型存在 / 云端密钥齐全）。"""
-    if os.getenv("ASR_BACKEND", "vosk") == "aliyun":
-        return bool(
-            os.getenv("ALI_NLS_APP_KEY")
-            and os.getenv("ALIBABA_ACCESS_KEY_ID")
-            and os.getenv("ALIBABA_ACCESS_KEY_SECRET")
-        )
-    try:
-        from config import VOSK_MODEL_PATH
-        return os.path.isdir(VOSK_MODEL_PATH)
-    except Exception:
-        return False
+    """保留旧辅助函数入口：当前主后端或其 Vosk 回退是否已配置。"""
+    return _asr_status()[1]
 
 
 def record_voice_metric(
@@ -107,6 +202,7 @@ def get_overview_stats() -> dict:
 
     db_size_kb = round(os.path.getsize(DB_PATH) / 1024, 1) if os.path.exists(DB_PATH) else 0
     success_rate = round(voice_success / voice_total * 100, 1) if voice_total else 0.0
+    asr_backend, asr_configured = _asr_status()
 
     return {
         "generated_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
@@ -131,8 +227,8 @@ def get_overview_stats() -> dict:
             "stations": stations_total,
             "db_size_kb": db_size_kb,
             "uptime_seconds": int(time.time() - _START_TS),
-            "llm_configured": bool(os.getenv("ANTHROPIC_API_KEY")),
-            "asr_backend": os.getenv("ASR_BACKEND", "vosk"),
-            "asr_configured": _asr_configured(),
+            "llm_configured": _llm_configured(),
+            "asr_backend": asr_backend,
+            "asr_configured": asr_configured,
         },
     }
