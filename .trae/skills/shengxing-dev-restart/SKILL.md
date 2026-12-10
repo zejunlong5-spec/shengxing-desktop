@@ -47,7 +47,9 @@ description: 声行 TimePlay 开发模式的前端构建、后端语法检查、
 & "D:\timeplay\TimePlay\.trae\skills\shengxing-dev-restart\scripts\dev-restart.ps1" -TimeoutSeconds 120
 ```
 
-除 `-NoRestart` 外，执行脚本会关闭当前项目 Electron 和本项目后端。Agent 调用前应明确这是一次应用重启；不要在用户明确要求保留当前会话状态时强行执行。
+除 `-NoRestart` 外，执行脚本会关闭当前项目 Electron、本项目后端和旧 watchdog。Agent 调用前应明确这是一次应用重启；不要在用户明确要求保留当前会话状态时强行执行。
+
+项目的 watchdog 会在主进程异常消失后自动重启旧应用。脚本会先读取 `%APPDATA%\声行\watchdog\state.json`，在停止主进程前写入 `normal-stop.flag`，并核验 state 中的 `parentPid` 与 `appExe` 匹配后才停止旧主进程，随后结束旧 watchdog。不要跳过这个顺序，否则打包版可能在开发版清理端口或启动时被自动拉起。新实例启动时会自行清除正常停止标记并接管后续 watchdog。
 
 ### 输出与退出码
 
@@ -93,7 +95,7 @@ npm.cmd run build
 
 ### 3. 干净停止旧实例
 
-优先使用脚本，它只停止可执行文件路径等于本项目 `frontend/node_modules/electron/dist/electron.exe` 的 Electron 进程，而不是所有 Electron 应用。
+优先使用脚本，它只停止可执行文件路径等于本项目 `frontend/node_modules/electron/dist/electron.exe` 的开发 Electron 进程，或 watchdog state 中已核验的打包版主进程，而不是所有 Electron 应用。`-NoRestart` 不会触碰 watchdog 或正在运行的应用。
 
 手动停止时也应先核对 `Path`，不要直接对所有名为 `electron` 的进程执行 `Stop-Process`。若 8000 仍有 LISTENING，先通过 `Get-NetTCPConnection -LocalPort 8000 -State Listen` 或 `netstat -ano` 最后一列取得 PID，再查该进程命令行：
 

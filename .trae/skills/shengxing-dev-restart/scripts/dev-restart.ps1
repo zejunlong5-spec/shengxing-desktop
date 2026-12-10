@@ -81,6 +81,18 @@ function Stop-WatchdogProcesses {
 
 function Stop-ProjectElectron {
     $electronExe = Join-Path $Root 'frontend\node_modules\electron\dist\electron.exe'
+
+    # The last app may be the packaged 声行.exe rather than node_modules electron.
+    # Use watchdog state only after verifying the PID still belongs to its appExe.
+    if ($script:WatchdogParentPid -and $script:WatchdogAppExe) {
+        $parent = Get-CimInstance Win32_Process -Filter "ProcessId = $([int]$script:WatchdogParentPid)" -ErrorAction SilentlyContinue
+        if ($parent -and $parent.ExecutablePath -and
+            ([string]::Equals($parent.ExecutablePath, $script:WatchdogAppExe, [StringComparison]::OrdinalIgnoreCase))) {
+            Write-Step "Stopping previous app main PID $($parent.ProcessId)"
+            & taskkill.exe /PID ([int]$parent.ProcessId) /T /F 2>&1 | Out-Null
+        }
+    }
+
     $targets = @(Get-Process electron -ErrorAction SilentlyContinue | Where-Object {
         try { $_.Path -and ([System.IO.Path]::GetFullPath($_.Path) -eq $electronExe) } catch { $false }
     })
@@ -159,8 +171,10 @@ try {
         exit 0
     }
 
+    Disable-WatchdogRestart
     Stop-ProjectElectron
     Stop-ProjectBackend
+    Stop-WatchdogProcesses
     Start-Sleep -Seconds 2
 
     $remaining = Get-BackendListenerPids
@@ -183,9 +197,7 @@ try {
     }
     Write-Host "Launcher PID: $($created.ProcessId)"
 
-    # Chinese product name is built from code points so this .ps1 stays ASCII-safe
-    # even when Windows PowerShell 5 reads it without a UTF-8 BOM.
-    $productName = [string]::Concat([char]0x58F0, [char]0x884C)
+    # Chinese product name was initialized near the top of the script.
     $mainTitle = $productName
     $petTitle = [string][char]0x5C0F + [string][char]0x4F34
     $deadline = (Get-Date).AddSeconds($TimeoutSeconds)
