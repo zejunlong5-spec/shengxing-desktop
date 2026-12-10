@@ -217,6 +217,7 @@ function scheduleBlink(){
 // ── 气泡 ───────────────────────────────────────────────
 function showBubble(text, ms){
   if(!bubbleEl || text == null || text === '') return
+  text = decodePct(text)   // 气泡展示前解码百分号编码，避免界面显示「武汉%2CWHN」
   bubbleEl.textContent = String(text)
   bubbleEl.classList.add('show')
   clearTimeout(bubbleTimer)
@@ -546,6 +547,12 @@ function openBookingLinks(text){
 function stripUrls(text){ return (text || '').replace(/https?:\/\/[^\s，。、）)\]]+/g, '') }   // 直接删 URL，不替换为"相关页面"（避免与前端提示重复）
 // 【】是后端 LLM 标注的关键数据：气泡显示去掉括号，朗读时 】→ 短停顿以示强调
 function stripMarkers(text){ return (text || '').replace(/[【】]/g, '') }
+// 解码文本中残留的 URL 百分号编码（如 12306 的「武汉%2CWHN」），
+// 仅当存在 %XX 模式且解码成功时替换，避免误伤「优惠5%」等正常百分号。
+function decodePct(text){
+  if(typeof text !== 'string' || !/%[0-9A-Fa-f]{2}/.test(text)) return text
+  try{ return decodeURIComponent(text) }catch(_){ return text }
+}
 function markersToSpeech(text){ return (text || '').replace(/】/g, '，').replace(/【/g, '') }
 
 // ── 定位（WGS84 → 高德 GCJ02），发请求时带上，导航/附近搜索才准确 ──
@@ -953,6 +960,7 @@ async function doTts(text){
 // 主流程内（startVoiceFlow 已暂停唤醒）传 false，避免与流程的 wake 所有权冲突。
 async function speakOut(text, manageWake=false){
   if(!text) return
+  text = decodePct(text)   // 统一兜底解码，覆盖桌宠朗读（NVDA + 自有 TTS）与气泡
   // 项4：NVDA 屏幕阅读器优先
   try{
     const r = await fetch(API + '/voice/nvda-speak', {
