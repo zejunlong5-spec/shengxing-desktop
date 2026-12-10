@@ -1,6 +1,6 @@
 ---
 name: shengxing-dev-restart
-description: 声行 TimePlay 开发模式的前端构建、后端语法检查、清理旧 Electron 与 8000 端口、脱离终端重启及窗口和 API 验证。用户改完代码要求快速重启、刷新桌面应用、让 dist 生效或排查应用启动后很快退出时使用。打包 exe 或生成安装包改用 shengxing-build-verify。
+description: 声行 TimePlay 开发模式的前端构建、后端语法检查、watchdog 防反拉、精准清理旧应用与 8000 端口、WMI 脱离终端重启及窗口和 API 验证。用户改完代码要求快速重启、刷新桌面应用、让 dist 生效或排查应用启动后很快退出时使用。打包 exe 或生成安装包改用 shengxing-build-verify。
 ---
 
 # 声行开发模式重启验证
@@ -9,6 +9,14 @@ description: 声行 TimePlay 开发模式的前端构建、后端语法检查、
 
 项目根目录默认为 `D:\timeplay\TimePlay`，可用 `-Root` 覆盖。若项目已迁移，先根据当前打开的仓库确认根目录，不要继续使用旧盘符。
 
+## Agent 最短执行路径
+
+1. 判断改动类型；纯文档、注释或分析不执行本流程。
+2. 若用户同时要求打包，或发现已有 `electron-builder` / `vite build` 在运行，先按下文「执行前检查」处理，不要并发构建。
+3. 用户已明确要求构建并重启时，直接运行一键脚本；仅要求检查构建时加 `-NoRestart`，仅要求重启时加 `-SkipBuild`。
+4. 以退出码、非空 `window_pid` 和 `api_ready=True` 判定脚本成功；失败时读取脚本输出的后端日志并定位原因。
+5. 汇报构建是否通过、窗口 PID、API 状态和未覆盖的业务验证。不要提交 git，不要声称未执行的界面或业务测试已通过。
+
 ## 选择正确流程
 
 - 只改前端：执行前端 build，再重启 Electron。
@@ -16,6 +24,22 @@ description: 声行 TimePlay 开发模式的前端构建、后端语法检查、
 - 改了 `electron/main.cjs` 或 `preload.cjs`：无需 Vite build，但必须重启 Electron。使用 `-SkipBuild` 跳过前后端检查。
 - 要生成 exe / 安装包：改用 `shengxing-build-verify`，不要用本技能代替打包。
 - 只改文档、注释或纯分析：跳过构建和重启，不要为了走流程而重启用户应用。
+
+## 执行前检查
+
+### 并发构建
+
+一键脚本没有构建锁，也不会等待其他构建进程。执行前用 `Get-CimInstance Win32_Process` 查看命令行，确认没有属于本项目的：
+
+- `vite build`；
+- `electron-builder` / `electron-builder.cli.js`；
+- 正在清理或打包 `win-unpacked` 的脚本。
+
+若存在，先确认其状态与产物，等待它结束或向用户说明后再继续。不要并发运行两个 Vite/electron-builder，避免同时改写 `dist`、占用同一输出目录或让重启加载到半成品。若用户的真实目标是出新安装包，应改用 `shengxing-build-verify`，不要在打包过程中穿插开发重启。
+
+### 应用与 watchdog
+
+`state.json` 可能保留早已退出的旧 PID 或旧包路径，不能直接据它杀进程。脚本只在该 PID 当前存在且 `ExecutablePath` 与 state 的 `appExe` 一致时才停止旧主进程；否则跳过，再按开发 Electron 路径和 8000 端口识别。不要因为 state 中有 PID 就盲目 `taskkill` 该数字，PID 可能已被其他程序复用。
 
 ## 一键执行
 
@@ -55,13 +79,15 @@ description: 声行 TimePlay 开发模式的前端构建、后端语法检查、
 
 正常完成时输出：
 
-- `window_pid=<非空>`：检测到以「声行」或「小伴」开头的窗口；
+- `window_pid=<非空>`：检测到以「声行」或「小伴」开头的窗口；它可能是脚本找到的既有窗口，不一定等于 `Launcher PID`，怀疑旧实例时必须核对进程身份；
 - `electron_count=<数量>`：当前系统中的 Electron 进程总数，仅作观察，可能包含其他项目，不是通过条件；
 - `listen8000=<非 0>`：8000 端口存在监听；
 - `api_ready=True`：`GET /api/agent/sessions` 返回 HTTP 200；
 - `Development app is ready`，退出码 `0`。
 
-构建失败、端口被无关程序占用、WMI 创建失败或超时未就绪时输出 `ERROR`，退出码 `1`。超时还会打印 `%APPDATA%\声行\backend.log` 末尾 30 行。不要仅凭 WMI `ReturnValue=0` 或进程已创建就宣称重启成功。
+构建失败、端口被无关程序占用、WMI 创建失败或超时未就绪时输出 `ERROR`，退出码 `1`。超时还会打印 `%APPDATA%\声行\backend.log` 末尾 30 行。不要仅凭 WMI `ReturnValue=0`、进程已创建或窗口标题匹配就宣称“新实例已验证”。
+
+需要排除旧实例时，按输出的 `window_pid` 和 8000 监听 PID 查询 `Win32_Process`，确认主窗口进程的 `ExecutablePath` 是本次开发版 `frontend/node_modules/electron/dist/electron.exe`（或本次明确要启动的包），并结合 `CreationDate`、后端日志中新的 `Uvicorn running` / `声行服务启动` 记录判断。
 
 ## 手动流程与判断标准
 
@@ -131,6 +157,13 @@ Invoke-RestMethod -Uri 'http://127.0.0.1:8000/api/agent/sessions' -UseBasicParsi
 ```
 
 主窗口标题通常以 **声行** 开头（可能附带参赛作品说明），不是精确等于「小伴」；「小伴」也可能是桌宠窗口，只能作为辅助匹配。必须同时确认非空窗口 PID 和后端 API 可用。后端冷启动较慢或超时，先查 `%APPDATA%\声行\backend.log` 末尾的 traceback，再决定是否延长等待。
+
+排查启动后很快消失时，按日志分工取证：
+
+- `%APPDATA%\声行\backend.log`：uvicorn 与 Python traceback，本地时间；
+- `D:\timeplay\crash.log`：Electron 主进程、渲染进程和 watchdog 诊断，时间为 UTC；
+- `%APPDATA%\声行\watchdog\state.json`：最近一次写入的 parentPid、backendPid、appExe，可能已过期，必须核验；
+- `%APPDATA%\声行\watchdog\normal-stop.flag`：存在时 watchdog 不自动重启；新实例启动会清除它。
 
 需要验证聊天历史时，只检查 `/api/agent/sessions/{id}/messages` 返回的可见消息。`tool` 和空 assistant 中间消息不应出现在界面，但必须保留在数据库供模型恢复上下文，不要删除这些记录。
 
