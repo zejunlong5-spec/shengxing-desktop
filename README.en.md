@@ -53,14 +53,14 @@ The exact active global hotkey is shown in the tray tooltip and in **Project Int
 | Scope / condition | Key | Action |
 | --- | --- | --- |
 | Global | active hotkey | Show/hide the pet |
-| Pet menu open | `Esc` | Close the pet context menu (detected by the main process because the pet is non-focusable) |
+| Pet menu open | `Esc` | Close the pet context menu without clicking the pet first, even while another window has focus (detected by the main process only while the menu is open). Left-clicking outside the menu, including another window, also closes it |
 | Corresponding input focused | `Enter` | Send chat message / run search / query flight status |
-| Search focused; some dialogs | `Esc` | Clear/close search or close the dialog (destructive confirmations disable Esc) |
+| Search focused; some dialogs | `Esc` | Clear/close search; recognition and conflict confirmations allow Esc to cancel. Batch-progress dialogs disable Esc and click-outside dismissal and require a button action |
 | Care mode, message replay enabled, chat page, no input focused | `←` / `J`, `→` / `K` | Replay previous / next assistant message |
 | Same as above | `Esc` / `Space` | Stop playback |
 | "Where am I" enabled, no input focused | `F1` | Announce current page and today's event count |
 
-Pet mouse actions: right-click the avatar for the menu; double-click to start a voice turn; single-click during playback/recording to cancel; drag with the left button to move.
+Pet mouse actions: right-click the avatar to open the menu, and right-click the avatar again while it is open to close it; double-click to start a voice turn; single-click during playback/recording to cancel; drag with the left button to move.
 
 Reader voice commands (while reading): "继续 / 接着 / 下一段" for more points (up to two supplements), "再读一遍 / 重读" to repeat, and "不念了 / 停止 / 闭嘴" to stop.
 
