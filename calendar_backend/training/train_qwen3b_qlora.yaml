@@ -30,10 +30,10 @@ quantization_type: nf4
 double_quantization: true
 
 ### 数据集
-dataset: shengxing_toolcall
+dataset: shengxing_toolcall_v4
 dataset_dir: training/data
 template: qwen             # qwen 模板原生支持 function calling
-cutoff_len: 2048           # 单条最大 token；系统提示+工具较大，必要时调到 3072
+cutoff_len: 1024           # v4 前缀~711，p50≈959 完整放入；超长样本 LF 保留 target 截 source
 overwrite_cache: true
 preprocessing_num_workers: 4
 

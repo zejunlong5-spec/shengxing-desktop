@@ -85,7 +85,7 @@ async def main() -> None:
     hit, miss = 0, 0
     lines = [f"学生模型评测  base={_BASE}  model={_MODEL}",
              f"话术数={len(CASES)}  时间={time.strftime('%Y-%m-%d %H:%M:%S')}", ""]
-    for expected, u in CASES:
+    for label, u, expected in CASES:
         try:
             got, detail = await asyncio.wait_for(one(u), timeout=90)
         except asyncio.TimeoutError:

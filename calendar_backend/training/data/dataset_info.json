@@ -7,5 +7,23 @@
       "system": "system",
       "tools": "tools"
     }
+  },
+  "shengxing_toolcall_v2": {
+    "file_name": "shengxing_toolcall_v2.jsonl",
+    "formatting": "sharegpt",
+    "columns": {
+      "messages": "conversations",
+      "system": "system",
+      "tools": "tools"
+    }
+  },
+  "shengxing_toolcall_v4": {
+    "file_name": "shengxing_toolcall_v4.jsonl",
+    "formatting": "sharegpt",
+    "columns": {
+      "messages": "conversations",
+      "system": "system",
+      "tools": "tools"
+    }
   }
 }
