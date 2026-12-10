@@ -1,4 +1,6 @@
 """routes/agent.py —— 智能助手对话接口。"""
+import asyncio
+
 from fastapi import APIRouter
 from pydantic import BaseModel, Field
 from typing import Optional
@@ -9,6 +11,22 @@ from agent.tools import get_tools
 from agent import chat_store
 
 router = APIRouter(prefix="/api/agent", tags=["智能助手"])
+
+# ── #7 会话并发串行化 ──────────────────────────────────────────────
+# 同一会话的并发请求会交错读写 agent._SESSIONS 内存历史，导致上下文错乱
+# （A 请求的 append 被 B 请求覆盖、_get_history 懒加载重复触发等）。
+# 在入口按 session_id 加锁串行化；asyncio.Lock 懒加载并绑定到运行中的事件循环。
+_session_locks: dict[str, asyncio.Lock] = {}
+_locks_guard = asyncio.Lock()   # 保护 _session_locks 的创建，避免并发重复建锁
+
+
+async def _get_session_lock(session_id: str) -> asyncio.Lock:
+    async with _locks_guard:
+        lock = _session_locks.get(session_id)
+        if lock is None:
+            lock = asyncio.Lock()
+            _session_locks[session_id] = lock
+        return lock
 
 
 class ChatReq(BaseModel):
@@ -28,8 +46,10 @@ async def agent_chat(body: ChatReq):
     location = None
     if body.lat is not None and body.lon is not None:
         location = {"lat": body.lat, "lon": body.lon}
-    result = await run_agent(body.message, body.session_id or "default",
-                             location=location)
+    sid = body.session_id or "default"
+    # 同会话串行：避免并发请求交错读写 _SESSIONS 导致历史错乱
+    async with await _get_session_lock(sid):
+        result = await run_agent(body.message, sid, location=location)
     return ok(result)
 
 
