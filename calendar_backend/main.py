@@ -90,6 +90,22 @@ app.include_router(agent_router)                      # 智能助手（LLM agent
 app.include_router(llm_router)                        # LLM 供应商状态/切换
 app.include_router(vision_router)                     # 屏幕读取（截图→视觉模型→朗读文本）
 
+
+@app.get("/api/health")
+def health():
+    """轻量健康检查：供 Electron 判断 8000 上的实例是否连的是当前用户库。
+
+    背景：后端异常退出后可能残留孤儿进程仍占着 8000；旧逻辑只探测端口能连就
+    盲目复用，若孤儿启动时未带 DB_PATH（或指向别的库），会读到空库，表现为
+    日程/统计全部归零。返回 db_path 让主进程在复用前校验。
+    """
+    from db import DB_PATH
+    return {
+        "status": "ok",
+        "db_path": str(DB_PATH),
+        "pid": os.getpid(),
+    }
+
 # 部署模式：提供前端静态文件（API 路由未命中时回退到 SPA）
 _FRONTEND_DIR = os.path.join(os.path.dirname(__file__), "frontend_dist")
 if os.path.isdir(_FRONTEND_DIR):

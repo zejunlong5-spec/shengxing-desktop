@@ -354,6 +354,55 @@ function isPortOpen(port) {
   })
 }
 
+// 查询已在监听的后端实例健康信息（主要是它实际使用的 db_path）。
+// 返回 null 表示不是声行后端 / 版本过旧无此接口 / 请求失败。
+function checkBackendHealth() {
+  return new Promise((resolve) => {
+    const req = http.get({ host: BACKEND_HOST, port: BACKEND_PORT, path: '/api/health', timeout: 1500 }, (res) => {
+      let body = ''
+      res.on('data', (c) => { body += c })
+      res.on('end', () => {
+        try { resolve(JSON.parse(body)) } catch (e) { resolve(null) }
+      })
+    })
+    req.on('error', () => resolve(null))
+    req.on('timeout', () => { req.destroy(); resolve(null) })
+  })
+}
+
+// 期望的用户库路径（与 buildBackendEnv 保持一致）
+function expectedUserDb() {
+  try { return path.join(app.getPath('userData'), 'calendar.db') } catch (e) { return null }
+}
+
+// 复用 8000 上已有后端前，确认它连的是当前用户库。
+// 旧逻辑只探测端口能连就复用，孤儿后端若未带 DB_PATH 会连到项目目录空库，
+// 导致日程/统计全部归零。返回 true=可安全复用。
+async function canReuseExistingBackend() {
+  const health = await checkBackendHealth()
+  if (!health || health.status !== 'ok' || !health.db_path) {
+    // 旧版后端没有 /api/health：不强行杀（可能是用户手动起的开发后端），按原行为复用
+    logBackend('现有后端无 /api/health 响应（可能为旧版本或非声行服务），按兼容模式复用\n')
+    return true
+  }
+  const expected = expectedUserDb()
+  const norm = (p) => path.resolve(String(p)).toLowerCase()
+  if (expected && norm(health.db_path) === norm(expected)) {
+    logBackend(`复用现有后端（DB 校验通过：${health.db_path}，pid=${health.pid}）\n`)
+    return true
+  }
+  logBackend(`⚠️ 现有后端 DB 不匹配，拒绝复用：现有=${health.db_path}，期望=${expected}，pid=${health.pid}\n`)
+  return false
+}
+
+// 结束指定 PID 的进程树（用于清理连错库的孤儿后端）
+function killPidTree(pid) {
+  return new Promise((resolve) => {
+    if (!pid) return resolve()
+    exec(`taskkill /PID ${pid} /T /F`, () => resolve())
+  })
+}
+
 async function waitBackend(timeoutMs = 90000) {
   const start = Date.now()
   while (Date.now() - start < timeoutMs) {
@@ -419,8 +468,21 @@ function resolveBackendLauncher(backendDir) {
 async function startBackend() {
   openBackendLog()
   if (await isPortOpen(BACKEND_PORT)) {
-    logBackend('端口已在监听，复用现有后端\n')
-    return true
+    if (await canReuseExistingBackend()) {
+      return true
+    }
+    // 现有实例连错库（多为崩溃后残留的孤儿后端）：结束它，腾出端口后由本进程重新拉起。
+    const health = await checkBackendHealth()
+    logBackend(`清理连错库的残留后端 pid=${health && health.pid}\n`)
+    await killPidTree(health && health.pid)
+    // 等待端口释放（最多 ~8s）
+    for (let i = 0; i < 16 && await isPortOpen(BACKEND_PORT); i++) {
+      await new Promise((r) => setTimeout(r, 500))
+    }
+    if (await isPortOpen(BACKEND_PORT)) {
+      logBackend('残留后端端口仍未释放，放弃启动（避免误连空库）\n')
+      return false
+    }
   }
   if (!fs.existsSync(path.join(BACKEND_DIR, 'main.py'))) {
     logBackend(`后端目录无效：找不到 main.py（BACKEND_DIR=${BACKEND_DIR}）\n`)
