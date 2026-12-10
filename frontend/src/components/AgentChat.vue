@@ -314,7 +314,12 @@ function onReplayKeydown(e) {
   else if (e.key === 'Escape' || e.key === ' ') { e.preventDefault(); replayStop() }
 }
 // 网页阅读器：读任意网页 → 抓重点朗读 + 「继续/下一段」本地指令
-const pageReader = usePageReader({ speak, stop: stopSpeak, pushMsg })
+const pageReader = usePageReader({
+  speak,
+  stop: stopSpeak,
+  pushMsg,
+  canSpeak: () => !!props.modelValue,
+})
 // onResult：VAD 静音自动停止时，识别结果通过回调送达（手动停止仍走 stopRecording 的 Promise）
 const { startRecording, stopRecording, cancelRecording, finishRecording } = useRecorder({
   onResult: (r) => handleVoiceResult(r),
@@ -605,13 +610,17 @@ async function send(text) {
   if (_isScreenReadCmd(content)) { doReadScreen(content); return }
   await ensureLocation()   // 导航/附近搜索需要新鲜定位；已有 2 分钟内定位则立即返回不卡
   if (!store.activeId) { try { await store.init() } catch { /* 后端未就绪，忽略 */ } }
+  // 等待定位/会话初始化期间可能已经返回首页：仍发送请求并保留消息，但不能停掉首页播报。
+  const chatWasOpen = isChatCurrent(gen)
   input.value = ''
   acknowledgeReminders()   // 用户开始说话 → 视为已应答，停止重复提醒
   store.appendUser(content)
-  if (_fb()) cue.tick()
+  if (chatWasOpen && _fb()) cue.tick()
   loading.value = true
-  stopSpeak()
-  if (isChatCurrent(gen)) instantAck()   // 立刻给听觉反馈，避免盲人等待时静默焦虑
+  if (chatWasOpen) {
+    stopSpeak()
+    instantAck()   // 立刻给听觉反馈，避免盲人等待时静默焦虑
+  }
   _scheduleProgress(gen)   // 等太久就播一句进度提示，避免误以为卡死
   try {
     const res = await agentChat(content, store.activeId, userLocation.value, settings.confirmGate)
@@ -758,9 +767,13 @@ watch(() => props.modelValue, (open) => {
       startRecording()
     }, 500)
   } else {
+    // 使进行中的 AI/读屏/进度任务失效：结果仍写入会话，但不再自动出声或打开链接。
+    chatGeneration += 1
+    _clearProgress()
+    try { pageReader.deactivate({ stopAudio: false }) } catch { /* ignore */ }
     try { cancelRecording() } catch { /* ignore */ }
     // 不在此处 stopSpeak：v-show 常驻时，关闭瞬间停止会作废 App 的「返回首页」播报。
-    // 旧回复由 App 在 agentOpen=false 时统一停止，再按 contextVoice 播报新页面。
+    // 旧回复由 App 在 goHome() 切换前统一停止，再按 contextVoice 播报新页面。
     recording.value = false
     voiceBusy.value = false
   }
