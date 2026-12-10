@@ -32,6 +32,21 @@ EDGE_VOICE_MAP = {
 }
 
 
+def _run_coro(coro):
+    """在同步上下文里运行协程。无运行中事件循环时直接 asyncio.run；
+    若已有运行中循环（被 async 上下文调用），则在独立线程跑新循环，
+    避免「asyncio.run() cannot be called from a running event loop」崩溃。"""
+    try:
+        loop = asyncio.get_running_loop()
+    except RuntimeError:
+        loop = None
+    if loop is not None and loop.is_running():
+        import concurrent.futures
+        with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
+            return pool.submit(asyncio.run, coro).result()
+    return asyncio.run(coro)
+
+
 def _synthesize_edge(text: str, voice_id: str, rate_percent: str = "+0%") -> bytes:
     """用 edge-tts（微软神经网络语音，免费）合成，返回 mp3 字节。"""
     async def _run() -> bytes:
@@ -42,7 +57,7 @@ def _synthesize_edge(text: str, voice_id: str, rate_percent: str = "+0%") -> byt
                 chunks.append(chunk["data"])
         return b"".join(chunks)
 
-    return asyncio.run(_run())
+    return _run_coro(_run())
 
 
 def synthesize(
