@@ -18,6 +18,7 @@ Agent LLM 调用层
 """
 from __future__ import annotations
 
+import asyncio
 import json
 import os
 import threading
@@ -161,17 +162,27 @@ def get_provider(name: Optional[str] = None) -> Provider:
     )
 
 
-def _get_client(provider: Provider) -> AsyncOpenAI:
-    """按 base_url+api_key 取/建 AsyncOpenAI 客户端。"""
+def _build_client(provider: Provider) -> AsyncOpenAI:
+    return AsyncOpenAI(
+        api_key=provider.api_key,
+        base_url=provider.base_url,
+        timeout=60.0,
+        max_retries=2,
+    )
+
+
+def _get_client(provider: Provider, *, fresh: bool = False) -> AsyncOpenAI:
+    """按 base_url+api_key 取/建 AsyncOpenAI 客户端。
+
+    fresh=True 时返回独立客户端、不写入全局缓存（同步 chat_sync 专用：
+    避免与异步路径共享客户端，导致跨事件循环复用而进程崩溃），由调用方负责 close。
+    """
+    if fresh:
+        return _build_client(provider)
     key = (provider.base_url, provider.api_key)
     with _clients_lock:
         if key not in _clients:
-            _clients[key] = AsyncOpenAI(
-                api_key=provider.api_key,
-                base_url=provider.base_url,
-                timeout=60.0,
-                max_retries=2,
-            )
+            _clients[key] = _build_client(provider)
         return _clients[key]
 
 
@@ -199,9 +210,11 @@ async def chat(
     temperature: float = 0.3,
     max_tokens: int = 1024,
     tools: Optional[list[dict]] = None,
+    _fresh_client: bool = False,
 ) -> LLMResponse:
     """
     非流式对话（agent loop 主用此接口，支持 function calling）。
+    _fresh_client=True 时用一次性客户端并在结束时 close（同步路径专用）。
 
     参数：
         messages: 对话历史，[{"role":"user"/"assistant"/"tool", "content":...}, ...]
@@ -212,7 +225,7 @@ async def chat(
         tools:    OpenAI 格式工具列表，None 表示纯对话。
     """
     prov = get_provider(provider)
-    client = _get_client(prov)
+    client = _get_client(prov, fresh=_fresh_client)
 
     msgs: list[dict] = []
     if system:
@@ -232,7 +245,11 @@ async def chat(
         "LLM chat -> provider={} model={} msgs={} tools={}",
         prov.name, kwargs["model"], len(msgs), len(tools) if tools else 0,
     )
-    resp = await client.chat.completions.create(**kwargs)
+    try:
+        resp = await client.chat.completions.create(**kwargs)
+    finally:
+        if _fresh_client:
+            await client.close()
     choice = resp.choices[0]
     return LLMResponse(
         content=choice.message.content or "",
@@ -278,6 +295,59 @@ async def chat_json(
         if raw.startswith("json"):
             raw = raw[4:]
     return json.loads(raw.strip())
+
+
+def run_async(coro):
+    """在同步上下文里等待一个协程完成。
+
+    兼容两种环境：
+    - 无运行中事件循环（FastAPI 同步 def 路由，在线程池执行）→ 直接 asyncio.run；
+    - 已有运行中事件循环 → 开新线程跑独立 loop，避免 "cannot be called from a running event loop"。
+    """
+    try:
+        running = asyncio.get_running_loop()
+    except RuntimeError:
+        running = None
+    if running is not None:
+        box: dict = {}
+
+        def _worker():
+            try:
+                box["result"] = asyncio.run(coro)
+            except BaseException as e:  # noqa: BLE001 — 透传给调用方
+                box["error"] = e
+
+        t = threading.Thread(target=_worker, daemon=True)
+        t.start()
+        t.join()
+        if "error" in box:
+            raise box["error"]
+        return box["result"]
+    return asyncio.run(coro)
+
+
+def chat_sync(
+    messages: list[dict],
+    *,
+    system: Optional[str] = None,
+    provider: Optional[str] = None,
+    model: Optional[str] = None,
+    temperature: float = 0.3,
+    max_tokens: int = 1024,
+) -> LLMResponse:
+    """chat() 的同步版本：provider 不传则跟随运行时切换（UI 切哪家就用哪家）。
+    用一次性独立客户端，与异步路径的事件循环隔离，避免跨 loop 复用崩溃。"""
+    return run_async(
+        chat(
+            messages,
+            system=system,
+            provider=provider,
+            model=model,
+            temperature=temperature,
+            max_tokens=max_tokens,
+            _fresh_client=True,
+        )
+    )
 
 
 async def chat_stream(
@@ -344,8 +414,6 @@ async def chat_stream(
 
 
 # ──────────────────────────────────────────────────────────────
-
-# ──────────────────────────────────────────────────────────────
 # 多模态：把一张图发给视觉模型，返回文本（屏幕截图读取用）
 # ──────────────────────────────────────────────────────────────
 # 各供应商默认视觉模型，可用环境变量 <PROVIDER>_VISION_MODEL 覆盖（如 ZHIPU_VISION_MODEL）
@@ -396,6 +464,7 @@ async def chat_with_image(
     return (resp.choices[0].message.content or "").strip()
 
 
+# ──────────────────────────────────────────────────────────────
 # 连通性自测：填好 key 后在 calendar_backend 目录执行
 #     python -m agent.llm
 # 即可验证当前默认供应商是否可用。

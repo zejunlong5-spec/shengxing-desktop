@@ -185,6 +185,24 @@ def _sanitize_poi_links(reply: str, steps: List[Dict[str, Any]]) -> str:
     return reply
 
 
+# ── 原始数据转储兜底：廉价模型偶尔把工具返回的 JSON/Python 字典原样抄进回复 ──
+_RAW_DUMP_OK_RE = re.compile(r"['\"]ok['\"]\s*:\s*(true|false|True|False)")
+
+
+def _sanitize_raw_dump(reply: str) -> str:
+    """模型（尤其 glm-4-flash 这类廉价模型）有时不遵守 prompt，把工具返回的原始
+    JSON / Python 字典（含 'ok': true、'data': 一大坨）直接抄进最终回复，老人根本
+    没法读。检测到这种原始转储时，替换成一句干净人话；真正的链接由后续
+    _ensure_links_in_reply 从工具结果兜底补回，下拉框与自动打开不受影响。"""
+    if not reply:
+        return reply
+    head = reply.lstrip()[:1]
+    if head in "([{" and _RAW_DUMP_OK_RE.search(reply):
+        return ("我已经帮你查到了，相关的订票和信息页面都放在下方的「相关链接」里，"
+                "你可以点开查看。需要我把关键信息念给你听吗？")
+    return reply
+
+
 # ── 重点标注：LLM 用【】把关键数据括起来 → 前端加粗高亮、朗读时停顿强调 ──
 _HIGHLIGHT_RE = re.compile(r"【([^】]+)】")
 
@@ -406,7 +424,9 @@ async def run_agent(
 
         # ── 无工具调用 → 最终回复 ──
         if not resp.tool_calls:
-            reply = _ensure_links_in_reply((resp.content or "").strip(), tool_outputs)
+            # 模型若把工具原始数据抄进回复 → 先替换成人话，再由后面兜底补链接
+            reply = _sanitize_raw_dump((resp.content or "").strip())
+            reply = _ensure_links_in_reply(reply, tool_outputs)
             reply = _sanitize_poi_links(reply, steps)
             _append_history(session_id, {"role": "assistant", "content": reply})
             return {
