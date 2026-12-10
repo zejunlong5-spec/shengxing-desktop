@@ -1,7 +1,7 @@
 import { defineStore } from 'pinia'
 import dayjs from 'dayjs'
 import { calendarDB } from '@/db'
-import { syncFromBackend } from '@/db/sync'
+import { syncFromBackend, restoreRemoteEvents } from '@/db/sync'
 import { useBackend } from '@/composables/useBackend'
 import {
   createEvent as apiCreateEvent,
@@ -22,9 +22,17 @@ import {
 
 // 议程请求序号：快速切换日期区间时，只让最后一次请求写入结果，避免旧响应覆盖新选择
 let _agendaReqSeq = 0
+let _dayReqSeq = 0          // 日日程查询序号：快速切日期时，旧查询不得覆盖最后选择
 let _agendaLastRange = ''   // 上次分析范围；范围变化时清掉旧简报，避免显示上一区间内容
 let _syncInFlight = false   // 启动/上线补同步防重入
 let _onlineUnsub = null     // 「后端上线后补同步」一次性订阅的取消函数
+let _restoreAsking = false  // 恢复确认弹窗是否正在显示（防多次同步重复弹）
+let _restoreConfirmHandler = null  // 由 App.vue 注册：(count) => Promise<boolean>，true=恢复
+
+/** 注册「发现后端备份，是否恢复」的 UI 确认器（App.vue 用 ElMessageBox 实现） */
+function setRestoreConfirmHandler(fn) {
+  _restoreConfirmHandler = typeof fn === 'function' ? fn : null
+}
 
 // ── 本地事件工厂：统一补齐三个口子字段 ──────────────────────
 function nowISO() { return new Date().toISOString() }
@@ -181,9 +189,12 @@ export const useCalendarStore = defineStore('calendar', {
       if (_syncInFlight) return { success: false, skipped: true }
       _syncInFlight = true
       try {
-        const result = await syncFromBackend()      // 在线：按 updated_at 合并
+        const result = await syncFromBackend()      // 在线：检查本地/后端状态
         if (result.success) {
           this.synced = true
+          if (result.mode === 'needs-restore-confirm' && Array.isArray(result.remote)) {
+            await this._askRestore(result)
+          }
           this.fetchDayEvents(this.selectedDate)
           this.fetchMonthEvents()
           this.fetchEnrichment()
@@ -196,18 +207,51 @@ export const useCalendarStore = defineStore('calendar', {
       }
     },
 
+    /** 本地为空但后端有备份：询问用户是否恢复（App.vue 注册 ElMessageBox）。 */
+    async _askRestore(result) {
+      if (_restoreAsking) return
+      _restoreAsking = true
+      try {
+        let allow = false
+        if (_restoreConfirmHandler) {
+          try { allow = await _restoreConfirmHandler(result.remote.length) } catch { allow = false }
+        }
+        if (allow) {
+          const n = await restoreRemoteEvents(result.remote)
+          this.synced = true
+          this.fetchDayEvents(this.selectedDate)
+          this.fetchMonthEvents()
+          this.fetchEnrichment()
+          return n
+        }
+        // 用户选择暂不恢复：记录该批备份指纹，避免重复打扰
+        try { result.dismiss?.() } catch { /* ignore */ }
+        return 0
+      } finally {
+        _restoreAsking = false
+      }
+    },
+
+    /** App.vue 启动时注册恢复确认弹窗 */
+    registerRestoreConfirm(fn) {
+      setRestoreConfirmHandler(fn)
+    },
+
     // ─── 数据加载（从本地 IndexedDB 读取） ──────────────────
 
     async fetchDayEvents(date) {
+      const reqId = ++_dayReqSeq
       this.selectedDate = date
       this.loading = true
       try {
-        this.dayEvents = await calendarDB.getEventsByDate(date)
+        const events = await calendarDB.getEventsByDate(date)
+        // 只允许最后一次日期查询写结果，避免明天的慢查询覆盖今天、导致首页条数/播报串日期。
+        if (reqId === _dayReqSeq) this.dayEvents = events
       } catch (err) {
         console.error('[store] 查询日事件失败：', err)
-        this.dayEvents = []
+        if (reqId === _dayReqSeq) this.dayEvents = []
       } finally {
-        this.loading = false
+        if (reqId === _dayReqSeq) this.loading = false
       }
     },
 

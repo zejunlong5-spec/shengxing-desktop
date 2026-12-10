@@ -171,7 +171,7 @@
 <script setup>
 import { computed, onMounted, onBeforeUnmount, ref, watch } from 'vue'
 import dayjs from 'dayjs'
-import { ElMessage } from 'element-plus'
+import { ElMessage, ElMessageBox } from 'element-plus'
 import { useCalendarStore } from '@/stores/calendar'
 import { useConversationsStore } from '@/stores/conversations'
 import { useSettingsStore } from '@/stores/settings'
@@ -269,7 +269,7 @@ function goHome() {
   agentOpen.value = false          // 若是从对话页返回，关闭对话（watch 会把 view 切回 calendar）
   if (view.value !== 'calendar') view.value = 'calendar'
   if (store.isSearching) store.exitSearchMode()
-  store.fetchDayEvents(store.today)
+  // 今日数据由 view watcher 统一 await 刷新后再播报，避免把其它日期的条数念成今天。
 }
 
 // ─── 安心模式：独立大字日程页 ─────────────────────────────────
@@ -320,8 +320,18 @@ async function deleteCareEvent(id) {
 // ─── 语音 / 跨窗口切换模式 ────────────────────────────────────
 function applyVoiceMode(mode) {
   const target = mode === 'toggle' ? (settings.isCare ? 'standard' : 'care') : mode
+  // 只有本次确实会改变被监听的设置时才跳过随后的位置播报，避免留下失效的抑制标记。
+  const nextContextVoice = target === 'care'
+  if (settings.mode !== target || settings.contextVoice !== nextContextVoice) {
+    suppressContextSettingMode = target
+  }
+  // 作废尚未开始的 F1/切页播报，避免它们在模式确认语之后突然插入。
+  contextRequestSeq += 1
   settings.setMode(target)
-  if (target === 'standard' && view.value === 'careAgenda') view.value = 'calendar'
+  if (target === 'standard' && view.value === 'careAgenda') {
+    skipNextCalendarContext = true
+    view.value = 'calendar'
+  }
   const reply = MODE_VOICE_REPLY[target]
   ElMessage.success(target === 'care' ? '已切换到安心模式' : '已切换到标准模式')
   speak(reply)
@@ -376,11 +386,53 @@ function announceContext() {
   console.info('[context-voice]', view.value, 'chars=', txt.length)
   speak(txt)
 }
-// 切页：提示音 + 上下文语音
-watch(view, () => {
-  if (settings.auditoryFeedback) cue.tick()
+// 所有「我在哪」主动播报的统一入口。
+// 进首页/F1 先取今天的日程；请求序号防止查库期间切页或重复触发后旧播报仍响起。
+let contextRequestSeq = 0
+async function requestContextVoice({ refreshHome = false } = {}) {
+  if (!settings.contextVoice) return
+  const seq = ++contextRequestSeq
+  const targetView = view.value
+  if (targetView === 'calendar' && refreshHome) {
+    try { await store.fetchDayEvents(store.today) } catch { /* store 内已有兜底 */ }
+    if (seq !== contextRequestSeq || view.value !== targetView || !settings.contextVoice) return
+  }
+  if (seq !== contextRequestSeq || view.value !== targetView || !settings.contextVoice) return
   announceContext()
+}
+
+// 语音从大字日程页切回标准模式时，已经播「已切换到标准模式」，跳过紧随的首页位置播报。
+let skipNextCalendarContext = false
+// 切页：提示音 + 上下文语音（首页先刷新今日数据）。
+watch(view, (v) => {
+  if (settings.auditoryFeedback) cue.tick()
+  if (v === 'calendar' && skipNextCalendarContext) {
+    skipNextCalendarContext = false
+    contextRequestSeq += 1
+    return
+  }
+  requestContextVoice({ refreshHome: v === 'calendar' })
 })
+
+// 设置面板切换模式/开关时，同一轮状态变化只触发一次，避免模式与开关两个 watcher 重复播报。
+// 语音切换已有「已切换到…」确认语，通过标记跳过这一次位置播报。
+let suppressContextSettingMode = null
+watch(
+  () => [settings.mode, settings.contextVoice],
+  ([mode, enabled], [oldMode, oldEnabled] = []) => {
+    if (suppressContextSettingMode) {
+      const skip = suppressContextSettingMode === mode
+      suppressContextSettingMode = null
+      if (skip) return
+    }
+    if (!enabled) return
+    const modeChanged = mode !== oldMode
+    const turnedOn = enabled && !oldEnabled
+    if (modeChanged || turnedOn) {
+      requestContextVoice({ refreshHome: view.value === 'calendar' })
+    }
+  },
+)
 // 模式切换：全局加 / 去 mode-care 类（控制大字等全局样式）
 watch(() => settings.isCare, (v) => {
   document.body.classList.toggle('mode-care', !!v)
@@ -399,7 +451,7 @@ function onGlobalKeydown(e) {
   const tag = (e.target && e.target.tagName) || ''
   if (tag === 'INPUT' || tag === 'TEXTAREA') return
   e.preventDefault()
-  if (settings.contextVoice) announceContext()
+  if (settings.contextVoice) requestContextVoice({ refreshHome: view.value === 'calendar' })
   else if (settings.auditoryFeedback) cue.tick()
 }
 
@@ -407,6 +459,25 @@ onMounted(async () => {
   // 应用初始模式对应的全局样式
   document.body.classList.toggle('mode-care', !!settings.isCare)
   document.addEventListener('keydown', onGlobalKeydown)
+
+  // 启动时若已开启「我在哪」（安心模式默认开），不等后端云同步，先用本地数据播报一次。
+  if (settings.contextVoice) {
+    requestContextVoice({ refreshHome: view.value === 'calendar' })
+  }
+
+  // 注册「本地日历为空、后端仍有备份」的恢复询问（必须在 syncDatabase 之前）
+  store.registerRestoreConfirm(async (count) => {
+    try {
+      await ElMessageBox.confirm(
+        `检测到本地日历数据为空，但后端备份中还有 ${count} 条日程。是否恢复到本机？\n（选择「暂不恢复」不会删除后端备份，之后新增日程时会再次询问。）`,
+        '恢复日程备份',
+        { confirmButtonText: '恢复日程', cancelButtonText: '暂不恢复', type: 'info' }
+      )
+      return true
+    } catch {
+      return false
+    }
+  })
 
   // 先从后端同步数据库到本地 IndexedDB
   const result = await store.syncDatabase()
