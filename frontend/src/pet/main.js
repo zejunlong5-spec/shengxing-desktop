@@ -354,6 +354,8 @@ function bindMouse(){
     if(rafScheduled) cancelAnimationFrame(rafScheduled)
     flushMove()
     hideMenu()
+    // 单击（非拖动）：页面/导航模式下 = 退出页面模式停止续听（视障说"停"之外的鼠标退出手段）
+    if(!dragged && (pageActive || navigating) && !voiceBusy){ exitPageMode(); return }
     // 单击（非拖动）：空闲时不开始录音（录音靠双击），仅复位形象
     setState(avatar.matches(':hover') ? 'hover' : 'idle')
   }
@@ -408,6 +410,7 @@ let pageActive = false       // 正在外部服务页
 let navigating = false       // 正在高德导航（持续态，不被打断/重置）
 let continueTimer = null
 let continueRetries = 0
+let silentRounds = 0   // 页面模式下连续空转（没说话）的轮数，达 2 自动退出
 const _openedLinks = new Set()
 
 function onPageEntered(p){
@@ -460,7 +463,7 @@ function isExitPhrase(text){
   if(!text) return false
   const t = String(text).trim()
   if(t.length > 12) return false
-  return /不用了|不需要|不用谢|谢谢|感谢|没事了?|没别的|就这样吧?|退出|退下|关掉|关闭|结束导航|导航结束|停止导航|不用导航|不导了|别听了/.test(t)
+  return /不用了|不需要|不用谢|谢谢|感谢|没事了?|没别的|就这样吧?|退出|退下|关掉|关闭|结束导航|导航结束|停止导航|不用导航|不导了|别听了|^停$|闭嘴|安静|别说了|不聊了|先这样|好了好了|别再说了/.test(t)
 }
 async function endPageMode(){
   const wasNav = navigating
@@ -472,6 +475,14 @@ async function endPageMode(){
   const audio = await doTts(bye)
   if(audio){ await playWithEnergy(audio) } else { await sleep(1200) }
   hideBubble()
+}
+// 单击桌宠退出页面/导航模式：不播「结束导航」长话术，只简短道别并恢复唤醒监听
+function exitPageMode(){
+  clearTimeout(continueTimer)
+  pageActive = false
+  navigating = false
+  if(wake) wake.resume()
+  showBubble('好的，先到这儿。', 0)
 }
 // 从回复里提取订票/导航链接并自动打开（盲人无需复制）；识别导航链接 → 进入导航态
 function openBookingLinks(text){
@@ -491,7 +502,8 @@ function openBookingLinks(text){
   }
   return opened
 }
-function stripUrls(text){ return (text || '').replace(/https?:\/\/[^\s，。、）)\]]+/g, '相关页面') }
+// URL 直接删掉（不读成"相关页面"），打开动作由 runReply/openBookingLinks 单独提示，避免话术重复
+function stripUrls(text){ return (text || '').replace(/https?:\/\/[^\s，。、）)\]]+/g, '') }
 
 // ── 定位（WGS84 → 高德 GCJ02），发请求时带上，导航/附近搜索才准确 ──
 let userLocation = null
@@ -547,6 +559,9 @@ function getLocation(){
 // 录音/思考/播报中再点一下：取消本轮语音，立刻回到待机并恢复唤醒监听（不识别、不重听）
 function cancelVoiceFlow(){
   cancelRequested = true
+  clearTimeout(continueTimer)   // 停掉续听计时，避免取消后 650ms 反弹又开始听
+  pageActive = false            // 单击取消即退出页面/导航模式，用户明确想停
+  navigating = false
   log('cancelVoiceFlow 触发 inRecording=', inRecording, 'voiceBusy=', voiceBusy)
   if(inRecording && stopRecordingFn){ try{ stopRecordingFn() }catch(_){} }
   cleanupMedia()
@@ -578,7 +593,20 @@ async function startVoiceFlow(){
     const blob = await recordUntilSilence()
     hideBubble()
     if(cancelRequested){ return }   // 用户点了取消：不报错、不重听，直接收尾
-    if(!blob){ showBubble('没听到声音呢', 2200); setState('puzzled'); setTimeout(()=>{ if(currentState==='puzzled') setState('idle') }, 2200); return }
+    if(!blob){
+      showBubble('没听到声音呢', 2200); setState('puzzled')
+      setTimeout(()=>{ if(currentState==='puzzled') setState('idle') }, 2200)
+      // 页面模式下连续 2 轮没说话 → 自动退出，避免一直空听骚扰
+      if(pageActive || navigating){
+        silentRounds++
+        if(silentRounds >= 2){
+          log('页面模式连续空转，自动退出')
+          pageActive = false; navigating = false   // finally 的 finishVoiceRound 会走 wake.resume，不续听
+        }
+      }
+      return
+    }
+    silentRounds = 0   // 听到声音了，重置空转计数
 
     // 2. 语音识别
     setState('thinking')
@@ -616,11 +644,15 @@ async function runReply(userText){
   if(cancelRequested){ return }
   if(!reply){ showBubble('我卡住了，稍后再试试', 2500); setState('error'); setTimeout(()=>{ if(currentState==='error') setState('idle') }, 1800); return }
   // 打开订票/导航链接（盲人无需复制）；识别到高德导航链接 → 进入持续导航态
+  const wasPage = pageActive, wasNav = navigating
   const opened = openBookingLinks(reply)
   showBubble(reply, 0)   // 气泡留原文（含链接，明眼人可看）
   setState('speaking')
   let say = stripUrls(reply)   // 语音不读一长串字母
-  if(opened) say += '。我已经帮你打开了相关页面。'
+  if(opened) say += '。已为你打开。'
+  // 首次进入页面/导航模式：补一句状态说明，让视障知道现在会持续听
+  if(!wasPage && pageActive) say += '已进入连续对话，你可以直接说下一步。'
+  else if(!wasNav && navigating) say += '已开始导航，我会持续听你指挥。'
   const audio = await doTts(say)
   if(cancelRequested){ return }
   if(audio){ await playWithEnergy(audio) }

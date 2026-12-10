@@ -251,9 +251,9 @@ function openBookingLinks(text) {
   }
   return opened
 }
-// 去掉 URL，避免语音读出一堆字母
+// URL 直接删掉（不读成"相关页面"），打开动作由下方单独提示，避免话术重复
 function stripUrls(text) {
-  return (text || '').replace(/https?:\/\/[^\s，。、）)\]]+/g, '相关页面')
+  return (text || '').replace(/https?:\/\/[^\s，。、）)\]]+/g, '')
 }
 function escapeHtml(s) {
   return String(s).replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]))
@@ -317,7 +317,7 @@ async function send(text) {
     const opened = openBookingLinks(data.reply || '')
     // 语音播报：去掉 URL 避免读字母；打开了页面就补一句提示
     let speakText = stripAckEcho(stripUrls(data.reply || ''))
-    if (opened) speakText += '。我已经帮你打开了浏览器的相关页面。'
+    if (opened) speakText += '。已为你打开。'
     if (speakText.trim()) {
       speak(speakText, undefined, _autoContinueAfterSpeak)
     } else {
