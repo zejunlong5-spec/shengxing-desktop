@@ -67,6 +67,13 @@ const ASR_CONFIRM_THRESHOLD = 0.5
 let audioCtx = null, energyActive = false
 let rafId = null, currentAudio = null
 
+// 网页阅读器：与 AgentChat 同能力，桌宠语音触发也能读网页；播报走桌宠 TTS，气泡显示文本
+const pageReader = usePageReader({
+  speak: (text, _voice, onEnd) => { speakOut(text).then(() => { onEnd && onEnd() }).catch(() => { onEnd && onEnd() }) },
+  stop: () => { cancelRequested = true; if (currentAudio) { try { currentAudio.pause() } catch (_) {} currentAudio = null } },
+  pushMsg: (_role, text) => { showBubble(stripMarkers(text), 0) }
+})
+
 // ── 项3/项2 测试支撑（仅 DevTools / 自检用，正常用户零影响）─────────
 let _injectedAsr = []        // 免麦注入的 ASR 结果队列，doAsr 依次消费
 let _injectNextBlob = false  // 录音中注入：让 onstop 解析出假 blob 走注入流程
@@ -700,6 +707,12 @@ async function startVoiceFlow(){
     // 3/4. 助手对话（可调用项目工具办事）→ TTS 能量驱动播报
     const finalText = (pendingPrefix || '') + text
     pendingPrefix = ''
+    // 阅读器激活时，「继续/不念了/再读一遍」本地处理，不走 agent
+    if(pageReader.tryHandleCommand(finalText)){
+      setState('speaking')
+      await pageReader.flush().catch(()=>{})   // 等本地指令触发的播报完成
+      return   // finally 收尾：voiceBusy=false + finishVoiceRound
+    }
     await runReply(finalText)
   }catch(err){
     log('voice flow error', err)
@@ -719,11 +732,23 @@ async function runReply(userText){
   showBubble('想一下…', 0)
   const sid = await ensureSessionId()   // 本轮固定一个会话：广播与后端请求共用同一 id，避免切换竞态岔开
   broadcastChatMsg({ role: 'user', text: userText, steps: [] }, sid)   // 实时同步到智能助手页
-  const reply = await doChat(userText, sid)
-  _tlog('runReply 完成 reply=', (reply || '').slice(0, 50))
+  const result = await doChat(userText, sid)
+  _tlog('runReply 完成 reply=', ((result && result.reply) || '').slice(0, 50), 'read_pages=', JSON.stringify((result && result.read_pages) || []))
   if(cancelRequested){ return }
-  if(!reply){ showBubble('我卡住了，稍后再试试', 2500); setState('error'); setTimeout(()=>{ if(currentState==='error') setState('idle') }, 1800); return }
+  if(!result || !result.reply){ showBubble('我卡住了，稍后再试试', 2500); setState('error'); setTimeout(()=>{ if(currentState==='error') setState('idle') }, 1800); return }
+  const reply = result.reply
   broadcastChatMsg({ role: 'assistant', text: reply, steps: [] }, sid)   // 回复也实时同步（助手页仅展示，不重复播报）
+  // 网页阅读器：agent 标记了要读的页面 → 阅读器接管（打开页面→抓重点→朗读），不再播报 reply
+  if(result.read_pages && result.read_pages.length){
+    showBubble(stripMarkers(reply), 0)
+    setState('speaking')
+    try { await pageReader.handleReadPages(result.read_pages) } catch(e){ log('reader handle err', e) }
+    if(!cancelRequested){ await pageReader.flush().catch(()=>{}) }   // 等总结+提示播完
+    if(cancelRequested){ return }
+    setState(navigating ? 'navigate' : 'confirm')
+    setTimeout(()=>{ setState(navigating ? 'navigate' : 'idle'); hideBubble() }, 800)
+    return
+  }
   // 打开订票/导航链接（盲人无需复制）；识别到高德导航链接 → 进入持续导航态
   const wasPage = pageActive, wasNav = navigating
   const opened = openBookingLinks(reply)
@@ -936,9 +961,10 @@ async function doChat(text, sid){
       signal: ctrl.signal,
     })
     const j = await r.json().catch(()=>({}))
-    const reply = ((j && j.data && (j.data.reply || j.data.text)) || '').trim()
-    log('chat 回复:', JSON.stringify(reply))
-    return reply
+    const data = (j && j.data) || {}
+    const reply = ((data.reply || data.text) || '').trim()
+    log('chat 回复:', JSON.stringify(reply), 'read_pages=', JSON.stringify(data.read_pages || []))
+    return { reply, read_pages: data.read_pages || [], steps: data.steps || [], highlights: data.highlights || [] }
   }catch(e){ log('chat err', e); return '' }
   finally{ clearTimeout(t) }
 }
@@ -1135,16 +1161,23 @@ function setupTestHarness(){
     },
   }
 
-  // 启动时设 VOICE_CALENDAR_SELFTEST=1 → 延迟自动跑自检，结果进 crash.log（免开 DevTools）
-  ;(async () => {
-    try {
-      const enabled = window.electron?.petSelfTestEnabled ? window.electron.petSelfTestEnabled() : false
-      if (enabled) {
-        _tlog('检测到 VOICE_CALENDAR_SELFTEST=1，6 秒后自动跑项3/项2 自检（请保持桌宠空闲、勿操作）')
-        setTimeout(() => { try { window.__petTest.selfTest() } catch (e) { _tlog('自检异常:', e && e.message) } }, 6000)
-      }
-    } catch (_) {}
-  })()
+  // 启动自检触发（二选一）：
+  //  a) 主进程读 env（非沙箱，可靠）→ 经 IPC pet:run-selftest 下发（打包环境用这个）
+  //  b) 渲染进程直接读到 env（非沙箱场景）也兼容
+  try {
+    if (window.electron?.onPetRunSelfTest) {
+      window.electron.onPetRunSelfTest(() => {
+        _tlog('收到主进程 run-selftest，2 秒后跑项3/项2 自检（请保持桌宠空闲、勿操作）')
+        setTimeout(() => { try { window.__petTest.selfTest() } catch (e) { _tlog('自检异常:', e && e.message) } }, 2000)
+      })
+    }
+    const enabled = window.electron?.petSelfTestEnabled ? window.electron.petSelfTestEnabled() : false
+    if (enabled) {
+      _tlog('检测到 VOICE_CALENDAR_SELFTEST=1，6 秒后自动跑项3/项2 自检（请保持桌宠空闲、勿操作）')
+      setTimeout(() => { try { window.__petTest.selfTest() } catch (e) { _tlog('自检异常:', e && e.message) } }, 6000)
+    }
+  } catch (_) {}
 }
 
-if(document.readyState === 'loading') document.addEventListener('DOM
+if(document.readyState === 'loading') document.addEventListener('DOMContentLoaded', init)
+else init()
