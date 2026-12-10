@@ -231,8 +231,8 @@ export const agentReset = (sessionId = 'default') =>
 
 // ---- 智能助手会话历史（持久化，桌宠/助手共用同一 session_id）----
 
-/** 历史会话列表（按最近消息倒序）。data = [{id,title,created_at,updated_at,last_message_at}] */
-export const listAgentSessions = () => http.get('/agent/sessions')
+/** 历史会话列表（按最近消息倒序）。进助手页自动加载，失败静默（UI 保留空列表/旧数据）。 */
+export const listAgentSessions = () => http.get('/agent/sessions', { silent: true })
 
 /** 取某会话全部消息（时间正序）。data = [{id,role,text,created_at,...meta}] */
 export const getAgentMessages = (sessionId) =>
@@ -262,8 +262,8 @@ export const readScreen = (image, prompt = '', provider = 'zhipu') =>
 
 // ---- LLM 模型状态 / 切换 ----
 
-/** 查询当前 LLM 供应商/模型及可用列表。data = { current, model, runtime_override, available } */
-export const getLlmStatus = () => http.get('/llm/status')
+/** 查询当前 LLM 供应商/模型及可用列表。定时轮询，失败静默（避免后端重启时反复弹网络错误）。 */
+export const getLlmStatus = () => http.get('/llm/status', { silent: true })
 
 /** 切换 LLM 供应商（即时生效，重启后恢复 .env 默认）。provider ∈ available */
 export const switchLlm = (provider) => http.post('/llm/switch', { provider })
