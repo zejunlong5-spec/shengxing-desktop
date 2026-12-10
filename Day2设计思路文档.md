@@ -1,5 +1,7 @@
 # Day2 设计思路文档（修订版）
 
+> 📌 **历史设计留档（非当前操作手册）**：本文记录 Day2 阶段的前端与语音方案，当前已升级为 Electron 桌宠、Sherpa-ONNX 唤醒、faster-whisper/Vosk 多后端 ASR 与 Agent 工具调用。现状以 [README.md](README.md) 和源码为准。
+
 > 范围：前端从零搭建到"语音添加事件"跑通
 > 前置条件：Day1 后端全部 API 已可用（curl 验证通过）
 > 产出：上午 — 页面可用、手动增删改查完成；下午 — 语音四种意图（add/query/delete/update）端到端跑通

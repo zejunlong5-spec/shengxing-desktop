@@ -92,7 +92,7 @@
 | 层级 | 技术 |
 | --- | --- |
 | 桌宠层 | Electron 透明置顶窗口、鼠标穿透 / 拖动 / 右键菜单、多表情动画、托盘 + 全局快捷键 |
-| 语音层 | Sherpa-ONNX 唤醒词（前端 WASM 离线）、Vosk 离线 ASR（可切阿里云）、edge-tts 播报、音频看门狗自愈 |
+| 语音层 | Sherpa-ONNX 唤醒词（前端 WASM 离线）、faster-whisper / Vosk 离线 ASR（可切阿里云，失败自动回退）、edge-tts 播报、音频看门狗自愈 |
 | 交互层 | Vue 3、Vite、Element Plus、Pinia、IndexedDB、Electron 桌面端 |
 | 语义层 | LLM 意图解析、规则引擎兜底、模糊事件匹配、出行领域编排 |
 | 业务服务层 | FastAPI、日程 CRUD、冲突检测、SSE、12306 / 天气 / 地铁 / 高德导航 |
@@ -131,7 +131,7 @@ npm run dev
 ```bash
 cd frontend
 npm install
-# 开发模式运行（需先启动后端 8000 端口）
+# 开发模式运行（Electron 会尝试自动拉起后端；也可先按上面的方式手动启动 8000 端口）
 npm run electron
 # 打包 Windows 安装包
 npm run dist:win
@@ -193,6 +193,19 @@ frontend/            Vue 3 前端（components / composables / stores / config�
 docker-compose.yml   Docker 部署
 Dockerfile           多阶段构建（前端产物 + 后端）
 ```
+
+## 文档地图
+
+| 文档 | 用途 |
+| --- | --- |
+| `README.md` / `README.en.md` | 中英文项目说明、功能、快捷键、启动与配置（**当前权威说明**） |
+| `项目解说文稿.md` | 答辩解说、整体架构、演示路线与踩坑经验 |
+| `frontend/src/components/ProjectIntro.vue` | 应用内「作品介绍」页，含实时统计与完整快捷键/语音指令表 |
+| `实现文档_本地优先架构改造.md` | IndexedDB 本地优先改造记录（主体仍适用，后续补充了 Agent 回写与多窗口同步） |
+| `压力测试清单_可执行.md` | 本地优先/提醒链路的回归测试参考（历史清单） |
+| `Day1`~`Day5`、`声行_Day3实现文档.md`、`声行工具改进方案.md`、`Day5_§十二_出行贯通链路.md` | 各阶段设计与实现留档，**不是当前操作手册**；与源码/README 不一致时以源码和 README 为准 |
+| `扩展方向.md` | 多人协作、分享与投票等未来规划，**非当前已上线功能** |
+| `debug-active-session-not-restored.md` | 单次问题的历史排障记录 |
 
 ## 说明
 
