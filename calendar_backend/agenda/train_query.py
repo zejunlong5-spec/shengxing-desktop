@@ -520,7 +520,14 @@ def _train_matches_filters(t: Dict[str, Any], train_type: str = "",
         elif "动车" in kind:
             if not number.startswith("D"):
                 return False
-        elif any(k in kind for k in ("普速", "火车", "卧铺", "直达", "特快")):
+        elif (
+            any(k in kind for k in (
+                "普速", "普通列车", "普快", "快速", "卧铺", "直达",
+                "特快", "绿皮", "慢车",
+            ))
+            or re.search(r"(?<![A-Z0-9])[KTZ](?:\d+)?(?![A-Z])", kind, re.I)
+        ):
+            # “火车/列车/车次”是泛称，不代表普速；只有明确普速语义才排除 G/C/D。
             if number.startswith(("G", "C", "D")):
                 return False
 
