@@ -119,6 +119,8 @@ npm.cmd run build
 
 以退出码 0 和 `✓ built` 为准；`Some chunks are larger than 500 kB`、第三方 PURE 注释和 Node 内置模块 externalized 等提示可能是既有警告，不是失败。
 
+PowerShell 5 会把原生命令写入 stderr 的内容包装成 `ErrorRecord`。在 `$ErrorActionPreference='Stop'` 下，直接写 `npm.cmd run build 2>&1` 可能让 Vite 的警告提前终止脚本，即使构建最终会成功。脚本的 `Invoke-NativeQuietly` 已临时改用 `Continue`、输出错误文本，并以真实的 `$LASTEXITCODE` 判断成败；手动执行或改造脚本时不要回退成“见到 stderr 就失败”的判断。
+
 ### 3. 干净停止旧实例
 
 优先使用脚本，它只停止可执行文件路径等于本项目 `frontend/node_modules/electron/dist/electron.exe` 的开发 Electron 进程，或 watchdog state 中已核验的打包版主进程，而不是所有 Electron 应用。`-NoRestart` 不会触碰 watchdog 或正在运行的应用。

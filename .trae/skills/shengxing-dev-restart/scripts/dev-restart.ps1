@@ -23,9 +23,29 @@ function Write-Step([string]$Message) {
     Write-Host "==> $Message" -ForegroundColor Cyan
 }
 
-function Assert-LastExit([string]$What) {
-    if ($LASTEXITCODE -ne 0) {
-        throw "$What failed with exit code $LASTEXITCODE"
+function Invoke-NativeQuietly {
+    # PowerShell 5 turns native stderr output into ErrorRecord objects. Under
+    # ErrorActionPreference=Stop, Vite/Python warnings can terminate the script
+    # even when the process exits 0. Temporarily use Continue and rely on the
+    # real process exit code instead.
+    param(
+        [Parameter(Mandatory = $true)][scriptblock]$Command,
+        [Parameter(Mandatory = $true)][string]$What
+    )
+    $previous = $ErrorActionPreference
+    $global:LASTEXITCODE = $null
+    try {
+        $ErrorActionPreference = 'Continue'
+        & $Command 2>&1 | ForEach-Object {
+            if ($_ -is [System.Management.Automation.ErrorRecord]) { Write-Host $_.Exception.Message }
+            else { Write-Host $_ }
+        }
+        $code = $LASTEXITCODE
+    } finally {
+        $ErrorActionPreference = $previous
+    }
+    if ($null -eq $code -or $code -ne 0) {
+        throw "$What failed with exit code $code"
     }
 }
 
@@ -145,8 +165,9 @@ try {
             Write-Step 'Checking backend Python syntax (excluding .venv)'
             Push-Location $backend
             try {
-                & $python -m compileall -q -x '[\\/]\.venv' .
-                Assert-LastExit 'Python compileall'
+                Invoke-NativeQuietly -What 'Python compileall' -Command {
+                    & $python -m compileall -q -x '[\\/]\.venv' .
+                }
             } finally {
                 Pop-Location
             }
@@ -157,8 +178,9 @@ try {
         Write-Step 'Building frontend with Vite'
         Push-Location $frontend
         try {
-            & npm.cmd run build
-            Assert-LastExit 'Frontend build'
+            Invoke-NativeQuietly -What 'Frontend build' -Command {
+                & npm.cmd run build
+            }
         } finally {
             Pop-Location
         }
