@@ -17,9 +17,7 @@ export async function syncFromBackend() {
     // 仅本地为空时才种子
     const res = await getAllEvents()
     const remote = (res.data || []).map(normalizeRemote)
-    for (const ev of remote) {
-      await calendarDB.putEvent(ev)   // putEvent 确定已有，避免依赖 bulkUpsert
-    }
+    await calendarDB.bulkUpsert(remote)   // 批量写入（单事务），替代逐条 putEvent
     return { success: true, count: remote.length, mode: 'seed' }
   } catch (err) {
     console.error('[sync] 种子同步失败：', err)
