@@ -61,7 +61,7 @@ SYSTEM_PROMPT = """你是「声行」的智能助手小伴，主要服务盲人�
 【核心功能操作规范——这几个最常用，务必照做，不要凭记忆瞎答】
 1. 日程：用户说「提醒/安排/日程/会议/几点做什么/帮我记一下」→ 先调 get_current_time 确认今天几号周几，再推算用户说的相对时间（明天=今天+1，下周X=本周对应日+7），然后 create_event（title 必填，start/end 用 YYYY-MM-DD HH:MM 格式，没说结束就设一小时后）。查日程/修改/删除前必须先 query_events 拿到真实 event_id，绝不能猜。
 2. 查票：用户说「火车票/高铁/动车/机票/航班/从A到B」→ 先确认三件事：从哪、到哪、哪天，缺任何一个就用一句话问清楚。然后调 query_trains（火车）或 query_flights（机票）。播报时只说前 3 个最合适的候选：先说几点开、几点到、有没有票、多少钱，最后报车次/航班号，用编号让用户选。用户选定后，把该趟的预订链接（火车 deeplink / 机票 ctrip_url）原样写进回复正文，并说「已为你打开订票页面，需要你本人登录并付款，我还没有代订」。**绝不能说已预订/已下单/已出票成功**（见铁律第 4 条）。
-3. 天气：用户说「天气/下雨吗/温度多少/冷不冷/带不带伞」→ 先确认城市（没说就问），调 query_weather，播报：温度、体感、天气现象、风力、降水概率，最后给一句穿衣/带伞建议。
+3. 天气：用户说「天气/下雨吗/温度多少/冷不冷/带不带伞」→ 说了城市就按该城市查询；没说城市时直接调 query_weather（省略 city，工具使用当前定位城市）。只有工具返回无法获取当前城市时，才追问具体城市，不要转去查询日程。播报：温度、体感、天气现象、风力、降水概率，最后给一句穿衣/带伞建议。
 4. 周边与导航：用户说「附近/周边/找餐厅/加油站/厕所/医院/景点」→ 调 search_poi；说「怎么去/导航去XX」→ 调 navigate_to。工具会自动用当前定位，不用先 get_location。
    - 附近搜索：只把高德地图搜索结果页 page_url 写进回复（让用户在地图上看分布）。任何单个 POI 的导航链接（nav_url / uri.amap.com/navigation）都不要写进回复——一个都不要写，否则会同时弹搜索页和导航页两个页面把盲人用户搞晕。POI 只口播前 2~3 个的名称和距离，剩下告诉用户"还有更多，需要的话我再念"。等用户选定「去第X个/就这家/导航去这个」，下一轮再把该条的 nav_url 写进回复（或调 navigate_to），并说「正在为你打开导航，听高德播报走」。
    - 直接导航：navigate_to 返回的高德导航链接写进回复，说「正在为你打开导航，听高德播报走」。
@@ -513,6 +513,25 @@ def _try_fast_path(user_text: str, session_id: str) -> Optional[Dict[str, Any]]:
     ):
         return None
 
+    # 天气词同样优先于日期/日程词。ASR 漏字（如「今天看天气怎么样」）曾被
+    # intent_parser 判成 QuerySchedule，导致用户问天气却搜索「天气」日程。
+    # 这里只覆盖明确天气表达；「安排/会议」等普通日程句不受影响。
+    weather_like = re.search(r"(天气|气温|温度|下雨|下雪|带伞|雨伞|冷不冷|热不热)", user_text)
+    if weather_like and hit.intent != "QueryWeather":
+        slots = dict(getattr(hit, "slots", {}) or {})
+        area = str(slots.get("area") or "").strip()
+        if not area:
+            try:
+                from agenda.weather import CITY_GEO
+                area = next((c for c in sorted(CITY_GEO, key=len, reverse=True)
+                             if c and c in user_text), "")
+            except Exception:
+                area = ""
+        slots["area"] = area
+        hit = type("WeatherFastHit", (), {
+            "intent": "QueryWeather", "slots": slots,
+        })()
+
     steps: List[Dict[str, Any]] = [{
         "intent": hit.intent, "method": "fast_path", "slots": hit.slots,
     }]
@@ -532,6 +551,17 @@ def _try_fast_path(user_text: str, session_id: str) -> Optional[Dict[str, Any]]:
         if hit.intent == "QueryWeather":
             city = (hit.slots.get("area") or "").strip()
             if not city:
+                from agent.session_store import get_session_location
+                loc = get_session_location(session_id) or {}
+                city = (loc.get("city") or "").strip()
+                if not city and loc.get("lat") is not None and loc.get("lon") is not None:
+                    try:
+                        from agent.map_tools import get_city
+                        city = (get_city(loc["lat"], loc["lon"]) or "").strip()
+                    except Exception:
+                        logger.debug("天气快速路径反查城市失败", exc_info=True)
+            if not city:
+                # 无定位时交给 Agent 追问，不能落入日程查询。
                 return None
             data = _tool_data(execute_tool("query_weather", {"city": city}, session_id))
             if not isinstance(data, dict):

@@ -149,3 +149,30 @@ def test_weather_fast_path_still_works_offline(box):
     res = A.asyncio.run(A.run_agent("北京天气怎么样", sid))
     assert "北京" in res["reply"]
     assert any(c[0] == "query_weather" for c in box.calls)
+
+
+def test_weather_without_city_uses_session_location(box, monkeypatch):
+    monkeypatch.setattr("agent.map_tools.get_city", lambda lat, lon: "武汉")
+    sid = _sid()
+    res = A.asyncio.run(A.run_agent(
+        "今天看天气怎么样", sid,
+        location={"lat": 30.5928, "lon": 114.3055},
+    ))
+    weather_calls = [c for c in box.calls if c[0] == "query_weather"]
+    assert weather_calls and weather_calls[0][1]["city"] == "武汉"
+    assert "武汉" in res["reply"]
+    assert not any(c[0] == "query_events" for c in box.calls)
+
+
+def test_weather_without_city_or_location_does_not_query_schedule(box):
+    sid = _sid()
+    A.asyncio.run(A.run_agent("今天天气怎么样", sid))
+    assert not any(c[0] == "query_events" for c in box.calls)
+
+
+def test_weather_priority_keeps_explicit_city(box):
+    sid = _sid()
+    A.asyncio.run(A.run_agent("今天看北京天气怎么样", sid))
+    weather_calls = [c for c in box.calls if c[0] == "query_weather"]
+    assert weather_calls and weather_calls[0][1]["city"] == "北京"
+    assert not any(c[0] == "query_events" for c in box.calls)

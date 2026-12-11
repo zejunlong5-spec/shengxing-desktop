@@ -431,10 +431,22 @@ def _weather_cn_page_url(city: str) -> str:
 
 
 # ── 天气：Open-Meteo 实时数据（免 key，真实）─────────────────────────
-def _query_weather(args: Dict) -> str:
+def _query_weather(args: Dict, session_id: str = "") -> str:
     city = (args.get("city") or "").strip()
+    if not city and session_id:
+        # 用户只说「今天天气怎么样」时默认查当前城市；没有定位才让 Agent 追问。
+        # 不用全国热词或 IP 猜测城市，避免把异地查询悄悄改写成当前城市。
+        from agent.session_store import get_session_location
+        loc = get_session_location(session_id) or {}
+        city = (loc.get("city") or "").strip()
+        if not city and loc.get("lat") is not None and loc.get("lon") is not None:
+            try:
+                from agent.map_tools import get_city
+                city = (get_city(loc["lat"], loc["lon"]) or "").strip()
+            except Exception:
+                logger.debug("天气查询反查当前城市失败", exc_info=True)
     if not city:
-        return _err("查天气需要 city（城市名）")
+        return _err("查天气需要 city（城市名）；无法获取当前城市时请询问用户所在城市")
     # 城市 → 经纬度：先查内置表，再地理编码
     lat = lon = None
     try:
@@ -832,13 +844,13 @@ _SCHEMAS: List[Dict] = [
         "type": "function",
         "function": {
             "name": "query_weather",
-            "description": "查询某城市的实时天气（温度、体感、天气现象、湿度、风力、今日高低温、降水概率）。数据来自 Open-Meteo，真实实时。用户问「天气怎么样」「北京冷不冷」「下雨吗」时调用。",
+            "description": "查询某城市的实时天气（温度、体感、天气现象、湿度、风力、今日高低温、降水概率）。数据来自 Open-Meteo，真实实时。用户问「天气怎么样」「北京冷不冷」「下雨吗」时调用。未说城市时可省略 city，由工具使用当前定位城市。",
             "parameters": {
                 "type": "object",
                 "properties": {
-                    "city": {"type": "string", "description": "城市名，如「北京」「上海」。必填。"},
+                    "city": {"type": "string", "description": "城市名，如「北京」「上海」。用户明确说了城市时填写；未说时省略，使用当前定位城市。"},
                 },
-                "required": ["city"],
+                "required": [],
             },
         },
     },
