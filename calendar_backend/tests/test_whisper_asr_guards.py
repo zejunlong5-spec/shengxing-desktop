@@ -1,0 +1,213 @@
+"""whisper_asr 静音/幻觉防线单元测试（不加载真实模型、不访问网络）。"""
+import sys
+import types
+import wave
+
+import numpy as np
+import pytest
+
+import whisper_asr as wa
+
+SR = 16000
+
+
+def _wav_bytes(samples) -> bytes:
+    pcm = np.clip(np.asarray(samples), -1.0, 1.0)
+    pcm16 = (pcm * 32767).astype(np.int16)
+    import io
+    buf = io.BytesIO()
+    with wave.open(buf, "wb") as wf:
+        wf.setnchannels(1)
+        wf.setsampwidth(2)
+        wf.setframerate(SR)
+        wf.writeframes(pcm16.tobytes())
+    return buf.getvalue()
+
+
+def _tone(seconds=1.2, freq=220.0, amplitude=0.08):
+    t = np.arange(int(SR * seconds)) / SR
+    return amplitude * np.sin(2 * np.pi * freq * t)
+
+
+class _Seg:
+    def __init__(self, text, nsp=0.0, alp=-0.2):
+        self.text = text
+        self.no_speech_prob = nsp
+        self.avg_logprob = alp
+
+
+class _Info:
+    language_probability = 0.99
+
+
+class _FakeModel:
+    def __init__(self, segments):
+        self.segments = segments
+        self.calls = []
+
+    def transcribe(self, audio, **kwargs):
+        self.calls.append({"audio": audio, **kwargs})
+        return iter(self.segments), _Info()
+
+
+@pytest.fixture
+def fake_vad(monkeypatch):
+    """默认让 VAD 认为整段都是语音；具体用例可覆盖 timestamps。"""
+    calls = []
+
+    def _install(timestamps=None, error=None):
+        def fake_get(audio, sampling_rate=SR, **kwargs):
+            calls.append({"len": len(audio), "kwargs": kwargs})
+            if error:
+                raise error
+            if timestamps is not None:
+                return timestamps
+            return [{"start": 0, "end": len(audio)}]
+
+        fake_mod = types.ModuleType("faster_whisper.vad")
+        fake_mod.get_speech_timestamps = fake_get
+        monkeypatch.setitem(sys.modules, "faster_whisper.vad", fake_mod)
+        return calls
+
+    return _install
+
+
+def test_is_hallucination_thresholds():
+    assert wa._is_hallucination("明天开会", no_speech_prob=0.0, avg_logprob=-0.2) is False
+    # 高 nsp 直接拒绝（即使 avg_logprob 不低——这是线上假指令的实际特征）
+    assert wa._is_hallucination("明天下午十点去北京开会。", no_speech_prob=0.87, avg_logprob=-0.73) is True
+    # 可疑 nsp + 低 logprob 双重证据
+    assert wa._is_hallucination("谢谢观看", no_speech_prob=0.45, avg_logprob=-1.1) is True
+    # 只有 nsp 可疑但 logprob 不差：保留，避免误伤小声/口音
+    assert wa._is_hallucination("明天开会", no_speech_prob=0.45, avg_logprob=-0.4) is False
+    # 纯标点/符号
+    assert wa._is_hallucination("﹔﹔﹔﹔", no_speech_prob=0.0, avg_logprob=-0.1) is True
+    assert wa._is_hallucination("  。，！ ", no_speech_prob=0.0, avg_logprob=-0.1) is True
+    assert wa._is_hallucination("", no_speech_prob=0.0, avg_logprob=-0.1) is True
+
+
+def test_long_no_speech_returns_empty_without_model(monkeypatch, fake_vad):
+    audio = _tone(3.0, amplitude=0.001)
+    fake_vad(timestamps=[])
+    monkeypatch.setattr(wa, "_get_model", lambda: pytest.fail("无人声时不应加载模型"))
+
+    result = wa.recognize_audio(_wav_bytes(audio))
+
+    assert result.text == ""
+    assert result.confidence == 0.0
+
+
+def test_short_audio_not_rejected_by_empty_vad(monkeypatch, fake_vad):
+    audio = _tone(0.5, amplitude=0.01)
+    fake_vad(timestamps=[])
+    model = _FakeModel([_Seg("开会", nsp=0.1, alp=-0.2)])
+    monkeypatch.setattr(wa, "_get_model", lambda: model)
+
+    result = wa.recognize_audio(_wav_bytes(audio))
+
+    assert result.text == "开会"
+    assert len(model.calls) == 1
+    # 短音频为保护其不被 VAD 误杀，跳过内置 VAD，直接送原音频
+    assert model.calls[0]["vad_filter"] is False
+
+
+def test_clear_speech_kept_and_confidence_from_kept(monkeypatch, fake_vad):
+    audio = _tone(2.0)
+    fake_vad(timestamps=[{"start": 0, "end": len(audio)}])
+    model = _FakeModel([
+        _Seg("提醒我明天", nsp=0.02, alp=-0.2),
+        _Seg("下午开会。", nsp=0.01, alp=-0.4),
+    ])
+    monkeypatch.setattr(wa, "_get_model", lambda: model)
+
+    result = wa.recognize_audio(_wav_bytes(audio))
+
+    assert result.text == "提醒我明天下午开会。"
+    assert result.raw_text == result.text
+    expected = float(np.exp((-0.2 + -0.4) / 2))
+    assert result.confidence == pytest.approx(expected, abs=1e-5)
+    # 模型外已裁剪，不再让 faster-whisper 重复跑 VAD
+    assert model.calls[0]["vad_filter"] is False
+    # 限制噪声死循环：单温度、最大 token 数
+    assert model.calls[0]["temperature"] == 0.0
+    assert model.calls[0]["max_new_tokens"] == 128
+
+
+def test_noise_fake_command_rejected(monkeypatch, fake_vad):
+    audio = _tone(3.0, amplitude=0.02)
+    fake_vad(timestamps=[{"start": 0, "end": len(audio)}])
+    model = _FakeModel([_Seg("明天下午十点去北京开会。", nsp=0.87, alp=-0.73)])
+    monkeypatch.setattr(wa, "_get_model", lambda: model)
+
+    result = wa.recognize_audio(_wav_bytes(audio))
+
+    assert result.text == ""
+    assert result.confidence == 0.0
+
+
+def test_mixed_segments_keep_only_valid(monkeypatch, fake_vad):
+    audio = _tone(3.0)
+    fake_vad(timestamps=[{"start": 0, "end": len(audio)}])
+    model = _FakeModel([
+        _Seg("明天下午", nsp=0.1, alp=-0.25),
+        _Seg("谢谢观看", nsp=0.7, alp=-0.8),
+        _Seg("三点开会", nsp=0.2, alp=-0.3),
+    ])
+    monkeypatch.setattr(wa, "_get_model", lambda: model)
+
+    result = wa.recognize_audio(_wav_bytes(audio))
+
+    assert result.text == "明天下午三点开会"
+    expected = float(np.exp((-0.25 + -0.3) / 2))
+    assert result.confidence == pytest.approx(expected, abs=1e-5)
+
+
+def test_vad_error_falls_back_to_original_audio(monkeypatch, fake_vad):
+    audio = _tone(2.0)
+    calls = fake_vad(error=RuntimeError("vad boom"))
+    model = _FakeModel([_Seg("今天天气", nsp=0.1, alp=-0.2)])
+    monkeypatch.setattr(wa, "_get_model", lambda: model)
+
+    result = wa.recognize_audio(_wav_bytes(audio))
+
+    assert result.text == "今天天气"
+    assert len(calls) == 1
+    # VAD 失败时必须送原始长度，并回退到 faster-whisper 内置 VAD
+    assert len(model.calls[0]["audio"]) == pytest.approx(len(audio))
+    assert model.calls[0]["vad_filter"] is True
+
+
+def test_trim_does_not_chain_distant_noise_segments(monkeypatch, fake_vad):
+    audio = _tone(20.0)
+    # 5 个 0.4s 的疑似语音碎段，每隔 3s 出现一次；不能把中间噪声一并保留
+    timestamps = [
+        {"start": int(SR * t), "end": int(SR * (t + 0.4))}
+        for t in (1, 5, 9, 13, 17)
+    ]
+    fake_vad(timestamps=timestamps)
+    model = _FakeModel([_Seg("", nsp=0.9, alp=-0.7)])
+    monkeypatch.setattr(wa, "_get_model", lambda: model)
+
+    wa.recognize_audio(_wav_bytes(audio))
+
+    sent = model.calls[0]["audio"]
+    expected = 5 * int(SR * 0.4) + 4 * int(SR * 0.25)
+    assert len(sent) == expected
+    assert len(sent) < SR * 6
+
+
+def test_trim_removes_head_tail_and_inserts_gap(monkeypatch, fake_vad):
+    audio = _tone(5.0)
+    fake_vad(timestamps=[
+        {"start": SR, "end": 2 * SR},
+        {"start": 4 * SR, "end": 5 * SR},
+    ])
+    model = _FakeModel([_Seg("开会", nsp=0.1, alp=-0.2)])
+    monkeypatch.setattr(wa, "_get_model", lambda: model)
+
+    wa.recognize_audio(_wav_bytes(audio))
+
+    sent = model.calls[0]["audio"]
+    # 两段各 ~1s（含 pad 由 fake 给定），中间插入 0.25s 间隔
+    expected = SR + int(SR * 0.25) + SR
+    assert len(sent) == expected
