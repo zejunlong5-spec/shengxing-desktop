@@ -196,6 +196,69 @@ def test_trim_does_not_chain_distant_noise_segments(monkeypatch, fake_vad):
     assert len(sent) < SR * 6
 
 
+_OLD_PROMPT = "提醒我明天上午十点去北京开会。今天北京天气怎么样？"
+
+
+def test_longest_common_substring_basic():
+    assert wa._longest_common_substring("", "abc") == 0
+    assert wa._longest_common_substring("abc", "") == 0
+    assert wa._longest_common_substring("abcde", "xabcdy") == 4
+    # seg5 复述与旧 prompt 共享连续「十点去北京开会」级别的长片段（≥7 字）
+    assert wa._longest_common_substring("明天下午十点去北京开会", "提醒我明天上午十点去北京开会") >= 7
+
+
+def test_is_prompt_echo_requires_suspicious_nsp():
+    # 模型自信（nsp 低）：即便逐字照抄 prompt 也放行——真实指令可能恰好同词句
+    assert wa._is_prompt_echo("提醒我明天上午十点去北京开会", _OLD_PROMPT, no_speech_prob=0.1) is False
+    # nsp 可疑 + 共享 ≥6 字连续片段：判为复述
+    assert wa._is_prompt_echo("明天下午十点去北京开会", _OLD_PROMPT, no_speech_prob=0.45) is True
+    # nsp 可疑但只共享短词（<6 字，如「北京」）：不拦
+    assert wa._is_prompt_echo("北京天气", _OLD_PROMPT, no_speech_prob=0.5) is False
+    # 空文本/空 prompt
+    assert wa._is_prompt_echo("", _OLD_PROMPT, no_speech_prob=0.5) is False
+    assert wa._is_prompt_echo("你好", "", no_speech_prob=0.5) is False
+
+
+def test_prompt_echo_segment_rejected_end_to_end(monkeypatch, fake_vad):
+    """复现 PT10 噪声 seg5：听不清时模型复述旧 prompt，绕过幻觉过滤生成假日程。"""
+    audio = _tone(3.0, amplitude=0.02)
+    fake_vad(timestamps=[{"start": 0, "end": len(audio)}])
+    # 用旧 buggy prompt 种子；输出是其改写版，nsp=0.45 可疑但 alp=-0.4 不够低，
+    # 旧逻辑会保留 → 生成「明天下午十点去北京开会」假日程。
+    monkeypatch.setattr(wa, "WHISPER_INITIAL_PROMPT", _OLD_PROMPT)
+    model = _FakeModel([_Seg("明天下午十点去北京开会。", nsp=0.45, alp=-0.4)])
+    monkeypatch.setattr(wa, "_get_model", lambda: model)
+
+    result = wa.recognize_audio(_wav_bytes(audio))
+
+    assert result.text == ""
+    assert result.confidence == 0.0
+
+
+def test_real_command_not_blocked_by_echo_guard(monkeypatch, fake_vad):
+    """模型自信时，即使用词与 prompt 重叠也放行，不误伤真实指令。"""
+    audio = _tone(2.0)
+    fake_vad(timestamps=[{"start": 0, "end": len(audio)}])
+    monkeypatch.setattr(wa, "WHISPER_INITIAL_PROMPT", _OLD_PROMPT)
+    # nsp=0.1 自信，文本虽与 prompt 共享长片段，但应保留
+    model = _FakeModel([_Seg("提醒我明天上午十点去北京开会。", nsp=0.1, alp=-0.3)])
+    monkeypatch.setattr(wa, "_get_model", lambda: model)
+
+    result = wa.recognize_audio(_wav_bytes(audio))
+
+    assert result.text == "提醒我明天上午十点去北京开会。"
+    assert result.confidence > 0.0
+
+
+def test_default_prompt_has_no_executable_instruction():
+    """默认 prompt 必须是中性引导，不能是可被照抄执行的完整指令。"""
+    p = wa._DEFAULT_INITIAL_PROMPT
+    assert "去北京开会" not in p
+    assert "提醒我明天" not in p
+    # 仍保留领域词与标点引导
+    assert any(w in p for w in ("日程", "天气", "导航"))
+
+
 def test_trim_removes_head_tail_and_inserts_gap(monkeypatch, fake_vad):
     audio = _tone(5.0)
     fake_vad(timestamps=[

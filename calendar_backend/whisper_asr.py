@@ -37,8 +37,12 @@ _DEFAULT_HOTWORDS = (
     "提醒 日程 会议 闹钟 明天 今天 后天 早上 下午 晚上 上午 中午 "
     "火车 高铁 机票 航班 订票 导航 天气"
 )
-# 解码前缀提示：种子一段领域风格文本，引导用词与标点（如「北京」不写成「武汉」）。
-_DEFAULT_INITIAL_PROMPT = "提醒我明天上午十点去北京开会。今天北京天气怎么样？"
+# 解码前缀提示：只给领域风格与标点引导，不给具体可执行指令。
+# 之前的「提醒我明天上午十点去北京开会。今天北京天气怎么样？」是条完整指令，
+# 当音频听不清时模型会照抄/改写它，生成假日程（实测 PT10 噪声 seg5 被听成
+# 「明天下午十点去北京开会。」并绕过幻觉过滤）。中性化后仍保留领域词偏置，
+# 城市等专名的抗误听由 hotwords 负责，不再用指令句做种子。
+_DEFAULT_INITIAL_PROMPT = "中文语音指令，涉及日程、提醒、天气、导航、出行、查询。"
 
 _MODEL = None
 _LOAD_LOCK = threading.Lock()
@@ -58,6 +62,10 @@ _VAD_MIN_AUDIO_S = float(os.getenv("WHISPER_VAD_MIN_AUDIO_S", "0.8"))
 _NSP_REJECT = float(os.getenv("WHISPER_NSP_REJECT", "0.6"))
 _NSP_SUSPECT = float(os.getenv("WHISPER_NSP_SUSPECT", "0.35"))
 _ALP_LOW = float(os.getenv("WHISPER_ALP_LOW", "-0.9"))
+# 听不清时模型会复述/改写 initial_prompt。仅在「模型对语音不自信」（nsp 可疑）
+# 且输出与 prompt 共享连续 ≥ 该长度的片段时才拒绝，避免误伤真实指令
+# （如用户真的说到 prompt 里的领域词，nsp 低时不拦）。
+_PROMPT_ECHO_MIN_CHARS = int(os.getenv("WHISPER_PROMPT_ECHO_MIN", "6"))
 # 噪声会让模型重复标点并触发 5 档温度重试（实测 0.9s 音频可耗 ~180s）。
 # 指令场景固定 temperature=0，不重试；并限制单次生成 token，封死病态循环。
 _TEMPERATURE = float(os.getenv("WHISPER_TEMPERATURE", "0"))
@@ -162,6 +170,45 @@ def _is_hallucination(text: str, no_speech_prob: float, avg_logprob: float) -> b
     return False
 
 
+def _longest_common_substring(a: str, b: str) -> int:
+    """两字符串最长公共子串长度（按字符）。用于检测输出是否复述了 prompt。"""
+    if not a or not b:
+        return 0
+    if len(a) < len(b):
+        a, b = b, a
+    prev = [0] * (len(b) + 1)
+    best = 0
+    for i in range(1, len(a) + 1):
+        cur = [0] * (len(b) + 1)
+        for j in range(1, len(b) + 1):
+            if a[i - 1] == b[j - 1]:
+                cur[j] = prev[j - 1] + 1
+                if cur[j] > best:
+                    best = cur[j]
+        prev = cur
+    return best
+
+
+def _is_prompt_echo(text: str, prompt: str, no_speech_prob: float) -> bool:
+    """检测「听不清时模型照抄/改写 initial_prompt」的复述幻觉。
+
+    双重证据才拒绝，避免误伤真实指令：
+    - nsp 必须可疑（模型自己都不太确定这是语音）；模型自信时不拦，
+      即使用户真的说到了 prompt 里的领域词也放行；
+    - 输出与 prompt 在去掉标点/空白后，存在连续 ≥ _PROMPT_ECHO_MIN_CHARS
+      个字符的公共片段（单字/两字词如「北京」不构成触发）。
+    """
+    if not text or not prompt:
+        return False
+    if float(no_speech_prob or 0.0) < _NSP_SUSPECT:
+        return False
+    norm_text = _PUNCT_RE.sub("", text)
+    norm_prompt = _PUNCT_RE.sub("", prompt)
+    if not norm_text or not norm_prompt:
+        return False
+    return _longest_common_substring(norm_text, norm_prompt) >= _PROMPT_ECHO_MIN_CHARS
+
+
 def _resolve_model_ref() -> str:
     """选最优可用的本地模型：medium（更准）优先，其次配置的 small。
 
@@ -254,6 +301,8 @@ def recognize_audio(audio_bytes: bytes) -> AsrResult:
     segs = list(segs)   # 物化生成器，既要取文本也要取 avg_logprob/no_speech_prob
 
     # 防线 2：逐段丢弃高 no_speech_prob / 纯标点的幻觉。
+    # 防线 3：模型不自信（nsp 可疑）且复述 initial_prompt 的片段一并丢弃，
+    # 防止听不清时照抄提示词生成假日程（实测 PT10 噪声会复述「明天去北京开会」）。
     kept = []
     rejected = []
     for s in segs:
@@ -261,7 +310,9 @@ def recognize_audio(audio_bytes: bytes) -> AsrResult:
         nsp = float(getattr(s, "no_speech_prob", 0.0) or 0.0)
         alp = float(getattr(s, "avg_logprob", 0.0) or 0.0)
         if _is_hallucination(seg_text, nsp, alp):
-            rejected.append((seg_text, round(nsp, 2), round(alp, 2)))
+            rejected.append((seg_text, round(nsp, 2), round(alp, 2), "hallucination"))
+        elif _is_prompt_echo(seg_text, initial_prompt, nsp):
+            rejected.append((seg_text, round(nsp, 2), round(alp, 2), "prompt_echo"))
         else:
             kept.append(s)
 
