@@ -69,10 +69,23 @@ _PROMPT_ECHO_MIN_CHARS = int(os.getenv("WHISPER_PROMPT_ECHO_MIN", "6"))
 # 噪声会让模型重复标点并触发 5 档温度重试（实测 0.9s 音频可耗 ~180s）。
 # 指令场景固定 temperature=0，不重试；并限制单次生成 token，封死病态循环。
 _TEMPERATURE = float(os.getenv("WHISPER_TEMPERATURE", "0"))
+# 128 是绝对上限；短音频再按时长收紧。实测正常中文指令约 3–6 token/s，
+# 用 10 token/s + 12 token 余量、下限 24，既不会截断正常指令，
+# 也能把 1s 左右噪声的病态输出限制在 24 token（原来可生成 128 token）。
 _MAX_NEW_TOKENS = int(os.getenv("WHISPER_MAX_NEW_TOKENS", "128")) or None
+_TOKENS_PER_AUDIO_SEC = float(os.getenv("WHISPER_TOKENS_PER_SEC", "10"))
+_MIN_NEW_TOKENS = int(os.getenv("WHISPER_MIN_NEW_TOKENS", "24"))
 _SAMPLE_RATE = 16000
 # 只剩标点/空白/重复语气词的结果视为无有效指令。
 _PUNCT_RE = re.compile(r"[\s\W_]+", re.UNICODE)
+
+
+def _decode_token_limit(audio_s: float):
+    """按送入模型的音频时长限制单段生成 token 数；配置为 0 时不限制。"""
+    if _MAX_NEW_TOKENS is None:
+        return None
+    wanted = int(audio_s * _TOKENS_PER_AUDIO_SEC) + 12
+    return max(1, min(_MAX_NEW_TOKENS, max(_MIN_NEW_TOKENS, wanted)))
 
 
 def _pcm_stats(audio: np.ndarray) -> dict:
@@ -291,7 +304,7 @@ def recognize_audio(audio_bytes: bytes) -> AsrResult:
         language=WHISPER_LANGUAGE,
         beam_size=5,
         temperature=_TEMPERATURE,
-        max_new_tokens=_MAX_NEW_TOKENS,
+        max_new_tokens=_decode_token_limit(audio.size / _SAMPLE_RATE),
         # 预检成功时已在模型外裁剪，避免重复 VAD；预检未运行/异常时保留内置 VAD。
         vad_filter=vad_detected is None,
         condition_on_previous_text=False, # 短句不串台、减少幻觉

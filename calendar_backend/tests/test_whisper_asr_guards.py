@@ -128,9 +128,22 @@ def test_clear_speech_kept_and_confidence_from_kept(monkeypatch, fake_vad):
     assert result.confidence == pytest.approx(expected, abs=1e-5)
     # 模型外已裁剪，不再让 faster-whisper 重复跑 VAD
     assert model.calls[0]["vad_filter"] is False
-    # 限制噪声死循环：单温度、最大 token 数
+    # 限制噪声死循环：单温度；2s 音频的动态上限为 2*10+12=32
     assert model.calls[0]["temperature"] == 0.0
-    assert model.calls[0]["max_new_tokens"] == 128
+    assert model.calls[0]["max_new_tokens"] == 32
+
+
+def test_dynamic_decode_token_limit():
+    assert wa._decode_token_limit(0.5) == 24   # 下限，保护极短指令
+    assert wa._decode_token_limit(1.3) == 25   # 噪声无法再生成 128 个 token
+    assert wa._decode_token_limit(5.0) == 62   # 正常 5s 指令实测仅 17–23 token
+    assert wa._decode_token_limit(30.0) == 128  # 绝对上限
+    old = wa._MAX_NEW_TOKENS
+    try:
+        wa._MAX_NEW_TOKENS = None
+        assert wa._decode_token_limit(5.0) is None
+    finally:
+        wa._MAX_NEW_TOKENS = old
 
 
 def test_noise_fake_command_rejected(monkeypatch, fake_vad):
