@@ -112,7 +112,8 @@ export const recognizeVoice = (audioBlob) => {
   const form = new FormData()
   form.append('file', audioBlob, 'recording.wav')
   return http.post('/voice/recognize', form, {
-    timeout: 30000,
+    // 本地 medium 首次加载/异常短指令的原音频复核可能较慢；超时后录音器会复位。
+    timeout: 45000,
   })
 }
 

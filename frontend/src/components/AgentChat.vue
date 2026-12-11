@@ -192,7 +192,8 @@
           />
           <el-button
             :type="recording ? 'danger' : 'primary'"
-            :loading="voiceBusy"
+            :loading="voiceBusy && !recording"
+            :disabled="loading"
             circle
             @click="toggleMic"
             :title="recording ? '停止录音' : '按住/点击说话'"
@@ -333,9 +334,7 @@ function _autoContinueAfterSpeak() {
   setTimeout(() => {
     if (!props.autoRecord || !props.modelValue) return
     if (loading.value || voiceBusy.value || recording.value) return
-    recording.value = true
-    voiceBusy.value = true
-    startRecording()
+    beginVoiceRecording()
   }, 450)
 }
 
@@ -357,6 +356,20 @@ function speakIfChatCurrent(gen, text, onEnd) {
 }
 const recording = ref(false)
 const voiceBusy = ref(false)
+// MediaRecorder.onstop 后会立刻进入 processing；不能仍显示可点击的停止键，
+// 否则第二次 stopRecording 可能与 VAD 的 onResult 消费同一条结果。
+watch(() => calendarStore.voiceState, (state) => {
+  if (state === 'recording') {
+    recording.value = true
+    voiceBusy.value = true
+  } else if (state === 'processing') {
+    recording.value = false
+    voiceBusy.value = true
+  } else if (state === 'idle') {
+    recording.value = false
+    voiceBusy.value = false
+  }
+})
 const listRef = ref(null)
 const llmInfo = ref({ current: '', model: '', available: [] })
 const llmSwitching = ref(false)
@@ -675,13 +688,38 @@ function sendText() {
 
 // 统一处理识别结果：手动停止（Promise）和 VAD 自动停止（onResult 回调）都走这里，
 // 避免两套逻辑导致状态不一致、二次录音无反应。
-function handleVoiceResult(data) {
+async function handleVoiceResult(data) {
   recording.value = false
-  voiceBusy.value = true
   const text = data && data.text ? data.text.trim() : ''
-  if (text) {
-    send(text)   // send 的 finally 会收尾：voiceBusy=false + finishRecording
-  } else {
+  if (!text) {
+    voiceBusy.value = false
+    finishRecording()
+    return
+  }
+  voiceBusy.value = true
+  try {
+    // send 的提前返回（本地模式命令、屏幕阅读等）不一定经过它自己的 finally，
+    // 因此语音这一轮的状态必须由调用方在 await 结束后统一收尾。
+    await send(text)
+  } finally {
+    voiceBusy.value = false
+    finishRecording()
+  }
+}
+
+async function beginVoiceRecording() {
+  recording.value = true
+  voiceBusy.value = true
+  try {
+    const started = await startRecording()
+    // 权限拒绝/启动失败时录音器已回到 idle；同步复位按钮，避免一直 loading。
+    if (!started && calendarStore.voiceState === 'idle') {
+      recording.value = false
+      voiceBusy.value = false
+    }
+  } catch (err) {
+    console.error('启动录音失败', err)
+    recording.value = false
     voiceBusy.value = false
     finishRecording()
   }
@@ -690,13 +728,20 @@ function handleVoiceResult(data) {
 async function toggleMic() {
   if (loading.value) return
   if (!recording.value) {
-    recording.value = true
-    voiceBusy.value = true
-    startRecording()
+    await beginVoiceRecording()
   } else {
-    // 手动停止：结果同样交给 handleVoiceResult 统一处理（保证与 VAD 路径一致）
-    const data = await stopRecording()
-    handleVoiceResult(data)
+    recording.value = false
+    voiceBusy.value = true
+    try {
+      // 手动停止：结果同样交给 handleVoiceResult 统一处理（保证与 VAD 路径一致）
+      const data = await stopRecording()
+      await handleVoiceResult(data)
+    } catch (err) {
+      console.error('停止录音失败', err)
+      recording.value = false
+      voiceBusy.value = false
+      finishRecording()
+    }
   }
 }
 
@@ -762,9 +807,7 @@ watch(() => props.modelValue, (open) => {
       if (loading.value || voiceBusy.value || recording.value) return
       // 有 initialMessage 待发时不抢（日程转对话走发送链路）
       if (props.initialMessage && props.initialMessage.trim()) return
-      recording.value = true
-      voiceBusy.value = true
-      startRecording()
+      beginVoiceRecording()
     }, 500)
   } else {
     // 使进行中的 AI/读屏/进度任务失效：结果仍写入会话，但不再自动出声或打开链接。

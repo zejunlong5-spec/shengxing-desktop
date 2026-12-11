@@ -1,6 +1,7 @@
 import { useCalendarStore } from '@/stores/calendar'
 import { recognizeVoice } from '@/api'
 import { ElMessage } from 'element-plus'
+import { getUserMediaWithPreferredMic } from '@/utils/micDevice'
 
 // ─── WAV 编码（浏览器端，无需 ffmpeg） ──────────────────────────
 
@@ -74,7 +75,8 @@ export function useRecorder(options = {}) {
   let chunks = []
   let recordingStream = null
   let maxDurationTimer = null
-  let _deferred = null
+  let _resolveCompletion = null
+  let _completion = null      // 本轮从 onstop 到识别结束的唯一 Promise
   // 音量监测：判断是否录到静音（麦克风没采到声 / 被占用）
   let _monitorCtx = null
   let _monitorRAF = null
@@ -83,6 +85,9 @@ export function useRecorder(options = {}) {
   let _vadState = 'waiting'   // waiting → speaking → stopped
   let _silenceStart = null    // 进入静音的时间戳
   let _manualStop = false     // true=手动停止走 Promise；false=VAD 自动停止走 onResult
+  let _generation = 0         // 使被取消/被新一轮录音取代的旧异步回调失效
+  let _starting = null        // getUserMedia 进行中的启动 Promise，防止重复点击抢麦
+  let _stopping = false       // 已请求停止；onstop 可能尚未触发，重复点击仍返回 _completion
   const MAX_DURATION = 15_000 // 15 秒，与 Day1 voice_validator 60s 上限留余量
   const SPEECH_THRESHOLD = 18 // 判定开口说话的音量峰值（开口检测要灵敏，用瞬时峰值）
   const SILENCE_DURATION = 1500 // 静音持续多久自动停止（毫秒）
@@ -176,127 +181,221 @@ export function useRecorder(options = {}) {
     if (!mediaRecorder || store.voiceState !== 'recording') return
     clearTimeout(maxDurationTimer)
     _manualStop = false
-    _deferred = null
-    try { mediaRecorder.stop() } catch { /* ignore */ }
+    _stopping = true
+    try { mediaRecorder.stop() } catch { /* onstop/重复停止兜底 */ }
   }
 
   async function startRecording() {
-    // 自愈：若上次卡在 processing/speaking（调用方未正确收尾），强制重置，避免二次录音无反应
+    // getUserMedia 可能等待用户授权数秒。期间必须保持 starting/recording 状态，
+    // 否则按钮看似可再次点击，实际上会并发打开多个麦克风。
+    if (_starting || _stopping || _completion) return null
     if (store.voiceState === 'processing' || store.voiceState === 'speaking') {
       store.setVoiceState('idle')
     }
-    if (store.voiceState !== 'idle') return
+    if (store.voiceState !== 'idle') return null
 
-    try {
-      recordingStream = await navigator.mediaDevices.getUserMedia({
-        audio: {
-          channelCount: 1,
-          sampleRate: 16000,
-          echoCancellation: true,
-          noiseSuppression: true,
-        },
-      })
-    } catch (err) {
-      if (err.name === 'NotAllowedError') {
-        ElMessage.warning('请允许麦克风权限后重试')
-      } else {
-        ElMessage.error('无法访问麦克风，请检查设备')
+    const generation = ++_generation
+    store.setVoiceState('recording')
+    const start = (async () => {
+      let stream
+      try {
+        stream = await getUserMediaWithPreferredMic({
+          audio: {
+            channelCount: 1,
+            sampleRate: 16000,
+            echoCancellation: true,
+            noiseSuppression: true,
+          },
+        })
+      } catch (err) {
+        if (generation === _generation) {
+          if (err?.name === 'NotAllowedError') {
+            ElMessage.warning('请允许麦克风权限后重试')
+          } else {
+            ElMessage.error('无法访问麦克风，请检查设备')
+          }
+          store.setVoiceState('idle')
+        }
+        return null
       }
-      return
-    }
-
-    chunks = []
-    _deferred = null
-    _vadState = 'waiting'
-    _silenceStart = null
-    _manualStop = false
-    _startVolumeMonitor(recordingStream)
-    mediaRecorder = new MediaRecorder(recordingStream, {
-      mimeType: getSupportedMimeType(),
-    })
-
-    mediaRecorder.ondataavailable = (e) => {
-      if (e.data.size > 0) chunks.push(e.data)
-    }
-
-    mediaRecorder.onstop = async () => {
-      releaseStream()
-      _stopVolumeMonitor()
-
-      const rawBlob = new Blob(chunks, { type: mediaRecorder.mimeType })
-
-      // 过滤过短录音（< 0.3 秒，与 Day1 voice_validator 一致）
-      if (rawBlob.size < 1000) {
-        store.setVoiceState('idle')
-        if (_deferred) { _deferred(null); _deferred = null }
-        return
+      // 用户在授权等待期间关闭了聊天/取消录音：立即释放迟到的麦克风流。
+      if (generation !== _generation) {
+        stream.getTracks().forEach((t) => t.stop())
+        return null
       }
 
-      // 静音检测：全程音量过低，多半是麦克风没采到声（被占用/系统静音/权限）
-      if (_maxVolume < 8) {
-        ElMessage.warning('没检测到声音，请检查麦克风是否被占用或系统静音')
-        store.setVoiceState('idle')
-        if (_deferred) { _deferred(null); _deferred = null }
-        return
+      recordingStream = stream
+      chunks = []
+      _stopping = false
+      _completion = new Promise((resolve) => { _resolveCompletion = resolve })
+      _vadState = 'waiting'
+      _silenceStart = null
+      _manualStop = false
+      _startVolumeMonitor(stream)
+      let recorder
+      try {
+        recorder = new MediaRecorder(stream, { mimeType: getSupportedMimeType() })
+      } catch (err) {
+        console.error('录音器启动失败', err)
+        ElMessage.error('录音器启动失败，请重试')
+        releaseStream()
+        _stopVolumeMonitor()
+        _resolveCompletion?.(null)
+        _completion = null
+        _resolveCompletion = null
+        _stopping = false
+        mediaRecorder = null
+        if (generation === _generation) store.setVoiceState('idle')
+        return null
+      }
+      mediaRecorder = recorder
+
+      recorder.ondataavailable = (e) => {
+        if (generation === _generation && e.data.size > 0) chunks.push(e.data)
       }
 
-      store.setVoiceState('processing')
+      recorder.onerror = (event) => {
+        console.error('录音器错误', event?.error || event)
+      }
+
+      recorder.onstop = () => {
+        // cancelRecording 已递增 generation 并释放资源；旧 onstop 不得再识别或改状态。
+        if (generation !== _generation) return
+        clearTimeout(maxDurationTimer)
+        releaseStream()
+        _stopVolumeMonitor()
+
+        const rawBlob = new Blob(chunks, { type: recorder.mimeType })
+        const manual = _manualStop
+        const complete = _resolveCompletion
+        const finish = (result) => {
+          _completion = null
+          _resolveCompletion = null
+          _stopping = false
+          complete?.(result)
+          return result
+        }
+        ;(async () => {
+          // 过滤过短录音（< 0.3 秒，与 Day1 voice_validator 一致）
+          if (rawBlob.size < 1000) {
+            store.setVoiceState('idle')
+            return finish(null)
+          }
+          // 静音检测：全程音量过低，多半是麦克风没采到声（被占用/系统静音/权限）
+          if (_maxVolume < 8) {
+            ElMessage.warning('没检测到声音，请检查麦克风是否被占用或系统静音')
+            store.setVoiceState('idle')
+            return finish(null)
+          }
+
+          store.setVoiceState('processing')
+          try {
+            // webm → WAV 转换（免 ffmpeg）
+            const wavBlob = await convertToWav(rawBlob)
+            const res = await recognizeVoice(wavBlob)
+            const result = res.data
+            if (generation !== _generation) return null
+            // 自动停句只回调一次；按钮/手动停止由 stopRecording 的 Promise 消费。
+            if (!manual && _onResult) _onResult(result)
+            return finish(result)
+          } catch (err) {
+            if (generation === _generation) {
+              console.error('语音识别失败', err)
+              ElMessage.error('语音识别出错，请重试')
+              store.setVoiceState('idle')
+            }
+            return finish(null)
+          }
+        })()
+      }
 
       try {
-        // webm → WAV 转换（免 ffmpeg）
-        const wavBlob = await convertToWav(rawBlob)
-        const res = await recognizeVoice(wavBlob)
-        const result = res.data
-        // 手动停止走 Promise；VAD 自动停止走 onResult 回调（二者互斥，不会重复处理）
-        if (!_manualStop && _onResult) {
-          _onResult(result)
-        }
-        if (_deferred) {
-          _deferred(result)
-          _deferred = null
-        }
+        recorder.start()
       } catch (err) {
-        console.error('语音识别失败', err)
-        ElMessage.error('语音识别出错，请重试')
+        console.error('录音启动失败', err)
+        ElMessage.error('无法开始录音，请重试')
+        releaseStream()
+        _stopVolumeMonitor()
+        _resolveCompletion?.(null)
+        _completion = null
+        _resolveCompletion = null
+        _stopping = false
+        mediaRecorder = null
         store.setVoiceState('idle')
-        if (_deferred) { _deferred(null); _deferred = null }
+        return null
       }
+
+      // 超时自动停止并识别，不能像旧实现那样直接丢弃已录的 15 秒音频。
+      maxDurationTimer = setTimeout(() => {
+        if (generation === _generation && store.voiceState === 'recording') {
+          ElMessage.info('录音已达最长时间（15秒），正在识别')
+          _manualStop = false
+          _vadState = 'stopped'
+          try { recorder.stop() } catch { /* onstop/重复停止兜底 */ }
+        }
+      }, MAX_DURATION)
+      return recorder
+    })()
+
+    _starting = start
+    try {
+      return await start
+    } finally {
+      if (_starting === start) _starting = null
     }
-
-    mediaRecorder.start()
-    store.setVoiceState('recording')
-
-    // 超时自动停止
-    maxDurationTimer = setTimeout(() => {
-      if (store.voiceState === 'recording') {
-        ElMessage.info('录音已达最长时间（15秒）')
-        cancelRecording()
-      }
-    }, MAX_DURATION)
   }
 
-  function stopRecording() {
-    return new Promise((resolve) => {
-      if (!mediaRecorder || store.voiceState !== 'recording') {
-        resolve(null)
-        return
-      }
-      clearTimeout(maxDurationTimer)
+  async function stopRecording() {
+    // 授权尚未完成时点击停止：取消本次启动并释放可能迟到的流。
+    if (_starting) {
+      cancelRecording()
+      await _starting.catch(() => null)
+      return null
+    }
+    if (_completion) {
+      // 即使 VAD 已先触发 stop，也改由本次调用方消费结果，避免重复发送。
       _manualStop = true
-      _deferred = resolve
-      mediaRecorder.stop()
-    })
+    }
+    if (!mediaRecorder || store.voiceState !== 'recording') {
+      return _completion || null
+    }
+
+    clearTimeout(maxDurationTimer)
+    _manualStop = true
+    _vadState = 'stopped'
+    _stopping = true
+    try {
+      if (mediaRecorder.state === 'recording') mediaRecorder.stop()
+    } catch (err) {
+      console.error('停止录音失败', err)
+      store.setVoiceState('idle')
+      _resolveCompletion?.(null)
+      _completion = null
+      _resolveCompletion = null
+      _stopping = false
+    }
+    return _completion
   }
 
   function cancelRecording() {
+    _generation += 1
     clearTimeout(maxDurationTimer)
-    _deferred = null
+    maxDurationTimer = null
+    _completion = null
+    _resolveCompletion = null
+    _stopping = false
     _vadState = 'stopped'
     _silenceStart = null
     _stopVolumeMonitor()
     if (mediaRecorder) {
-      mediaRecorder.onstop = () => {}
-      if (mediaRecorder.state === 'recording') mediaRecorder.stop()
+      const recorder = mediaRecorder
+      mediaRecorder = null
+      recorder.onstop = null
+      recorder.ondataavailable = null
+      recorder.onerror = null
+      if (recorder.state === 'recording') {
+        try { recorder.stop() } catch { /* already stopped */ }
+      }
     }
     releaseStream()
     chunks = []
