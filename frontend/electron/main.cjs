@@ -1153,14 +1153,27 @@ function startClipboardWatch() {
 ipcMain.handle('screen:capture', async () => {
   try {
     const primary = screen.getPrimaryDisplay()
-    const { width, height } = primary.workAreaSize || primary.size
+    // desktopCapturer 的 thumbnailSize 使用物理像素。高分屏若只传逻辑尺寸，
+    // 会把 150% 缩放下的文字主动缩小 1.5 倍，视觉模型更容易漏字/猜内容。
+    const scale = primary.scaleFactor || 1
+    const { width: logicalW, height: logicalH } = primary.size || primary.workAreaSize
+    const width = Math.round(logicalW * scale)
+    const height = Math.round(logicalH * scale)
     const sources = await desktopCapturer.getSources({
       types: ['screen'],
       thumbnailSize: { width, height },
     })
     if (!sources.length) throw new Error('没找到屏幕')
-    // 取主屏（sources[0]）；JPEG 质量 70 压缩，控制体积让后端好处理
-    return { ok: true, image: sources[0].thumbnail.toJPEG(70).toString('base64') }
+    const source = sources.find(s => String(s.display_id) === String(primary.id)) || sources[0]
+    const size = source.thumbnail.getSize()
+    diag(`screen:capture display=${primary.id} scale=${scale} requested=${width}x${height} actual=${size.width}x${size.height}`)
+    // JPEG 质量 80：保留足够文字边缘，体积仍远低于接口 8MB base64 上限。
+    return {
+      ok: true,
+      image: source.thumbnail.toJPEG(80).toString('base64'),
+      width: size.width,
+      height: size.height,
+    }
   } catch (e) {
     return { ok: false, error: String(e && e.message || e) }
   }
