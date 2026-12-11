@@ -40,6 +40,19 @@ class _Info:
     language_probability = 0.99
 
 
+class _SequenceModel:
+    """每次 transcribe 返回下一组分段，用于验证原音频复核。"""
+
+    def __init__(self, responses):
+        self.responses = list(responses)
+        self.calls = []
+
+    def transcribe(self, audio, **kwargs):
+        self.calls.append({"audio": audio, **kwargs})
+        segments = self.responses.pop(0) if len(self.responses) > 1 else self.responses[0]
+        return iter(segments), _Info()
+
+
 class _FakeModel:
     def __init__(self, segments):
         self.segments = segments
@@ -270,6 +283,58 @@ def test_default_prompt_has_no_executable_instruction():
     assert "提醒我明天" not in p
     # 仍保留领域词与标点引导
     assert any(w in p for w in ("日程", "天气", "导航"))
+
+
+def test_raw_audio_rescue_recovers_vad_clipped_command(monkeypatch, fake_vad):
+    audio = _tone(4.0)
+    fake_vad(timestamps=[{"start": SR, "end": 3 * SR}])
+    model = _SequenceModel([
+        [_Seg("﹐﹐﹐﹐", nsp=0.73, alp=-0.78)],
+        [_Seg("打开微信。", nsp=0.54, alp=-0.54)],
+    ])
+    monkeypatch.setattr(wa, "_get_model", lambda: model)
+
+    result = wa.recognize_audio(_wav_bytes(audio))
+
+    assert result.text == "打开微信。"
+    assert len(model.calls) == 2
+    assert len(model.calls[0]["audio"]) == 2 * SR
+    assert len(model.calls[1]["audio"]) == len(audio)
+    assert model.calls[1]["vad_filter"] is False
+
+
+def test_raw_audio_rescue_cannot_bypass_noise_guard(monkeypatch, fake_vad):
+    audio = _tone(4.0, amplitude=0.02)
+    fake_vad(timestamps=[{"start": SR, "end": 3 * SR}])
+    model = _SequenceModel([
+        [_Seg("订阅频道", nsp=0.8, alp=-0.4)],
+        [_Seg("明天下午十点去北京开会", nsp=0.87, alp=-0.73)],
+    ])
+    monkeypatch.setattr(wa, "_get_model", lambda: model)
+
+    result = wa.recognize_audio(_wav_bytes(audio))
+
+    assert result.text == ""
+    assert result.confidence == 0.0
+    assert len(model.calls) == 2
+
+
+def test_raw_audio_rescue_skipped_without_trim_or_for_long_audio(monkeypatch, fake_vad):
+    audio = _tone(4.0)
+    fake_vad(timestamps=[{"start": 0, "end": len(audio)}])
+    model = _SequenceModel([[_Seg("﹐﹐﹐", nsp=0.8, alp=-0.2)]])
+    monkeypatch.setattr(wa, "_get_model", lambda: model)
+
+    assert wa.recognize_audio(_wav_bytes(audio)).text == ""
+    assert len(model.calls) == 1
+
+    long_audio = _tone(12.0)
+    fake_vad(timestamps=[{"start": SR, "end": 9 * SR}])
+    long_model = _SequenceModel([[_Seg("﹐﹐﹐", nsp=0.8, alp=-0.2)]])
+    monkeypatch.setattr(wa, "_get_model", lambda: long_model)
+
+    assert wa.recognize_audio(_wav_bytes(long_audio)).text == ""
+    assert len(long_model.calls) == 1
 
 
 def test_trim_removes_head_tail_and_inserts_gap(monkeypatch, fake_vad):

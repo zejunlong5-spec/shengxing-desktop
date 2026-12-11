@@ -10,6 +10,7 @@
 import os
 import re
 import threading
+from typing import Optional
 
 import numpy as np
 from loguru import logger
@@ -75,6 +76,13 @@ _TEMPERATURE = float(os.getenv("WHISPER_TEMPERATURE", "0"))
 _MAX_NEW_TOKENS = int(os.getenv("WHISPER_MAX_NEW_TOKENS", "128")) or None
 _TOKENS_PER_AUDIO_SEC = float(os.getenv("WHISPER_TOKENS_PER_SEC", "10"))
 _MIN_NEW_TOKENS = int(os.getenv("WHISPER_MIN_NEW_TOKENS", "24"))
+# 外部 VAD 偶尔会把短指令的第一个字截掉，导致整句变成高 nsp 幻觉。
+# 首轮所有分段都被拒绝时，用未裁剪原音频复核一次；仍走完全相同的过滤规则。
+# 仅当 VAD 确实裁掉了至少 0.2s 音频时才重试，避免无意义地重复解码。
+_RAW_RESCUE_ENABLED = os.getenv("WHISPER_RAW_RESCUE", "1") == "1"
+_RAW_RESCUE_MIN_TRIMMED_S = float(os.getenv("WHISPER_RAW_RESCUE_MIN_TRIMMED", "0.2"))
+# 长音频完整复核会让识别耗时翻倍；短指令才是 VAD 截头的高风险场景。
+_RAW_RESCUE_MAX_AUDIO_S = float(os.getenv("WHISPER_RAW_RESCUE_MAX_AUDIO", "10"))
 _SAMPLE_RATE = 16000
 # 只剩标点/空白/重复语气词的结果视为无有效指令。
 _PUNCT_RE = re.compile(r"[\s\W_]+", re.UNICODE)
@@ -273,6 +281,52 @@ def _empty_result(reason: str, stats: dict, speech_s: float = 0.0) -> AsrResult:
     return AsrResult(text="", confidence=0.0, raw_text="")
 
 
+def _decode_once(model, audio: np.ndarray, *, hotwords: str, initial_prompt: str,
+                 vad_detected: Optional[bool]):
+    """执行一次解码并应用与线上一致的分段防线。"""
+    segs, info = model.transcribe(
+        audio,
+        language=WHISPER_LANGUAGE,
+        beam_size=5,
+        temperature=_TEMPERATURE,
+        max_new_tokens=_decode_token_limit(audio.size / _SAMPLE_RATE),
+        # 预检成功时已在模型外裁剪，避免重复 VAD；预检未运行/异常时保留内置 VAD。
+        vad_filter=vad_detected is None,
+        condition_on_previous_text=False,  # 短句不串台、减少幻觉
+        initial_prompt=initial_prompt,     # 解码前缀：引导领域用词/标点
+        hotwords=hotwords,                 # 领域词加权，beam search 偏向这些词
+    )
+    segs = list(segs)
+    kept = []
+    rejected = []
+    for s in segs:
+        seg_text = (s.text or "").strip()
+        nsp = float(getattr(s, "no_speech_prob", 0.0) or 0.0)
+        alp = float(getattr(s, "avg_logprob", 0.0) or 0.0)
+        if _is_hallucination(seg_text, nsp, alp):
+            rejected.append((seg_text, round(nsp, 2), round(alp, 2), "hallucination"))
+        elif _is_prompt_echo(seg_text, initial_prompt, nsp):
+            rejected.append((seg_text, round(nsp, 2), round(alp, 2), "prompt_echo"))
+        else:
+            kept.append(s)
+    if rejected:
+        logger.info(f"ASR(whisper) 丢弃疑似幻觉分段: {rejected}")
+    return kept, info
+
+
+def _result_from_kept(kept, info, *, speech_s: float) -> AsrResult:
+    text = "".join(s.text for s in kept).strip()
+    text = _to_simplified(text)
+    avg_logprob = sum(float(s.avg_logprob) for s in kept) / len(kept)
+    confidence = float(np.clip(np.exp(avg_logprob), 0.0, 1.0))
+    lang_prob = float(getattr(info, "language_probability", 0.0) or 0.0)
+    logger.info(
+        f"faster-whisper 识别结果：{text!r}  confidence={confidence:.2f}  "
+        f"lang_prob={lang_prob:.2f} speech={speech_s:.1f}s"
+    )
+    return AsrResult(text=text, confidence=confidence, raw_text=text)
+
+
 def recognize_audio(audio_bytes: bytes) -> AsrResult:
     """本地 whisper 识别：音频字节 → 文本。"""
     pcm = _to_pcm(audio_bytes)
@@ -285,6 +339,7 @@ def recognize_audio(audio_bytes: bytes) -> AsrResult:
     # 防线 1：VAD 预检 + 裁剪。长音频无人声直接返回，不加载模型；
     # 短音频（<0.8s）不拒绝，避免极短指令被 VAD 误杀。
     original_s = audio.size / _SAMPLE_RATE
+    original_audio = audio
     audio, speech_s, vad_detected, _ = _trim_by_vad(audio)
     if vad_detected is False and original_s >= _VAD_MIN_AUDIO_S:
         return _empty_result("no_speech_vad", stats)
@@ -299,50 +354,29 @@ def recognize_audio(audio_bytes: bytes) -> AsrResult:
     # 留空（WHISPER_HOTWORDS=""）时用内置领域词表，避免每次都传重复内容。
     hotwords = WHISPER_HOTWORDS.strip() or _DEFAULT_HOTWORDS
     initial_prompt = WHISPER_INITIAL_PROMPT.strip() or _DEFAULT_INITIAL_PROMPT
-    segs, info = model.transcribe(
-        audio,
-        language=WHISPER_LANGUAGE,
-        beam_size=5,
-        temperature=_TEMPERATURE,
-        max_new_tokens=_decode_token_limit(audio.size / _SAMPLE_RATE),
-        # 预检成功时已在模型外裁剪，避免重复 VAD；预检未运行/异常时保留内置 VAD。
-        vad_filter=vad_detected is None,
-        condition_on_previous_text=False, # 短句不串台、减少幻觉
-        initial_prompt=initial_prompt,    # 解码前缀：引导领域用词/标点
-        hotwords=hotwords,                # 领域词加权，beam search 偏向这些词
+    kept, info = _decode_once(
+        model, audio, hotwords=hotwords, initial_prompt=initial_prompt,
+        vad_detected=vad_detected,
     )
-    segs = list(segs)   # 物化生成器，既要取文本也要取 avg_logprob/no_speech_prob
 
-    # 防线 2：逐段丢弃高 no_speech_prob / 纯标点的幻觉。
-    # 防线 3：模型不自信（nsp 可疑）且复述 initial_prompt 的片段一并丢弃，
-    # 防止听不清时照抄提示词生成假日程（实测 PT10 噪声会复述「明天去北京开会」）。
-    kept = []
-    rejected = []
-    for s in segs:
-        seg_text = (s.text or "").strip()
-        nsp = float(getattr(s, "no_speech_prob", 0.0) or 0.0)
-        alp = float(getattr(s, "avg_logprob", 0.0) or 0.0)
-        if _is_hallucination(seg_text, nsp, alp):
-            rejected.append((seg_text, round(nsp, 2), round(alp, 2), "hallucination"))
-        elif _is_prompt_echo(seg_text, initial_prompt, nsp):
-            rejected.append((seg_text, round(nsp, 2), round(alp, 2), "prompt_echo"))
-        else:
-            kept.append(s)
+    # 首轮全被拦截时，VAD 裁掉的原始头尾可能正好包含短句的关键字。
+    # 例如真人「打开微信」在裁剪音频上变成订阅频道幻觉，原音频却能正确识别。
+    # 只补做一次原音频解码，不降低 nsp/alp 阈值，也不接受提示词复述。
+    trimmed_s = max(0.0, original_s - audio.size / _SAMPLE_RATE)
+    if (not kept and _RAW_RESCUE_ENABLED and vad_detected is True
+            and original_s <= _RAW_RESCUE_MAX_AUDIO_S
+            and trimmed_s >= _RAW_RESCUE_MIN_TRIMMED_S):
+        logger.info(
+            f"ASR(whisper) 原音频复核: trimmed={trimmed_s:.1f}s "
+            f"speech={speech_s:.1f}s"
+        )
+        raw_kept, raw_info = _decode_once(
+            model, original_audio, hotwords=hotwords,
+            initial_prompt=initial_prompt, vad_detected=False,
+        )
+        if raw_kept:
+            kept, info = raw_kept, raw_info
 
-    text = "".join(s.text for s in kept).strip()
-    text = _to_simplified(text)
-    if rejected:
-        logger.info(f"ASR(whisper) 丢弃疑似幻觉分段: {rejected}")
-    if not text:
+    if not kept:
         return _empty_result("all_segments_rejected", stats, speech_s)
-
-    # 真实置信度：仅统计保留分段的 avg_logprob（exp → 0~1）。
-    avg_logprob = sum(float(s.avg_logprob) for s in kept) / len(kept)
-    confidence = float(np.clip(np.exp(avg_logprob), 0.0, 1.0))
-    lang_prob = float(getattr(info, "language_probability", 0.0) or 0.0)
-
-    logger.info(
-        f"faster-whisper 识别结果：{text!r}  confidence={confidence:.2f}  "
-        f"lang_prob={lang_prob:.2f} speech={speech_s:.1f}s"
-    )
-    return AsrResult(text=text, confidence=confidence, raw_text=text)
+    return _result_from_kept(kept, info, speech_s=speech_s)
