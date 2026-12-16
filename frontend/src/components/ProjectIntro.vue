@@ -7,14 +7,14 @@
       <p class="hero-slogan">{{ p.slogan }}</p>
       <div class="hero-highlight">
         <span>🪟 桌面宠物「小伴」常驻桌面</span>
-        <span>🎙️ 喊一声即唤醒 · 离线可用</span>
-        <span>📰 复制网址说「读一下」· 网页读给你听</span>
-        <span>♿ 全语音闭环 · 视障可独立使用</span>
+        <span>🎙️ 唤醒模型离线运行 · 效果受麦克风与环境影响</span>
+        <span>📰 复制网址说「读一下」· 网页访问与摘要需相应服务</span>
+        <span>♿ 语音辅助 · 减少看屏与手动操作</span>
       </div>
       <div class="hero-tags">
         <el-tag effect="dark" type="primary">{{ p.category }}</el-tag>
         <el-tag effect="plain">{{ p.field }}</el-tag>
-        <el-tag effect="plain" type="success">已可现场演示</el-tag>
+        <el-tag effect="plain" type="success">具备演示条件，需提前检查</el-tag>
       </div>
       <div class="hero-meta">
         <span><em>申报单位</em>{{ p.school }}</span>
@@ -28,10 +28,11 @@
       <h3><span>01</span>项目背景与要解决的问题</h3>
       <p class="block-text">
         日程分散在聊天记录、纸质便签和多个 App 中，记录门槛高、提醒易遗漏；临时出行还要在日历、
-        地图、购票平台之间反复切换。现有通用 AI 助手大多只是「信息员」——问一句答一句，能查到票、
-        给个链接，却不会把下单、导航、记日程这一整串事替你做完整，更没法让看不见的用户独立使用。
-        作品以「语音一句话」为入口，把查票、订票引导、天气、地图导航与日程管理串成一条确定性闭环；
-        桌面宠物「小伴」常驻屏幕、不挡操作，喊一声即唤醒，一句话直接把事办成。
+        地图、购票平台之间反复切换。通用 AI 能回答出行问题，但本作品重点补足本机日程、白名单电脑控制、
+        网页朗读和桌宠语音入口，让视障与双手被占用的用户少切换、少记操作。
+        作品以语音交互为入口，尝试把查票、购票页面引导、天气、地图网页导航与日程确认衔接起来；
+        具体环节能否完成取决于识别、网络、Key、定位和第三方服务。桌面宠物「小伴」常驻屏幕，可在唤醒成功后开始对话。
+        购票、支付仍由用户在官方或第三方页面完成，应用不直接下单，也不保证每次自动完成全部出行步骤。
       </p>
       <div class="pain-grid">
         <div class="pain-card" v-for="item in pains" :key="item.title">
@@ -40,6 +41,40 @@
           <p>{{ item.desc }}</p>
         </div>
       </div>
+      <div class="audience-grid">
+        <div class="audience-card" v-for="item in audiences" :key="item.title">
+          <strong>{{ item.title }}</strong>
+          <p>{{ item.desc }}</p>
+        </div>
+      </div>
+      <p class="block-note">
+        需求背景（国家统计局 2025 年统计公报）：2025 年末我国 60 周岁及以上人口 32338 万人，占 23.0%；
+        65 周岁及以上人口 22365 万人，占 15.9%。2026 年 12 月国务院新闻办公室相关白皮书新闻稿提到我国有 8500 万残疾人，
+        该数<strong>不能等同于视障人数</strong>。这些数据用于说明公共需求背景，不作为本作品的用户规模或市场测算；真实使用反馈将在后续社区与无障碍试点中收集。
+      </p>
+      <p class="block-text">
+        《“十五五”规划纲要》提出丰富智慧出行和智慧社区场景、推动数智技术在养老助残等场景应用、持续开展“智慧助老”行动、
+        加强信息交流无障碍环境建设；《无障碍环境建设法》和国务院办公厅国办发〔2020〕45号也涉及语音辅助、内容朗读、
+        关怀模式和信息交流无障碍。习近平总书记 2026 年对老龄工作作出重要指示，强调建设老年友好社会。
+        本作品只是对这些方向的<strong>场景化响应</strong>，不表示被纳入国家规划、获得政策认证、立项或指定推广；
+        2025 年“人工智能+”意见同时提示防范模型黑箱、幻觉和算法歧视，这也是采用参数确认、规则兜底和隐私边界说明的原因。
+      </p>
+      <div class="shortcut-group">
+        <h4>同类能力对比：不是“此前没有语音助手或读屏”</h4>
+        <table class="shortcut-table">
+          <tbody>
+            <tr v-for="row in competitors" :key="row.type">
+              <td class="sc-key">{{ row.type }}</td>
+              <td class="sc-desc">{{ row.desc }}</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+      <p class="block-note">
+        以上为 2026-12-15 对公开资料的归纳，各产品能力以其官方资料和实际版本为准。声行不声称国内外首创、市场空白或全面优于通用 AI/Agent。
+        通用模型和 Agent 在开放问答、复杂网页任务、规划与生态连接方面可能更强；本作品的特点是 Windows 本机日程、
+        桌宠/剪贴板入口、确认写回、固定电脑控制和出行/网页衔接的组合适配。下一阶段将用同设备、同任务对照实验量化步骤数、耗时和误操作率。
+      </p>
     </section>
 
     <!-- ── 02 系统架构 ──────────────────────────────────────── -->
@@ -54,10 +89,10 @@
         </div>
       </div>
       <p class="block-note">
-        桌面端基于 Electron，桌面宠物「小伴」是一个透明置顶、鼠标穿透的常驻小窗，可拖动、有表情、带右键菜单；
-        唤醒词「小伴」在前端用 WASM 离线运行（Sherpa-ONNX KWS），断网也能喊；
-        语音识别默认采用本地 faster-whisper（失败自动回退 Vosk，也可切阿里云），回复用 edge-tts 语音播报，语义解析采用 LLM 主路径并以规则引擎兜底；
-        音频链路带看门狗自愈，被其他应用抢占麦克风或音频服务崩溃后能自动恢复，保证断网或异常时仍可完成基础操作。
+        桌面端基于 Electron，桌面宠物「小伴」是透明置顶小窗，透明区域可鼠标穿透，头像与菜单仍可交互，支持拖动、表情和右键菜单；
+        唤醒词「小伴」由前端 Sherpa-ONNX WASM 模型离线运行，但是否能在具体设备上稳定唤醒仍取决于麦克风、环境噪声和模型加载状态；
+        语音识别默认采用本地 faster-whisper（失败时按配置尝试 Vosk，也可切阿里云或可选智谱在线优先；开启在线通道后语音会上传，失败按策略回退本地），在线 edge-tts 失败后可按策略使用本地 SAPI 兜底，语义解析采用 LLM 主路径并以规则引擎兜底；
+        音频与后端进程带看门狗和恢复策略，但不保证所有设备故障都能恢复。仅断外网且本机后端正常时，日程查看与手动编辑、明确的高频语音新增/查询及本地识别具备继续运行的条件；云端能力按实际网络与配置降级。
       </p>
     </section>
 
@@ -82,6 +117,13 @@
           <el-button size="small" :loading="loading" @click="loadStats">刷新数据</el-button>
         </div>
       </div>
+      <div class="verification-grid">
+        <div class="verification-card" v-for="item in verification" :key="item.title">
+          <strong>{{ item.title }}</strong>
+          <p>{{ item.desc }}</p>
+        </div>
+      </div>
+
       <div class="metric-grid">
         <div class="metric-card" v-for="m in metricCards" :key="m.label">
           <div class="metric-value">{{ m.value }}<small>{{ m.unit }}</small></div>
@@ -91,8 +133,8 @@
 
       <div class="trend-card">
         <div class="trend-head">
-          <strong>近 7 天语音请求</strong>
-          <span>单位：次</span>
+          <strong>近 7 天成功记录的语音请求</strong>
+          <span>单位：次；失败记录不计入趋势</span>
         </div>
         <div class="trend-bars">
           <div class="trend-col" v-for="d in trend" :key="d.date">
@@ -117,9 +159,13 @@
         </div>
       </div>
       <p class="block-note">
-        数据来源：本机 <code>/api/stats/overview</code> 实时统计；语音指标在每次识别请求时写入本地数据库，
-        不使用预设或虚构数据。当前数据库大小 {{ stats.system?.db_size_kb || 0 }} KB，
-        覆盖 {{ stats.system?.stations || 0 }} 条车站数据。
+        数据来源：本机 <code>/api/stats/overview</code> 对后端 SQLite 现有记录的实时汇总，不使用预设或虚构数值。
+        日程数量来自后端数据库，可能与尚未同步的 IndexedDB 本地更改存在差异；语音指标只覆盖已接入
+        <code>record_voice_metric</code> 的请求（如 wake / recognize / trip），不包含未写该表的文本聊天。
+        “请求处理成功率”= 成功记录数 / 全部已记录请求数；平均耗时、近 7 天趋势、意图和 LLM/规则分布只统计成功记录。
+        这些数值不是 ASR 汉字准确率、真人唤醒率或端到端任务成功率，也不代表比赛现场表现。
+        当前后端数据库大小 {{ stats.system?.db_size_kb || 0 }} KB；
+        {{ stats.system?.stations || 0 }} 为车站 / 机场基础节点数，不是实时余票、航班动态或覆盖城市数。
       </p>
     </section>
 
@@ -132,31 +178,36 @@
       <div class="stage-info">
         <span>作品阶段：可运行系统 + 完整源码</span>
         <span>可展示形式：现场演示、源码、运行截图</span>
-        <span>部署方式：本地一键启动 / Docker</span>
-        <span>下一步计划：应用内步行语音导航（持续定位 + 拐点提醒）</span>
+        <span>运行平台：Windows 桌面端；暂无手机端</span>
+        <span>下一步计划：应用内步行语音导航（持续定位 + 拐点提醒）；记忆管理入口；经独立分组 held-out 评估后再宣称本地路由优势</span>
       </div>
     </section>
 
     <!-- ── 现场演示路线 ─────────────────────────────────────── -->
     <section class="intro-block">
-      <h3><span>06</span>现场演示路线（约 3 分钟）</h3>
+      <h3><span>06</span>建议演示路线（约 3 分钟，按现场情况调整）</h3>
       <ol class="demo-steps">
-        <li><strong>唤醒小伴：</strong>直接喊「小伴」，桌面宠物切到聆听态并语音应答，展示无需开 App、无需动手的离线唤醒。</li>
-        <li><strong>语音查票：</strong>说“明天从武汉到北京的高铁”，展示 12306 实时车次、票价与余票。</li>
-        <li><strong>一句话出行：</strong>说“明天去上海”，展示查票、天气、定位与日程一并处理，并打开高德导航。</li>
-        <li><strong>找地方并跳转：</strong>说“带我去最近的地铁站”，展示就近 POI 搜索与导航页面自动打开。</li>
-        <li><strong>无障碍阅读：</strong>复制一个网址，听到桌宠提醒后说“读一下”，展示网页要点朗读；再说“读一下屏幕”展示视觉读屏。</li>
-        <li><strong>适老与回听：</strong>打开安心模式，展示大字/极简主页；在智能助手页用「🔊 重听」或 ←/J、→/K 翻听消息，按 F1 问“我在哪”。</li>
-        <li><strong>数据说话：</strong>停留在本页，展示实时统计与近 7 天趋势。</li>
+        <li><strong>先做本地能力：</strong>准备一条带明确日期和时间的测试日程，演示本地查看、语音查询，以及“新增 → 展示参数 → 确认/取消”。写操作只有明确确认后才提交，不能把尚未写入说成成功。</li>
+        <li><strong>唤醒小伴（可选）：</strong>在安静、麦克风正常的环境喊「小伴」或双击桌宠开始对话。若唤醒失败，直接使用双击或文字输入继续，不把模型存在说成已验证真人唤醒率。</li>
+        <li><strong>语音查票（联网可选）：</strong>说“明天从武汉到北京的高铁”，仅展示 12306 当时实际返回的车次、席别与参考信息；接口失败或需要验证时如实说明，不编造余票，也不现场支付。</li>
+        <li><strong>出行串联（联网与配置可选）：</strong>说“明天去上海”，根据实际识别和上游返回展示查票、天气或行程建议；是否生成日程、打开地图或购票页由具体参数和你的选择决定，不承诺每次自动完成全部环节。</li>
+        <li><strong>找地方并跳转（定位/Key/网络可选）：</strong>说“带我去最近的地铁站”，只有在定位、附近搜索和地图服务成功时才展示 POI 与路线网页；定位失败可手动选择城市，或改演示已准备好的地图链接。</li>
+        <li><strong>无障碍辅助（服务可选）：</strong>复制一个可公开访问的网址，在桌宠提醒后说“读一下”；网页提取、LLM 摘要和 TTS 可用时再展示。视觉读屏依赖已配置的在线视觉模型，失败时改展示消息回听、大字模式和本页快捷键。</li>
+        <li><strong>适老与回听：</strong>打开安心模式，展示大字/极简主页；在智能助手页且焦点不在输入框时用「🔊 重听」或 ←/J、→/K 翻听消息。开启“我在哪”后按 F1，注意首页与其他页面的播报内容不同。</li>
+        <li><strong>数据说话：</strong>停留在本页或打开统计大屏，展示本机已有记录，并主动说明“请求处理成功率”不是识别准确率，趋势只含成功记录。</li>
       </ol>
+      <p class="block-note">
+        演示前检查：后端 8000、麦克风与扬声器、本地 ASR/唤醒模型、所需 LLM Key、网络、系统定位和第三方接口。
+        任一外部服务失败时，切换到本地日程、已有会话历史或手动操作作为备选；不要把第三方实时返回、真人唤醒、定位成功或现场朗读写成必然结果。
+      </p>
     </section>
 
     <!-- ── 07 常用快捷键与语音指令 ─────────────────────────────── -->
     <section class="intro-block">
       <h3><span>07</span>常用快捷键与语音指令</h3>
       <p class="block-text">
-        声行以语音为主、键盘为辅。这里把本作品里所有快捷键，以及朗读网页时的语音指令集中列出来，
-        老人或新用户记不住时，可以随时翻到本页对照。
+        声行以语音辅助、键盘兜底。这里集中列出主要自定义快捷键、标准焦点操作，以及朗读网页时的语音指令；
+        并非穷举 Windows、浏览器、Element Plus 和输入法的全部按键。老人或新用户记不住时，可按实际生效条件翻到本页对照。
       </p>
       <div class="shortcut-groups">
         <div class="shortcut-group" v-for="g in shortcutGroups" :key="g.title">
@@ -195,6 +246,49 @@
       </div>
     </section>
 
+    <!-- ── 08 离线能力清单（区分代码支持、测试与实测） ──────────── -->
+    <section class="intro-block">
+      <h3><span>08</span>离线能力边界：仅断外网、本机后端正常时</h3>
+      <p class="block-text">
+        这里的「离线」指<strong>外网断开、但本机 8000 后端及所需本地模型仍正常运行</strong>，不是整台电脑断网或后端退出。
+        声行并非断网后全部 AI 能力可用。本地日程、离线意图、停止词、TTS 降级、watchdog、电脑控制和简报调度等已有专项回归；
+        下一阶段将继续扩大物理断网、不同麦克风与噪声环境、长时间运行和多机型兼容测试。
+      </p>
+      <div class="shortcut-group">
+        <h4>具备本地运行条件的能力（仍有前提）</h4>
+        <table class="shortcut-table">
+          <tbody>
+            <tr><td class="sc-key">本地日程管理</td><td class="sc-desc">前端 IndexedDB 支持查看、搜索和手动新增/修改/删除，外网断开本身不影响本地读写；隔离 UI 已验证日程增改删及确认流程。后端同步和跨窗口一致性是另一条链路，不等同离线时也能完成云端同步。</td></tr>
+            <tr><td class="sc-key">语音查日程</td><td class="sc-desc">「今天 / 明天有什么安排」等明确日期问法可走本地规则/SQLite 路径，相关离线意图与查询有自动化回归；实际使用仍需麦克风、ASR 和后端正常。</td></tr>
+            <tr><td class="sc-key">语音新增日程</td><td class="sc-desc">明确的高频新增可走离线规则：缺槽位时追问，补齐后展示参数并要求确认，「确认」才写入、「取消」不写；相关已加入回归的句式通过，不代表所有自然语言和否定句都能正确理解。离线语音<strong>修改、删除日程不支持</strong>。</td></tr>
+            <tr><td class="sc-key">本地语音识别</td><td class="sc-desc">完整安装包携带 faster-whisper-small 与 Vosk small-cn，Vosk 可作回退，均需后端运行；只有未启用阿里云或智谱在线优先时，才能把识别理解为完全本地。2026-12-15 已用<strong>两条中文合成指令 WAV</strong> 完成 SAPI 生成、Whisper small 与 Vosk 识别抽测，核心文字一致；Whisper 输出存在数字写法、空格和标点差异。该结果属于文件抽测，批量字准率与真人噪声场景将在后续样本集中评价。</td></tr>
+            <tr><td class="sc-key">唤醒词「小伴」</td><td class="sc-desc">前端 Sherpa-ONNX WASM 模型可离线加载，不依赖云端唤醒或后端 ASR；模型、音频图与停止词链路已有专项测试，后续将扩充不同麦克风、噪声和距离下的唤醒样本。</td></tr>
+            <tr><td class="sc-key">本地语音朗读兜底</td><td class="sc-desc">在线 TTS 失败后可按策略回退 Windows SAPI；两条中文测试音频均成功生成 WAV，TTS 重试、空音频和 Key 缺失分支已通过离线回归。现场播放前只需确认设备音量与扬声器状态。</td></tr>
+            <tr><td class="sc-key">到点提醒</td><td class="sc-desc">主界面挂载时每分钟扫描 IndexedDB 并触发应用内通知、桌宠状态和语音；后端另有约 30 秒轮询/SSE。语音依赖主界面和 TTS 路径，不是完全脱离页面常驻；非秒级，退出、休眠或主界面卸载时不保证。</td></tr>
+            <tr><td class="sc-key">限定电脑控制</td><td class="sc-desc">主进程与 IPC 安全测试 64 项、前端动作测试 4 项通过，覆盖音量/媒体固定按键、截屏和白名单应用启动（浏览器、记事本、计算器、资源管理器、微信），并验证任意命令、路径和越权字段会被拒绝；不提供代发微信消息或任意命令入口。</td></tr>
+            <tr><td class="sc-key">本地统计数据</td><td class="sc-desc">本机事件、车站与已记录语音指标可由本地后端查询，无需外网；只反映数据库现有记录，统计口径见第 04 板块。</td></tr>
+          </tbody>
+        </table>
+      </div>
+      <div class="shortcut-group">
+        <h4>断网后基本不能用（仍需联网或云端）</h4>
+        <table class="shortcut-table">
+          <tbody>
+            <tr><td class="sc-key">实时天气</td><td class="sc-desc">能识别「查天气」这句话，但天气数据仍要访问天气服务。</td></tr>
+            <tr><td class="sc-key">地图 / 出行</td><td class="sc-desc">定位、附近搜索、路线规划、导航、火车票、机票、航班动态、新闻。</td></tr>
+            <tr><td class="sc-key">网页朗读与摘要</td><td class="sc-desc">网页正文提取与 AI 摘要、智能朗读依赖联网与 LLM。</td></tr>
+            <tr><td class="sc-key">开放域聊天</td><td class="sc-desc">写作、知识问答、复杂多步 Agent、自然音色在线 TTS。</td></tr>
+            <tr><td class="sc-key">任意电脑操作</td><td class="sc-desc">发微信、任意打开软件、管理文件、执行命令——不在白名单内，离线 / 在线都不支持。</td></tr>
+          </tbody>
+        </table>
+      </div>
+      <p class="block-note">
+        两种情况要区分：① 只断外网、本机后端仍运行 → 上述本地功能具备运行条件，具体仍取决于模型、麦克风、设置和指令句式；② 连 8000 本机后端也没启动或崩溃 → 日历界面的本地查看和手动编辑仍可用，但语音助手、语音识别和 Agent 操作会失效。
+        另外，后端不可用时部分日程修改会进入内存同步队列，IndexedDB 本地写入仍受浏览器存储状态和写入结果影响；
+        <strong>内存队列不等于持久化待同步任务，也不保证应用重启后自动补同步到后端 SQLite</strong>。
+      </p>
+    </section>
+
     <!-- 全屏实时数据大屏（v-model 控制；Esc/关闭按钮由组件内部处理） -->
     <StatsDashboard v-model="statsVisible" />
   </div>
@@ -214,58 +308,77 @@ const statsVisible = ref(false)
 const pains = [
   { icon: '⌨️', title: '记录成本高', desc: '打开 App、选日期、填表单，临时想法常常来不及记录。' },
   { icon: '🔀', title: '一件事要在多个 App 里拼', desc: '查票、看天气、排日程、找路，每个环节换一个 App，全靠自己串联收尾。' },
-  { icon: '🤖', title: '通用 AI 只是「信息员」', desc: '问一句答一句，能查到票、给张卡片，但下单、导航、记日程还得你自己一步步点，事没替你做完整。' },
+  { icon: '🤖', title: '通用问答与本机操作之间仍有断点', desc: '通用 AI 的能力因产品而异；本作品针对的是查到信息后，记录本机日程、打开白名单应用或地图网页、衔接桌宠入口等仍需手动操作的环节。' },
+]
+
+const audiences = [
+  { title: '老年人：降低菜单和记忆负担', desc: '可用大字、极简入口、常用需求按钮、消息回听和重复提醒；首次配置、授权和异常处理提供引导与键盘兜底，后续将通过社区试用持续优化。' },
+  { title: '视障用户：补充信息获取，不替代完整读屏', desc: '提供网页/屏幕内容辅助阅读、语音查询、消息回听和键盘操作；视觉摘要可能出错，安装配置和复杂确认仍可能需要读屏兼容改造或人工协助。' },
+  { title: '普通用户：少切换、少重复输入', desc: '可语音查询和确认日程、查车次/天气、打开地图或购票页面、启动白名单应用；不直接下单支付，也不保证第三方服务每次成功。' },
+]
+
+const competitors = [
+  { type: '系统读屏与语音控制', desc: 'Windows 讲述人/语音访问、Apple VoiceOver、Android TalkBack 等已覆盖屏幕阅读、焦点导航或语音控制，系统级无障碍更完整。声行是补充，不替代它们。' },
+  { type: '通用 AI 与视觉问答', desc: '豆包、千问、ChatGPT、Be My AI 等已提供语音/文字问答、截图或网页理解等能力，开放问答与多模态能力可能更强；声行重点在本机日程和固定工作流。' },
+  { type: '电脑 / 浏览器 Agent', desc: 'Copilot、ChatGPT Agent、Claude computer use 等已覆盖日历、浏览器或桌面任务及审批机制，复杂规划和生态连接可能更强；声行采用固定动作、白名单和结构化参数。' },
+  { type: '12306 / 携程 / 地图平台', desc: '官方和旅行平台掌握实时库存、实名、支付、出票、退改及地图路线能力；声行只做查询整理、提醒和页面入口，不代替交易或持续导航。' },
+  { type: '声行的差异化与边界', desc: '尝试把桌宠、语音、日程确认写回、出行信息、网页朗读和限定电脑控制组合为可安装、可测试的 Windows 样机。单项均有先例，不声称首创；是否更省时、更不易误写，需同任务对照和真人 UAT 证明。' },
 ]
 
 const archLayers = [
   { name: '桌宠层', items: ['Electron 透明置顶窗口', '鼠标穿透 / 拖动 / 右键菜单', '多表情动画', '托盘 + 全局快捷键'] },
-  { name: '语音层', items: ['Sherpa-ONNX 唤醒词「小伴」（前端 WASM 离线）', 'faster-whisper / Vosk 离线 ASR（可切阿里云，失败自动回退）', 'edge-tts 语音播报 + TTS 并行预取', '音频看门狗自愈'] },
+  { name: '语音层', items: ['Sherpa-ONNX 唤醒词「小伴」（前端 WASM 离线）', 'faster-whisper / Vosk 本地 ASR（可选阿里云或智谱在线优先，失败回退）', 'edge-tts 语音播报 + 本地 SAPI 兜底', '音频看门狗、云通道熔断与按策略恢复'] },
   { name: '交互层', items: ['Vue 3', 'Element Plus', 'Pinia', 'IndexedDB 本地缓存', 'Electron 桌面端'] },
   { name: '语义层', items: ['LLM 意图解析', '规则引擎兜底', '模糊事件匹配', '出行领域编排'] },
-  { name: '业务服务层', items: ['FastAPI', '日程 CRUD', '冲突检测', 'SSE 主动提醒', '12306 / 天气 / 地铁 / 高德导航'] },
+  { name: '业务服务层', items: ['FastAPI', '日程 CRUD', '冲突检测', 'SSE 主动提醒', '12306 / 机票与机场查询 / 天气 / 高德', '受来源约束的新闻摘要'] },
   { name: '数据层', items: ['SQLite（WAL）', '本地优先双写同步', '运行指标埋点'] },
 ]
 
 const features = [
   {
     index: 'A',
-    title: '桌面宠物「小伴」：常驻桌面，喊一声就办事',
-    desc: '一个透明、置顶、不挡鼠标操作的小窗常驻桌面——能拖动、有表情、带右键菜单。无需打开 App、不用点按钮，喊一声「小伴」立刻唤醒开始聆听，说完自动识别并语音播报结果。唤醒词在前端用 WASM 离线运行，断网也能喊。',
+    title: '桌面宠物「小伴」：常驻桌面，提供语音入口',
+    desc: '透明置顶小窗的透明区域可鼠标穿透，头像和菜单仍可交互；支持拖动、表情和右键菜单。麦克风、模型和音频链路正常时，喊「小伴」可开始聆听，也可双击桌宠直接进入对话。唤醒模型在前端以 WASM 离线运行，并有停止词和音频恢复回归保障。',
   },
   {
     index: 'B',
-    title: '全语音闭环，看不见也能独立完成',
-    desc: '从唤醒、说话到结果播报全链路语音，不依赖看屏幕或点击——链接自动打开、日程自动写入、回复自动念出来。开车、做饭、双手被占用时一句话办完；对视障与操作不便用户，从「依赖他人协助」变为「自己就能办妥」。',
+    title: '语音辅助，减少看屏与手动操作',
+    desc: '从唤醒、说话到结果播报，查询、消息回听和页面位置提示可减少看屏与点击；链接由你选择是否打开，日程在确认具体内容后才写入。提供键盘焦点操作、F1 页面位置播报、←/→ 消息翻听和大字安心模式；声行定位为系统读屏的补充，复杂安装与授权环节仍可借助键鼠或读屏完成。',
   },
   {
     index: 'C',
-    title: '不是「问答」，是「代办」',
-    desc: '一句「明天去上海出差」，自动连续完成查票、比价、看天气、定位、写入日程并打开导航，全程不必再切 App、再点按钮。通用 AI 一问一答，这串流程得你自己串、自己收尾。',
+    title: '不止问答：可衔接日程与出行入口',
+    desc: '一句「明天去上海出差」，可在参数与服务可用时串联查票、天气、行程建议和日程确认；需要时再由你选择打开购票或地图页面。机票计划按航司能力分级：已验证深链保留官网主入口，南航可在 Electron 安全窗口尝试填写三项查询条件，其余航司统一优先打开带航线和日期的携程查询，并明确提示官网需手动填写。应用不直接下单，也不承诺每次自动完成全部步骤。',
   },
   {
     index: 'D',
     title: '端侧整合，够得到你电脑里的东西',
-    desc: '真实读取本机定位并做坐标纠偏（街道级，而非 IP 猜城市）、读写本地日程、真正在你机器上打开购票与导航页面；云端聊天框式 agent 够不到这些本机能力，看得见却点不到。',
+    desc: '在获得系统定位权限时读取本机位置，用于附近 POI 和地图路线；也可管理本地日程、打开白名单应用及购票/地图网页。定位可能受系统权限、网络和浏览器策略影响，并非始终街道级准确；不执行任意命令或代付。',
   },
   {
     index: 'E',
-    title: '本地优先，断网不断服务、数据不出本机',
-    desc: '前端 IndexedDB 与后端 SQLite 双写，断网仍可查看和编辑日程，联网后自动同步；唤醒词与语音识别均可离线运行，定位与日程数据默认不上传云端。',
+    title: '本地优先，基础日程与唤醒具备离线运行条件',
+    desc: 'IndexedDB 保存本机日程，仅断外网时仍可查看和手动编辑；本地 ASR 需后端运行，唤醒模型本身不依赖后端 ASR。备份恢复和 Agent 写入均有明确确认，在线地图、天气或 LLM 只在使用相应在线功能时发送必要内容。离线日程、语音意图、TTS 降级和 watchdog 已纳入专项回归，后续继续扩大断网场景覆盖。',
   },
   {
     index: 'F',
-    title: '领域确定性编排，稳定不漏步',
-    desc: '出行预置固定闭环，不靠模型每次临场决定下一步，因此不漏步、不断链、响应更稳；音频链路带看门狗，被其他应用抢占麦克风或音频服务崩溃后能自动重启恢复。',
+    title: '领域确定性编排，减少断链漏步',
+    desc: '出行使用确定性领域编排，尝试减少完全依赖模型临场决定下一步造成的漏步和上下文断链；音频链路带看门狗，被其他应用抢占麦克风或音频服务异常后按既定策略尝试恢复，不保证所有故障均可恢复。',
   },
   {
     index: 'G',
-    title: '网页朗读：复制网址说「读一下」，整篇读给你听',
-    desc: '盲人不用念网址——在浏览器复制网址后，桌宠会主动语音提醒「说读一下即可」；说一声「读一下」，应用内打开页面、用 Readability 提取正文、LLM 提炼要点后逐段朗读，气泡与语音同步播报。阅读中还能说「继续」「再读一遍」「不念了」控制进度。',
+    title: '网页朗读：复制网址后说「读一下」，提取要点读给你听',
+    desc: '减少输入或念读长网址：桌宠和剪贴板监听运行时，复制新网址可提醒「说读一下即可」；说「读一下」后，在网络、网页可访问性和 LLM 可用时，用 Readability 提取正文、提炼要点并朗读，气泡与语音同步。部分网页可能无法提取；阅读中可说「继续」「再读一遍」「不念了」控制进度。',
   },
   {
     index: 'H',
-    title: '安心模式：老人和新用户也能一步步用起来',
-    desc: '一键开启大字、极简主页两大入口与常用需求大按钮；消息可逐条重听、可用 ←/→ 或 J/K 翻听，F1 随时问「我在哪」，出错给出可点的下一步，提醒未应答会重复播报。每个无障碍能力也能在设置里单独开关，不必一次性全开。',
+    title: '安心模式：提供大字、大按钮与语音辅助',
+    desc: '可开启大字、极简主页两大入口与常用需求大按钮；消息可逐条重听，在智能助手页且焦点不在输入框时可用 ←/→ 或 J/K 翻听。开启“我在哪”后可按 F1 或在切页时获取位置提示；出错时提供可点的下一步。开启重复提醒后，未应答会按设定间隔重复。各辅助项可单独开关，便于按用户习惯组合使用。',
+  },
+  {
+    index: 'I',
+    title: '每日时事热点：先检索来源，再整理可核对摘要',
+    desc: '设置页可手动获取新闻，也可在开启后按两个时间点自动播报，并在限定时段内补播。后端先调用智谱联网搜索，再要求模型只依据搜索素材摘要、保留来源链接；无法映射回素材的条目会被丢弃。该功能默认关闭，需要网络、智谱搜索与 LLM 配置，可能产生接口费用；AI 摘要仍应打开来源核对，退出应用后不运行。',
   },
 ]
 
@@ -317,7 +430,7 @@ const shortcutGroups = computed(() => [
   {
     title: '「我在哪」语音（需开启「我在哪」语音）',
     rows: [
-      { key: 'F1', desc: '语音播报当前在哪个页面、今天有几条日程。焦点在输入框时不触发，以免影响打字。' },
+      { key: 'F1', desc: '开启后播报当前页面；首页会附带今日日程数，大字日程页播报所选日期的安排数。INPUT / TEXTAREA 聚焦时不拦截，以免影响打字。' },
     ],
   },
 ])
@@ -338,15 +451,24 @@ const petVoiceCmds = [
   { cmd: '音量大一点 / 静音 / 下一首 / 暂停', desc: '控制本机音量和媒体播放，不需要打开系统设置' },
   { cmd: '截屏', desc: '保存屏幕 PNG 到图片文件夹的「声行」目录' },
   { cmd: '打开计算器 / 记事本 / 浏览器 / 微信', desc: '打开安全白名单应用；也支持文件资源管理器，不执行任意命令或路径' },
-  { cmd: '确认 / 是的 / 对', desc: '危险操作（如删除、订票）确认闸门的口头确认' },
+  { cmd: '确认 / 是的 / 对', desc: '仅确认刚刚展示的新增、修改或删除参数；订票和支付由你在官方/第三方页面自行完成' },
   { cmd: '不用了 / 谢谢 / 结束导航 / 先这样', desc: '结束当前对话或导航，恢复唤醒待命' },
 ]
 
 const values = [
-  '视障与操作不便用户：全语音闭环 + 结果自动播报与入库，从「依赖他人协助」变为「独立完成查票、排程、导航」。',
-  '普通用户：开车、做饭、双手被占用时，喊一声「小伴」把「查票—比价—订票页—日程—导航」整串办完，而不只是查个信息。',
-  '把通用 AI 的「最后一公里」补上：从「能聊、能搜」推进到「能把整件事替你办成」。',
-  '技术栈通用、部署成本低，可迁移到企业会务、社区养老、无障碍服务等场景。',
+  '视障与操作不便用户：通过桌宠语音入口、网页朗读、消息回听和「我在哪」减少看屏与键鼠操作；实际独立程度仍取决于麦克风、定位、网络和具体任务。',
+  '普通用户：双手被占用时可唤醒查询日程、车次/航班和天气，再按语音确认新增或打开购票、地图页面，减少在多个 App 间重复输入。',
+  '把通用 AI 的「最后一公里」补上：结合本机日程、白名单控制、剪贴板网址与桌面宠物，但不夸大为能代替支付、真实购票或任意电脑操作。',
+  '现有 Electron、FastAPI、SQLite 与本地语音模块具有技术栈通用性，具备迁移到社区日程辅助、无障碍服务等类似场景的可能；实际部署成本、数据合规、设备兼容性和场景适配仍需另行评估，不代表已有落地案例或已验证的推广效果。',
+]
+
+const verification = [
+  { title: '346 项前端测试', desc: '31 个测试文件通过，覆盖日程状态、会话恢复、语音播报、统计格式、启动错误提示及桌宠隐藏—显示后的拖动恢复。' },
+  { title: '636 项后端专项 + 624 项全量回归', desc: '不同测试集合分别统计、不相加；覆盖日程语义、否定语境、确认参数、安全守卫、离线意图与出行筛选。' },
+  { title: '九组离线专项通过', desc: '停止词、TTS 降级、watchdog、对话/离线意图、火车筛选、电脑控制、简报与统计等完成回归。' },
+  { title: '中文语音文件抽测通过', desc: '两条中文合成指令完成 SAPI WAV 生成、Whisper small 与 Vosk 识别；核心语义一致，数字写法和标点可规范化。' },
+  { title: '39 项 Electron 主进程测试', desc: '覆盖后端恢复、会话授权、跨窗口语音所有权、固定动作白名单和路径安全。' },
+  { title: '可安装、可恢复、可演示', desc: '安装包通过 Python 导入、运行时隐私和前端产物一致性校验；本机健康检查、LLM 配置、快捷方式和数据完整性已核验。' },
 ]
 
 const intentLabels = [
@@ -359,11 +481,11 @@ const intentLabels = [
 
 const metricCards = computed(() => [
   { label: '累计日程', value: stats.value.events?.total ?? 0, unit: '条' },
-  { label: '本周日程', value: stats.value.events?.this_week ?? 0, unit: '条' },
-  { label: '语音请求', value: stats.value.voice?.total ?? 0, unit: '次' },
-  { label: '识别成功率', value: stats.value.voice?.success_rate ?? 0, unit: '%' },
-  { label: '平均响应耗时', value: stats.value.voice?.avg_latency_ms ?? 0, unit: 'ms' },
-  { label: '车站数据', value: stats.value.system?.stations ?? 0, unit: '条' },
+  { label: '本周一以来（后端）', value: stats.value.events?.this_week ?? 0, unit: '条' },
+  { label: '已记录语音请求', value: stats.value.voice?.total ?? 0, unit: '次' },
+  { label: '请求处理成功率', value: stats.value.voice?.success_rate ?? 0, unit: '%' },
+  { label: '成功请求平均耗时', value: stats.value.voice?.avg_latency_ms ?? 0, unit: 'ms' },
+  { label: '车站 / 机场基础节点', value: stats.value.system?.stations ?? 0, unit: '条' },
 ])
 
 const trend = computed(() => stats.value.voice?.daily || [])
@@ -548,6 +670,30 @@ onMounted(() => {
   line-height: 1.7;
   color: #718096;
 }
+.audience-grid {
+  display: grid;
+  grid-template-columns: repeat(3, 1fr);
+  gap: 12px;
+  margin: 12px 0 16px;
+}
+.audience-card {
+  padding: 13px 14px;
+  border-left: 3px solid #63b3ed;
+  border-radius: 8px;
+  background: #f7fafc;
+}
+.audience-card strong {
+  display: block;
+  margin-bottom: 6px;
+  color: #2c5282;
+  font-size: 13.5px;
+}
+.audience-card p {
+  margin: 0;
+  color: #4a5568;
+  font-size: 12.5px;
+  line-height: 1.7;
+}
 
 /* arch */
 .arch {
@@ -622,6 +768,28 @@ onMounted(() => {
 }
 
 /* metrics */
+.verification-grid {
+  display: grid;
+  grid-template-columns: repeat(3, 1fr);
+  gap: 12px;
+  margin-bottom: 16px;
+}
+.verification-card {
+  padding: 14px 16px;
+  border: 1px solid #d9e7f5;
+  border-radius: 10px;
+  background: linear-gradient(145deg, #f4f9ff, #f8fbfd);
+}
+.verification-card strong {
+  color: #1d3c78;
+  font-size: 14px;
+}
+.verification-card p {
+  margin: 6px 0 0;
+  color: #52647a;
+  font-size: 12px;
+  line-height: 1.7;
+}
 .metric-grid {
   display: grid;
   grid-template-columns: repeat(6, 1fr);
@@ -812,11 +980,12 @@ onMounted(() => {
 
 @media (max-width: 700px) {
   .pain-grid,
+  .audience-grid,
   .feature-grid,
   .shortcut-groups {
     grid-template-columns: 1fr;
   }
-  .metric-grid {
+  .metric-grid, .verification-grid {
     grid-template-columns: repeat(2, 1fr);
   }
   .hero-title {

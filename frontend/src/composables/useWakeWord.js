@@ -7,14 +7,29 @@
 
 import { ref } from 'vue'
 import { createKeywordSpotter } from '@sherpaw/kws'
+import { getUserMediaWithPreferredMic, resolveMicDeviceId } from '@/utils/micDevice'
 
 // 唤醒词 → ppinyin tokens（用官方 sherpa-onnx-cli text2token 生成，已校验在模型 tokens.txt 词表内）
 const KWS_KEYWORDS = {
   '小伴': [
     { tokens: ['x', 'iǎo', 'b', 'àn'] },  // 小伴 / 小半（同音）
     { tokens: ['x', 'iǎo', 'b', 'ān'] },  // 小班（近音容错）
+    // 用户常喊全名「小小伴」；作为同一唤醒词的多发音候选，无需修改设置。
+    { tokens: ['x', 'iǎo', 'x', 'iǎo', 'b', 'àn'] },
+    { tokens: ['x', 'iǎo', 'x', 'iǎo', 'b', 'ān'] },
   ],
 }
+
+// 播报/持续对话期间只接受明确停止命令；正常唤醒模式忽略这一组。
+const STOP_KEYWORD_LABEL = '__stop__'
+const STOP_KEYWORDS = [
+  { tokens: ['t', 'íng'] },
+  { tokens: ['t', 'íng', 'zh', 'ǐ'] },
+  { tokens: ['t', 'íng', 'x', 'ià'] },
+  { tokens: ['t', 'uì', 'ch', 'ū'] },
+  { tokens: ['b', 'ié', 'sh', 'uō', 'l', 'e'] },
+  { tokens: ['b', 'ié', 't', 'īng', 'l', 'e'] },
+]
 
 // vite base 为 './'，dev 时 BASE_URL='/'，build 后为 './'；模型在 dist/kws-models/，相对 index.html 解析
 const BASE = import.meta.env.BASE_URL || './'
@@ -29,10 +44,13 @@ export function useWakeWord() {
   const lastText = ref('')   // 最近一次命中 label（调试/状态展示用）
 
   let _onWake = null
+  let _onStop = null
   let _wakeWord = ''
+  let _mode = 'wake'         // wake | stop-only
   let _stopped = false
   let _paused = false
   let _lastWakeAt = 0        // 上次命中时间戳，用于冷却防抖
+  let _lastStopAt = 0        // 停止词冷却，避免同一段喊声重复取消
 
   // 抗噪：KWS 置信度门限 + 命中后能量下限确认（只排除麦克风静音/断线的幽灵命中）
   const KWS_THRESHOLD = 0.15   // 置信度门限：0.25 对部分真人发音召回不足（实测 TTS 可命中但真人喊 hits=0），降至 0.15 提高真人召回
@@ -55,6 +73,8 @@ export function useWakeWord() {
   let _source = null
   let _watchdog = null       // 音频自愈看门狗：音频图死掉时自动重启唤醒
   let _restartTimer = null   // 看门狗触发的重启定时器
+  let _generation = 0        // pause/start/stop 代次：作废旧的异步麦克风申请
+  let _runId = 0             // 每次 _runSherpa 独占，防止两条音频图并存
 
   async function _ensureSpotter() {
     if (_spotter) return _spotter
@@ -71,13 +91,17 @@ export function useWakeWord() {
       }
       const metadata = await metaRes.json()
       console.log('[wake] createKeywordSpotter start')
+      const wakeMatches = KWS_KEYWORDS[_wakeWord] || KWS_KEYWORDS['小伴']
       _spotter = await createKeywordSpotter({
         model: { data: await dataRes.arrayBuffer(), metadata },
-        keywords: [{
-          label: _wakeWord || '小伴',
-          matches: KWS_KEYWORDS[_wakeWord] || KWS_KEYWORDS['小伴'],
-          threshold: KWS_THRESHOLD,   // 唤醒置信度门限
-        }],
+        keywords: [
+          {
+            label: _wakeWord || '小伴',
+            matches: wakeMatches,
+            threshold: KWS_THRESHOLD,   // 唤醒置信度门限
+          },
+          { label: STOP_KEYWORD_LABEL, matches: STOP_KEYWORDS, threshold: 0.2 },
+        ],
       })
       console.log('[wake] createKeywordSpotter done OK')
       return _spotter
@@ -85,9 +109,12 @@ export function useWakeWord() {
     return _spotterReady
   }
 
-  function start(wakeWord, onWake) {
+  function start(wakeWord, onWake, onStop) {
+    _generation++
     _wakeWord = wakeWord || '小伴'
     _onWake = typeof onWake === 'function' ? onWake : null
+    _onStop = typeof onStop === 'function' ? onStop : null
+    _mode = 'wake'
     _stopped = false
     _paused = false
     lastText.value = ''
@@ -100,6 +127,8 @@ export function useWakeWord() {
   }
 
   function stop() {
+    _generation++
+    _runId++
     _stopped = true
     _stopAudio()
     state.value = 'idle'
@@ -108,13 +137,22 @@ export function useWakeWord() {
   // 临时暂停（让麦给日程/对话录音）；resume 恢复
   function pause() {
     if (_paused) return
+    _generation++
+    _runId++
     _paused = true
     _stopAudio()
     state.value = 'idle'
   }
-  function resume() {
-    if (!_paused || _stopped) return
+  function resume(mode = 'wake') {
+    const nextMode = mode === 'stop-only' ? 'stop-only' : 'wake'
+    if (_stopped) return
+    // 同一运行态也要支持 wake ↔ stop-only 切换，不能因未 pause 而忽略。
+    const modeChanged = _mode !== nextMode
+    if (!_paused && !modeChanged) return
+    _generation++
     _paused = false
+    _mode = nextMode
+    _lastWakeAt = 0
     engine.value = 'sherpa'
     state.value = 'listening'
     _runSherpa().catch((err) => {
@@ -128,18 +166,20 @@ export function useWakeWord() {
   async function _pickMicDeviceId() {
     let probe = null
     try {
-      // 先请求一次权限，确保 enumerateDevices 返回真实 label（未授权时 label 为空，无法区分虚拟/真实设备）
+      // 先请求一次权限，确保 enumerateDevices 返回真实 label（未授权时 label 为空，无法打分）
       try { probe = await navigator.mediaDevices.getUserMedia({ audio: true }) } catch {}
-      const devices = await navigator.mediaDevices.enumerateDevices()
-      const inputs = devices.filter((d) => d.kind === 'audioinput' && d.deviceId)
-      if (!inputs.length) { console.log('[wake] 未枚举到任何音频输入设备'); return undefined }
-      const real = inputs.filter((d) => !/ToDesk|Virtual|Nahimic|mirroring|NVIDIA|AMD HD|HDMI/i.test(d.label || ''))
-      const chosen = real[0] || inputs[0]
-      console.log('[wake] 麦克风候选:', inputs.map((d) => d.label || '(无标签)').join(' | '))
-      console.log('[wake] 选中麦克风:', chosen.label || '(默认)', '→', real[0] ? '真实设备' : '无真实麦，回退默认')
-      return chosen.deviceId
+      // 与桌宠/助手页/行程录音共用同一选择并持久化，避免「唤醒用 A 麦、识别用 B 麦」
+      const micId = await resolveMicDeviceId(navigator.mediaDevices)
+      try {
+        const devices = await navigator.mediaDevices.enumerateDevices()
+        const inputs = devices.filter((d) => d.kind === 'audioinput')
+        console.log('[wake] 麦克风候选:', inputs.map((d) => d.label || '(无标签)').join(' | '))
+        const chosen = inputs.find((d) => d.deviceId === micId)
+        console.log('[wake] 选中麦克风:', chosen?.label || '(系统默认)')
+      } catch { /* 仅诊断日志，不影响录音 */ }
+      return micId
     } catch (e) {
-      console.warn('[wake] enumerateDevices 失败，用默认麦克风:', e)
+      console.warn('[wake] 选择麦克风失败，用默认设备:', e)
       return undefined
     } finally {
       if (probe) probe.getTracks().forEach((t) => t.stop())
@@ -149,34 +189,48 @@ export function useWakeWord() {
   async function _runSherpa() {
     console.log('[wake] _runSherpa enter stopped=', _stopped, 'paused=', _paused)
     if (_stopped || _paused) return
+    const generation = _generation
+    const runId = ++_runId
+    const isCurrent = () => generation === _generation && runId === _runId && !_stopped && !_paused
     if (_restartTimer) { clearTimeout(_restartTimer); _restartTimer = null }
     _stopAudio()   // 拆掉上一轮残留音频图，避免并发重启时泄漏/双图
     const spotter = await _ensureSpotter()
     console.log('[wake] spotter ready')
-    if (_stopped || _paused) return
+    if (!isCurrent()) return
     // 清掉上一轮残留的音频缓冲，避免历史片段误触发
     try { spotter.reset() } catch {}
 
     let stream = null
     try {
       const micId = await _pickMicDeviceId()
+      if (!isCurrent()) return
       // 关键：KWS 模型训练在干净原始音频上，必须关闭浏览器的音频处理，
       // 否则 echoCancellation / noiseSuppression / autoGainControl 会把发音特征磨掉，
       // 导致真人喊「小伴」也零命中（实测：喂干净 wav 能命中，开降噪的实时麦流零命中）。
-      const audioConstraints = { channelCount: 1, echoCancellation: false, noiseSuppression: false, autoGainControl: false }
-      if (micId) audioConstraints.deviceId = { exact: micId }
+      // 唤醒词依赖原始声学特征，不能开 AEC；停止词只用于打断 TTS，
+      // 回声消除可降低扬声器里的“停/退出”被自己的播报再次触发。
+      const audioConstraints = _mode === 'stop-only'
+        ? { channelCount: 1, echoCancellation: true, noiseSuppression: true, autoGainControl: true }
+        : { channelCount: 1, echoCancellation: false, noiseSuppression: false, autoGainControl: false }
+      // deviceId 由 getUserMediaWithPreferredMic 统一附加；原始约束里不要预放，
+      // 否则失效设备重试时仍会带着旧 exact ID。
       console.log('[wake] getUserMedia start deviceId=', micId ? micId.slice(0, 8) + '…' : '(default)')
-      stream = await navigator.mediaDevices.getUserMedia({ audio: audioConstraints })
+      stream = await getUserMediaWithPreferredMic(
+        { audio: audioConstraints },
+        { deviceId: micId },
+      )
       const tr = stream.getAudioTracks()[0]
       console.log('[wake] getUserMedia ok tracks=', stream.getAudioTracks().length, 'label=', tr && tr.label)
     } catch (err) {
+      // 过期申请（例如刚 pause 就让麦给录音）的失败不能再触发重启。
+      if (!isCurrent()) return
       // 麦克风被拒或不可用
       console.error('[wake] getUserMedia fail:', err && err.name, err && err.message)
       if (err && err.name === 'NotAllowedError') state.value = 'error'
-      if (!_stopped && !_paused) setTimeout(() => _runSherpa(), 1500)
+      setTimeout(() => { if (isCurrent()) _runSherpa() }, 1500)
       return
     }
-    if (_stopped || _paused) {
+    if (!isCurrent()) {
       try { stream.getTracks().forEach((t) => t.stop()) } catch {}
       return
     }
@@ -187,6 +241,11 @@ export function useWakeWord() {
     // Electron 已设 autoplayPolicy: no-user-gesture-required；兜底手动 resume
     if (audioCtx.state === 'suspended') {
       try { await audioCtx.resume() } catch {}
+    }
+    if (!isCurrent()) {
+      try { stream.getTracks().forEach((t) => t.stop()) } catch {}
+      try { await audioCtx.close() } catch {}
+      return
     }
     const source = audioCtx.createMediaStreamSource(stream)
     const processor = audioCtx.createScriptProcessor(4096, 1, 1)
@@ -199,18 +258,19 @@ export function useWakeWord() {
     let lastFrameAt = Date.now()   // 看门狗用：onaudioprocess 仍在触发 = 音频图还活着
     processor.onaudioprocess = async (e) => {
       lastFrameAt = Date.now()
-      if (_stopped || _paused || processing) return
+      if (!isCurrent() || processing) return
       const raw = e.inputBuffer.getChannelData(0)
       // 清洗样本：过滤非有限值（麦克风偶发 NaN/Inf）、钳制到 [-1,1]，
       // 避免 processAudio 校验抛错进而导致 WASM/Worker 崩溃拖垮渲染进程
       const samples = new Float32Array(raw.length)
       let bad = 0
       let sumSq = 0
+      const stopMode = _mode === 'stop-only'
       for (let i = 0; i < raw.length; i++) {
         let s = raw[i]
         if (!Number.isFinite(s)) { s = 0; bad++ }
-        else s *= MIC_GAIN                 // 软件前置增益：补偿关 AGC 后真实麦的低电平
-        s = Math.tanh(s)                   // 软限幅：代替硬钳制，避免大声喊削波成方波破坏「小伴」声学特征
+        else if (!stopMode) s *= MIC_GAIN  // 停止模式保留 AEC/AGC 输出电平，不再额外 2x 放大
+        s = Math.tanh(s)                   // 软限幅：避免异常峰值破坏 KWS 声学特征
         samples[i] = s
         sumSq += s * s
       }
@@ -221,10 +281,16 @@ export function useWakeWord() {
       try {
         const hits = await spotter.processAudio(samples, actualSampleRate)
         if (hits && hits.length) {
-          console.log('[wake] KWS 返回 hits=', JSON.stringify(hits))
-          if (!_stopped && !_paused) {
-            lastText.value = hits[0].label
-            _onHit()   // 命中后先做人声能量确认，噪音误触不触发录音
+          const accepted = hits.filter(hit => _mode === 'stop-only'
+            ? hit.label === STOP_KEYWORD_LABEL
+            : hit.label !== STOP_KEYWORD_LABEL)
+          if (accepted.length) {
+            console.log('[wake] KWS 返回 hits=', JSON.stringify(accepted), 'mode=', _mode)
+            if (isCurrent()) {
+              lastText.value = accepted[0].label
+              if (_mode === 'stop-only') _onStopHit()
+              else _onHit()   // 唤醒词先做人声能量确认，噪音误触不触发录音
+            }
           }
         }
       } catch (err) {
@@ -250,21 +316,22 @@ export function useWakeWord() {
       tr.onunmute = () => console.log('[wake] 音频轨恢复 unmuted')
     }
     audioCtx.onstatechange = () => {
-      if (audioCtx.state === 'suspended' && !_stopped && !_paused) {
+      if (audioCtx.state === 'suspended' && isCurrent()) {
         console.warn('[wake] AudioContext 被挂起，尝试 resume')
         audioCtx.resume().catch(() => {})
       }
     }
     _watchdog = setInterval(() => {
-      if (_stopped || _paused) return
+      if (!isCurrent()) return
       const idle = Date.now() - lastFrameAt
       if (idle > 4000 || audioCtx.state !== 'running') {
         console.warn(`[wake] 看门狗触发重启: idle=${idle}ms ctx=${audioCtx.state} muted=${tr && tr.muted}`)
         clearInterval(_watchdog); _watchdog = null
         _stopAudio()
-        if (!_stopped && !_paused) {
-          _restartTimer = setTimeout(() => { _restartTimer = null; _runSherpa() }, 800)
-        }
+        _restartTimer = setTimeout(() => {
+          _restartTimer = null
+          if (isCurrent()) _runSherpa()
+        }, 800)
       }
     }, 2000)
   }
@@ -323,7 +390,23 @@ export function useWakeWord() {
       return
     }
     console.log(`[wake] 命中通过 peak=${peak.toFixed(4)} base=${base.toFixed(4)}`)
-    _matched()
+    _matched(base)
+  }
+
+  function _onStopHit() {
+    if (_stopped || _paused || _mode !== 'stop-only') return
+    const now = Date.now()
+    if (now - _lastStopAt < 1500) return
+    const peak = _recentMax(700)
+    // stop-only 已开启 AEC；扬声器播放时，真人喊声经过回声消除后的 RMS
+    // 可能低于唤醒词的能量门限。KWS 命中本身已提供声学置信度，不能再用
+    // wake 的原始麦克风峰值门槛把明确的“停/停止”静默丢掉。
+    _lastStopAt = now
+    console.log(`[wake] 停止词命中 peak=${peak.toFixed(4)}（不再应用 wake 能量门限）`)
+    _paused = true
+    state.value = 'matched'
+    _stopAudio()
+    try { _onStop?.() } catch (e) { console.error('[wake] onStop error:', e) }
   }
 
   // 命中：释放麦克风交给调用方开对话录音，并标记「暂停」（_paused），
@@ -331,7 +414,7 @@ export function useWakeWord() {
   // 【关键】绝不能设 _stopped=true（那是永久停止）或清空 _onWake——
   // 否则命中一次后 resume() 因 _stopped 直接 return、且回调已丢，唤醒永久停摆，
   // 表现为「喊小伴第一次可能有反应，之后再也喊不应」。
-  function _matched() {
+  function _matched(noiseBaseline = 0) {
     if (_stopped || _paused) return
     const now = Date.now()
     if (now - _lastWakeAt < 2500) return   // 2.5 秒冷却，防止连续误触发
@@ -340,9 +423,9 @@ export function useWakeWord() {
     state.value = 'matched'
     _stopAudio()
     if (_onWake) {
-      try { _onWake() } catch (e) { console.error('[wake] onWake error:', e) }
+      try { _onWake(noiseBaseline) } catch (e) { console.error('[wake] onWake error:', e) }
     }
   }
 
-  return { state, engine, lastText, start, stop, pause, resume }
+  return { state, engine, lastText, start, stop, pause, resume, get mode() { return _mode } }
 }

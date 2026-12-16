@@ -13,23 +13,20 @@ from config import LLM_MAX_TOKENS
 from agent.llm import chat_json   # 统一走智谱/DeepSeek（运行时可切换），不再依赖 Anthropic
 
 
-def _build_station_hint() -> str:
-    """从 STATION_MAP 生成车站提示文本，注入 LLM system prompt。"""
-    try:
-        from agenda.travel import STATION_MAP
-        cities = []
-        stations = []
-        for key, (sta, _code) in STATION_MAP.items():
-            if key.endswith("站"):
-                stations.append(f"{key}={sta}")
-            else:
-                cities.append(f"{key}→{sta}")
-        lines = ["城市→默认站: " + "，".join(sorted(cities))]
-        if stations:
-            lines.append("精确站名: " + "，".join(sorted(stations)))
-        return "\n".join(lines)
-    except Exception:
-        return "（车站数据暂未加载）"
+def _build_station_hint(mode: str = "train") -> str:
+    """站点覆盖全国数据库，提示模型保留原文，不要把输入限制在热门站表。"""
+    if mode == "airport":
+        return (
+            "全国各城市、机场及 IATA 三字码均由后端统一解析。"
+            "用户要查机票/航班时，from_station/to_station 必须保留原话中的"
+            "城市、机场全名、简称或三字码（例如“武汉天河机场”“成都天府”“TFU”），"
+            "不要改写成火车站，也不要自行虚构机场。"
+        )
+    return (
+        "全国各城市、火车站、机场及电报码/三字码均由后端统一解析。"
+        "请保留用户原话中的城市或具体站名（例如“武汉东”不要改写成“武汉”，"
+        "“南京站”不要改写成“南京南”）；不确定时原样填写，不要自行虚构车站。"
+    )
 
 
 _SYSTEM = """
@@ -146,10 +143,11 @@ _TRIP_ONLY_SYSTEM = """
 """
 
 
-async def parse_trip_with_llm(text: str) -> dict:
+async def parse_trip_with_llm(text: str, mode: str = "train") -> dict:
     """
     Trip-only LLM 解析器 —— 与主语音 parse_with_llm 使用不同的 system prompt，
     确保始终返回 trip 意图，不会误判为 add/query/delete/update。
+    mode=airport 时保留机场原文，由调用方按机场表解析。
 
     返回格式与 parse_with_llm 兼容：{ intent, trip:{...}, confidence, ambiguity, method }
     抛出异常由调用方处理（触发 fallback）。
@@ -161,13 +159,16 @@ async def parse_trip_with_llm(text: str) -> dict:
     result = await chat_json(
         [{"role": "user", "content": text}],
         system=_TRIP_ONLY_SYSTEM.format(today=today, weekday=weekday,
-                                        station_hint=_build_station_hint()),
+                                        station_hint=_build_station_hint(mode)),
         max_tokens=LLM_MAX_TOKENS,
     )
     result["method"] = "llm"
     # 强制 intent 为 trip（即使 LLM 输出异常）
     result["intent"] = "trip"
-    logger.info(f"Trip LLM 解析: conf={result.get('confidence')} "
-                f"from={result.get('trip',{{}}).get('from_station')} "
-                f"to={result.get('trip',{{}}).get('to_station')}")
+    # 注意：f-string 表达式里不要写 {{}}，那会被解析成 { {} }（含不可哈希 dict 的集合）
+    trip = result.get("trip") or {}
+    logger.info(
+        f"Trip LLM 解析: conf={result.get('confidence')} "
+        f"from={trip.get('from_station')} to={trip.get('to_station')}"
+    )
     return result

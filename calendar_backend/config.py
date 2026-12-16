@@ -44,12 +44,27 @@ WHISPER_MODEL_PATH = os.getenv(
 WHISPER_DEVICE = os.getenv("WHISPER_DEVICE", "cpu")
 WHISPER_COMPUTE_TYPE = os.getenv("WHISPER_COMPUTE_TYPE", "int8")
 WHISPER_LANGUAGE = os.getenv("WHISPER_LANGUAGE", "zh")
+# 模型池：每个槽位持有独立 WhisperModel，断网回退时可并行识别。
+# 0/1 表示单例（兼容旧行为）；medium int8 每份额外占约 1.5GB 内存，按机器内存设置。
+WHISPER_POOL_SIZE = max(1, int(os.getenv("WHISPER_POOL_SIZE", "2")))
+# 单实例内部 CPU 线程数；0 表示 faster-whisper 默认（4）。
+# 多槽位时适当调小，避免 N 个实例 × 4 线程过度争抢。
+WHISPER_CPU_THREADS = max(0, int(os.getenv("WHISPER_CPU_THREADS", "0")))
+# 池耗尽时最长等待秒数；超时抛错让上层回退 vosk，而不是无限排队。
+WHISPER_POOL_ACQUIRE_TIMEOUT = float(os.getenv("WHISPER_POOL_ACQUIRE_TIMEOUT", "120"))
 # 热词偏置：把领域词（唤醒词/城市名/日程词）喂给 beam search，减少专名误听
 # （如「小伴→小半」「北京→武汉」）。空格分隔；留空则用 whisper_asr 内置默认词表。
 WHISPER_HOTWORDS = os.getenv("WHISPER_HOTWORDS", "")
 # 解码前缀提示：种子一段符合领域风格的文本，进一步引导用词与标点；留空用内置默认。
 # 注意：超过 ~150 token 效果会下降，保持精简。
 WHISPER_INITIAL_PROMPT = os.getenv("WHISPER_INITIAL_PROMPT", "")
+# 在线 ASR（智谱）熔断器：连续失败达阈值后进入冷却，冷却期内跳过云通道直接走本地，
+# 避免断网/云服务故障时每次识别都先等云超时。冷却到期放一个探测请求，成功即恢复，
+# 失败则冷却加倍（封顶），联网恢复后自动切回。
+ASR_CLOUD_CIRCUIT_BREAKER = os.getenv("ASR_CLOUD_CIRCUIT_BREAKER", "1") not in ("0", "false", "False", "no", "No")
+ASR_CLOUD_FAILURE_THRESHOLD = int(os.getenv("ASR_CLOUD_FAILURE_THRESHOLD", "3"))
+ASR_CLOUD_COOLDOWN_SEC = float(os.getenv("ASR_CLOUD_COOLDOWN_SEC", "60"))
+ASR_CLOUD_MAX_COOLDOWN_SEC = float(os.getenv("ASR_CLOUD_MAX_COOLDOWN_SEC", "300"))
 
 # ── 音频前端预处理 ────────────────────────────────────────────────
 # WebRTC 降噪(NS)+自动增益(AGC)，ASR 前清洗 PCM；设 AUDIO_PREPROCESS=0 关闭

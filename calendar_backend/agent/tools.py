@@ -10,9 +10,10 @@
 """
 import json
 import inspect
+import re
 import urllib.parse
 import urllib.request
-from datetime import datetime
+from datetime import datetime, date as date_cls, timedelta
 from typing import Dict, Any, List, Callable
 
 try:
@@ -192,8 +193,33 @@ def _query_trains(args: Dict) -> str:
     to_station = (args.get("to_station") or "").strip()
     if not from_station or not to_station:
         return _err("查火车票需要 from_station 和 to_station（城市名或站名）")
-    start_date = args.get("start_date")
+    # 兼容 LLM 常传的 date（单日）： schema 里是 start_date/end_date，
+    # 若直接忽略 date，会退化成“今天起 7 天”，导致播报/打开错误日期。
+    # start_date 语义是“出发日期”，只有显式传 end_date 才查多天。
+    date_only = args.get("date")
+    start_date = args.get("start_date") or date_only
     end_date = args.get("end_date")
+    if not start_date:
+        return _err("查火车票还缺少出发日期 start_date；请询问用户具体哪一天，不要默认查今天起七天")
+    if start_date and not end_date:
+        end_date = start_date  # 明确单日：不要默认展开成 7 天
+    # 日期校验：长会话里模型可能被历史旧时间带偏，把“明天”算成过去日期，
+    # 导致查到 12306 对过去日期返回的空响应，被误报成“网络错误”。
+    # 这里拦截过去/非法日期，并明确告知今天日期，强制模型用 get_current_time 重算。
+    today = datetime.now().date()
+    for _label, _val in (("出发日期", start_date), ("返程日期", end_date)):
+        if not _val:
+            continue
+        try:
+            _d = datetime.strptime(_val, "%Y-%m-%d").date()
+        except ValueError:
+            return _err(f"{_label}格式不正确：{_val}，请使用 YYYY-MM-DD")
+        if _d < today:
+            return _err(
+                f"{_label}={_val} 是过去的日期（今天是 {today.strftime('%Y-%m-%d')}），"
+                f"12306 不提供过去日期的余票查询。请先调用 get_current_time 确认当前日期，"
+                f"再重新推算用户要查询的日期。"
+            )
     try:
         from agenda.train_query import query_trains
         result = query_trains(
@@ -208,6 +234,10 @@ def _query_trains(args: Dict) -> str:
             for t in day.get("trains", [])[:8]:   # 每天最多 8 条，控 token
                 trains.append({
                     "train_no": t.get("train_no"),
+                    # 城市级查询时这里是该车次的实际到发站（如“武汉→北京西”），
+                    # 而不是查询用的默认枢纽；播报时优先用这两个字段。
+                    "from_station": t.get("from_station") or "",
+                    "to_station": t.get("to_station") or "",
                     "depart_time": t.get("depart_time"),
                     "arrive_time": t.get("arrive_time"),
                     "duration": t.get("duration"),
@@ -218,15 +248,43 @@ def _query_trains(args: Dict) -> str:
                     "date": day.get("date"),
                 })
             slim_days.append({"date": day.get("date"), "trains": trains})
-        total = sum(len(d.get("trains") or []) for d in slim_days)
+        if result.get("method") == "invalid_station":
+            return _err(result.get("hint") or "无法识别出发或到达车站，请补充城市或具体站名")
+        query_status = result.get("status") or "ok"
+        if query_status == "query_failed":
+            return _err(result.get("hint") or "12306 查询失败，未能确认是否有车次；请稍后重试")
+        returned = sum(len(d.get("trains") or []) for d in slim_days)
+        total = sum(int(d.get("total_count") or 0) for d in days) or returned
+        available = sum(int(d.get("available_count") or 0) for d in days)
         msg = (f"查询完成，数据来源：{result.get('method')}"
-               f"（live=实时12306，fallback=无cookie降级），共 {total} 趟车次。仅查询，未预订。")
-        if total == 0:
-            msg += "未查到任何车次，请明确告诉用户没查到，不要凭记忆编造任何车次号、时刻或票价。"
+               f"（live=实时12306，fallback=无cookie降级）。"
+               f"匹配车次共 {total} 趟，其中当前标记可订 {available} 趟；"
+               f"以下仅为优先推荐的 {returned} 条，不是全部结果。"
+               "每趟车的 from_station/to_station 是该车次真实的出发站/到达站，"
+               "播报具体车次时必须使用这两个站名（例如“终到北京西”），"
+               "不得用查询输入的城市名或默认枢纽站替代；只有不针对具体车次的总体描述"
+               "才可用 from_display/to_display 的城市名。"
+               "播报时必须说明这是优先推荐，并告诉用户还有更多车次可以继续查询，"
+               "不得把推荐条数说成全部总数。仅查询，未预订。")
+        if query_status == "partial_failure":
+            failed = result.get("failed_days") or []
+            msg += f"注意：{len(failed)} 个日期查询失败、尚未确认，不得说这些日期无车；请明确告知用户只确认了成功日期。"
+        elif total == 0 and result.get("no_train_days"):
+            msg += "成功响应的日期未查到直达车次，请如实说明，不要凭记忆编造任何车次号、时刻或票价。"
         return _ok({
             "method": result.get("method"),
+            "query_status": query_status,
+            "failed_days": result.get("failed_days") or [],
             "from": from_station,
             "to": to_station,
+            # 解析后的展示名（城市级输入时是城市名，如“北京”，不是默认枢纽“北京南”）
+            "from_display": result.get("from_station") or from_station,
+            "to_display": result.get("to_station") or to_station,
+            "from_is_city": bool(result.get("from_is_city")),
+            "to_is_city": bool(result.get("to_is_city")),
+            "total_count": total,
+            "available_count": available,
+            "returned_count": returned,
             "days": slim_days,
             # 明确告知模型：本工具只查票/给跳转链接，没有也不可能产生订单
             "booking_status": "not_booked",
@@ -279,27 +337,69 @@ def _query_flights(args: Dict) -> str:
     from_city = (args.get("from_city") or "").strip()
     to_city = (args.get("to_city") or "").strip()
     date = args.get("date")
+    day_period = str(args.get("departure_time") or "").strip()
     if not from_city or not to_city:
         return _err("查机票需要 from_city 和 to_city")
+    if not date:
+        return _err("查机票还缺少出发日期 date；请询问用户具体哪一天，不要自行默认明天")
     # 城市名 → 机场三字码
     try:
-        from crud import get_stations_by_city
-        from_airports = get_stations_by_city(from_city, station_type="airport")
-        to_airports = get_stations_by_city(to_city, station_type="airport")
-        if not from_airports:
-            return _err(f"没找到「{from_city}」的机场，请确认城市名")
-        if not to_airports:
-            return _err(f"没找到「{to_city}」的机场，请确认城市名")
-        from_code = from_airports[0].get("station_code", "")
-        to_code = to_airports[0].get("station_code", "")
+        from routes.flights import _resolve_flight_endpoints
+        from_codes, from_error = _resolve_flight_endpoints(from_city, "出发")
+        to_codes, to_error = _resolve_flight_endpoints(to_city, "到达")
+        if from_error or to_error:
+            return _err(from_error or to_error)
     except Exception as e:
         logger.exception("机场查询失败")
         return _err(f"机场查询失败：{e}")
+    # 日期校验：长会话里模型可能被历史旧时间带偏，把“明天”算成过去日期，
+    # 导致飞猪对过去日期返回空响应（query_status=ok 但无航班），被误报成“查不到航班”。
+    # 这里拦截过去/非法日期，明确告知今天日期，强制模型用 get_current_time 重算。
+    if date:
+        try:
+            _d = datetime.strptime(date, "%Y-%m-%d").date()
+        except ValueError:
+            return _err(f"出发日期格式不正确：{date}，请使用 YYYY-MM-DD")
+        _today = datetime.now().date()
+        if _d < _today:
+            return _err(
+                f"出发日期={date} 是过去的日期（今天是 {_today.strftime('%Y-%m-%d')}），"
+                f"无法查询过去日期的机票。请先调用 get_current_time 确认当前日期，"
+                f"再重新推算用户要查询的日期。"
+            )
     try:
-        from routes.flights import search_flights
-        resp = search_flights(from_code=from_code, to_code=to_code, date=date)
+        from routes.flights import search_flights, search_flights_route
+        if len(from_codes) == 1 and len(to_codes) == 1:
+            from_code, to_code = from_codes[0], to_codes[0]
+            resp = search_flights(from_code=from_code, to_code=to_code, date=date)
+        else:
+            # City-level queries (for example Shanghai) cover all airports;
+            # a explicitly named airport still resolves to one code above.
+            from_code, to_code = ",".join(from_codes), ",".join(to_codes)
+            resp = search_flights_route(from_code=from_city, to_code=to_city, date=date)
         data = resp.get("data", {}) if isinstance(resp, dict) else {}
-        flights = data.get("flights", []) or []
+        query_status = data.get("query_status") or "ok"
+        if query_status == "query_failed":
+            return _err(data.get("error") or data.get("hint") or "航班查询失败，未能确认是否有航班；请稍后重试或前往携程查看")
+        all_flights = data.get("flights", []) or []
+        if day_period:
+            def in_period(f):
+                try:
+                    hour = int(str(f.get("depart_time") or "99:99").split(":", 1)[0])
+                except (TypeError, ValueError):
+                    return False
+                if day_period in ("早上", "早晨", "上午"):
+                    return 5 <= hour < 12
+                if day_period == "中午":
+                    return 11 <= hour < 14
+                if day_period == "下午":
+                    return 12 <= hour < 18
+                if day_period in ("晚上", "傍晚", "夜里"):
+                    return 18 <= hour <= 23
+                return True
+            flights = [f for f in all_flights if in_period(f)]
+        else:
+            flights = all_flights
         ctrip_url = data.get("ctrip_url") or ""
         cached = bool(data.get("cached", False))
         slim = []
@@ -317,12 +417,24 @@ def _query_flights(args: Dict) -> str:
                 "ctrip_url": f.get("ctrip_url") or ctrip_url,
                 "airline_page_url": _airline_page_url(f.get("flightno")),
             })
-        msg = f"找到 {len(slim)} 个航班"
+        all_total = int(data.get("count") or len(all_flights) or 0)
+        route_total = len(flights) if day_period else all_total
+        msg = f"本次找到 {route_total} 个航班"
+        if day_period:
+            msg += f"（按{day_period}出发筛选；全天原始结果 {all_total} 个）"
+        msg += f"，以下提供 {len(slim)} 条用于摘要"
+        if route_total > len(slim):
+            msg += "；播报时说明这是优先推荐，还有更多航班可继续查询，不得把推荐条数说成全部"
+        if data.get("from_airports") or data.get("to_airports"):
+            msg += "；已按用户城市合并所有机场，不要再次要求用户在这些机场中选择"
+        if query_status == "partial_failure":
+            errors = data.get("partial_errors") or []
+            msg += f"；另有{len(errors)}个机场航线组合查询失败、尚未确认，必须明确说明，不得把当前结果称为所有机场的全部航班"
         if cached:
             msg += "（命中缓存，未消耗API次数）"
         msg += "。票价和余票实时变动，请以携程为准，已附携程链接"
-        if not slim:
-            msg += "。未查到任何航班，请明确告诉用户没查到，不要凭记忆编造任何航班号、时刻或价格"
+        if not slim and query_status == "ok":
+            msg += "。成功查询的航线未返回航班，请如实说明，不要凭记忆编造任何航班号、时刻或价格"
         return _ok({
             "from_city": from_city, "from_code": from_code,
             "to_city": to_city, "to_code": to_code,
@@ -333,6 +445,12 @@ def _query_flights(args: Dict) -> str:
             # 首个航班的航司官网页：前端识别到航司域名/飞常准会自动打开
             "page_url": _airline_page_url(slim[0]["flightno"]) if slim else (ctrip_url or ""),
             "flights": slim,
+            "query_status": query_status,
+            "partial_errors": data.get("partial_errors") or [],
+            "total_count": route_total,
+            "all_day_total": all_total,
+            "departure_time_filter": day_period,
+            "returned_count": len(slim),
             # 明确告知模型：本工具只查航班/给携程链接，没有也不可能产生订单
             "booking_status": "not_booked",
             "notice": "仅查询结果与携程购票链接，未预订、未下单、未出票；用户选定后只能引导其本人打开链接登录付款。",
@@ -422,16 +540,46 @@ _WEATHER_CN_CODES: Dict[str, str] = {
 }
 
 
-def _weather_cn_page_url(city: str) -> str:
+def _weather_cn_page_url(city: str, target_date: str = "") -> str:
     """城市 → 中国天气网官网页面 URL（未命中回退首页）。"""
     code = _WEATHER_CN_CODES.get((city or "").strip())
     if code:
+        # 中国天气网 15 日预报页覆盖未来日期；实时页只适合今天。
+        if target_date and target_date != date_cls.today().isoformat():
+            return f"https://www.weather.com.cn/weather15d/{code}.shtml"
         return f"https://www.weather.com.cn/weather1d/{code}.shtml"
     return "https://www.weather.com.cn/"
 
 
+def _resolve_weather_date(value: Any) -> tuple[str, int]:
+    """返回 (目标日期, 距今天数)。空值/今天走实时；明天等走逐日预报。"""
+    today = date_cls.today()
+    raw = str(value or "").strip()
+    if not raw or raw in ("今天", "今日", "现在", "当前"):
+        return today.isoformat(), 0
+    if raw in ("明天", "明日"):
+        offset = 1
+    elif raw in ("后天",):
+        offset = 2
+    elif raw in ("大后天",):
+        offset = 3
+    else:
+        try:
+            target = datetime.strptime(raw[:10], "%Y-%m-%d").date()
+        except ValueError:
+            raise ValueError("天气日期需为 YYYY-MM-DD、今天、明天或后天")
+        offset = (target - today).days
+    if offset < 0 or offset > 15:
+        raise ValueError("只能查询今天起未来 15 天内的天气")
+    return (today + timedelta(days=offset)).isoformat(), offset
+
+
 # ── 天气：Open-Meteo 实时数据（免 key，真实）─────────────────────────
 def _query_weather(args: Dict, session_id: str = "") -> str:
+    try:
+        target_date, day_offset = _resolve_weather_date(args.get("date"))
+    except ValueError as e:
+        return _err(str(e))
     city = (args.get("city") or "").strip()
     if not city and session_id:
         # 用户只说「今天天气怎么样」时默认查当前城市；没有定位才让 Agent 追问。
@@ -468,36 +616,63 @@ def _query_weather(args: Dict, session_id: str = "") -> str:
     url = (f"https://api.open-meteo.com/v1/forecast?latitude={lat}&longitude={lon}"
            "&current=temperature_2m,relative_humidity_2m,apparent_temperature,weather_code,wind_speed_10m"
            "&daily=weather_code,temperature_2m_max,temperature_2m_min,precipitation_probability_max"
-           "&timezone=Asia%2FShanghai&forecast_days=1")
+           f"&timezone=Asia%2FShanghai&forecast_days={min(16, day_offset + 1)}")
     try:
         req = urllib.request.Request(url, headers={"User-Agent": "voice-calendar/1.0"})
         with urllib.request.urlopen(req, timeout=15) as r:
-            d = json.loads(r.read().decode("utf-8"))
+            d = json.loads(r.read().decode("utf-8-sig"))
     except Exception as e:
         logger.exception("天气请求失败")
         return _err(f"获取{city}天气失败：{e}")
     cur = d.get("current", {}) or {}
     daily = d.get("daily", {}) or {}
-    cond = _WMO_CN.get(cur.get("weather_code"), "未知")
-    today_cond = _WMO_CN.get((daily.get("weather_code") or [None])[0], "")
+    times = daily.get("time") or []
+    try:
+        day_index = times.index(target_date)
+    except ValueError:
+        day_index = day_offset if day_offset < len(times) else None
+    if day_index is None or day_index >= len(times):
+        return _err(f"{city}暂时没有 {target_date} 的预报，请稍后重试")
+
+    def daily_value(name: str):
+        values = daily.get(name) or []
+        return values[day_index] if day_index < len(values) else None
+
+    day_cond = _WMO_CN.get(daily_value("weather_code"), "未知")
+    high = daily_value("temperature_2m_max")
+    low = daily_value("temperature_2m_min")
+    precip = daily_value("precipitation_probability_max")
     data = {
         "city": city,
+        "target_date": target_date,
+        "is_forecast": day_offset > 0,
         "updated_at": cur.get("time"),
-        "temperature": cur.get("temperature_2m"),
-        "feels_like": cur.get("apparent_temperature"),
-        "condition": cond,
-        "humidity": cur.get("relative_humidity_2m"),
-        "wind_speed": cur.get("wind_speed_10m"),
-        "today_high": (daily.get("temperature_2m_max") or [None])[0],
-        "today_low": (daily.get("temperature_2m_min") or [None])[0],
-        "today_precip_prob": (daily.get("precipitation_probability_max") or [None])[0],
-        "today_condition": today_cond,
+        "condition": day_cond,
+        "high": high,
+        "low": low,
+        "precip_prob": precip,
+        # 保留旧字段，避免既有播报/前端读取断裂；未来日期时它们也指向目标日。
+        "today_high": high,
+        "today_low": low,
+        "today_precip_prob": precip,
+        "today_condition": day_cond,
         "unit": "℃",
         # 中国天气网官网对应城市页：前端识别到 weather.com.cn 会自动用浏览器打开，
         # 用户可边听小伴念、边看官网页面（未命中城市编码时回退官网首页）。
-        "page_url": _weather_cn_page_url(city),
+        "page_url": _weather_cn_page_url(city, target_date),
     }
-    return _ok(data, f"{city}实时天气：{cond}，{data['temperature']}度，体感{data['feels_like']}度")
+    if day_offset == 0:
+        data.update({
+            "temperature": cur.get("temperature_2m"),
+            "feels_like": cur.get("apparent_temperature"),
+            "condition": _WMO_CN.get(cur.get("weather_code"), day_cond),
+            "humidity": cur.get("relative_humidity_2m"),
+            "wind_speed": cur.get("wind_speed_10m"),
+        })
+        msg = f"{city}今天实时天气：{data['condition']}，{data['temperature']}度，体感{data['feels_like']}度"
+    else:
+        msg = f"{city}{target_date}天气预报：{day_cond}，{low}到{high}度，降水概率{precip}%"
+    return _ok(data, msg)
 
 
 # ── 定位：读前端传来的用户当前位置 ──────────────────────────────────
@@ -560,12 +735,51 @@ def _search_poi(args: Dict, session_id: str = "") -> str:
 
 
 # ── 导航：生成高德导航链接（打开浏览器/高德 App，语音导航交给高德）──
+def _geocode_place_with_fallback(place: str, city: str = ""):
+    """查询地点；校门/校区未收录时回退到学校主体，并返回实际查询词。"""
+    from agent.map_tools import geocode
+
+    original = (place or "").strip()
+    if not original:
+        return None, original, False
+    result = geocode(original, city=city) if city else geocode(original)
+    if not result and city:
+        result = geocode(original)
+    if result:
+        return result, original, False
+
+    core = re.sub(r"(?:[东南西北中]门(?:口)?|正门|校门|门口)$", "", original).strip()
+    if "大学" in core:
+        core = core.split("大学", 1)[0] + "大学"
+    elif "学院" in core:
+        core = core.split("学院", 1)[0] + "学院"
+    else:
+        core = re.sub(r"[一-鿿]{2,8}校区$", "", core).strip()
+    if len(core) < 4 or core == original:
+        return None, original, False
+    result = geocode(core, city=city) if city else geocode(core)
+    if not result and city:
+        result = geocode(core)
+    return result, core, bool(result)
+
+
 def _navigate_to(args: Dict, session_id: str = "") -> str:
     dest = (args.get("destination") or "").strip()
+    origin = (args.get("origin") or "").strip()
     if not dest:
         return _err("导航需要 destination（要去哪，地名或地址）")
-    # 取当前定位 + 城市（城市用于地名消歧：如「东湖」优先在当前城市搜，避免跳到南昌东湖区）
+    raw_mode = str(args.get("mode") or "car").strip().lower()
+    mode = {"driving": "car", "drive": "car", "驾车": "car", "开车": "car",
+            "walking": "walk", "步行": "walk", "走路": "walk",
+            "transit": "bus", "公交": "bus", "地铁": "bus",
+            "riding": "ride", "cycling": "ride", "骑行": "ride", "骑车": "ride"}.get(raw_mode, raw_mode)
+    if mode not in ("car", "walk", "bus", "ride"):
+        mode = "car"
+    # 城市用于地名消歧：如「东湖」优先在当前城市搜，避免跳到南昌东湖区。
+    # 用户明确说出的 origin 优先于 IP/浏览器定位，不能再悄悄换回“我的位置”。
     from_lat = from_lon = None
+    from_name = "我的位置"
+    from_coord = None
     city = ""
     if session_id:
         from agent.session_store import get_session_location
@@ -583,6 +797,24 @@ def _navigate_to(args: Dict, session_id: str = "") -> str:
                     pass
     try:
         from agent.map_tools import geocode, navigation_url
+        origin_query = origin
+        if origin:
+            og, origin_query, origin_approximate = _geocode_place_with_fallback(origin, city)
+            if not og:
+                return _err(f"没查到起点「{origin}」的位置，请把起点说得更具体一些（例如加上城市或校区名）")
+            from_lat, from_lon = og["lat"], og["lon"]
+            resolved_origin = (og.get("name") or origin_query).strip() or origin_query
+            from_name = (
+                f"{origin_query}（原说法：{origin}）"
+                if origin_query != origin else resolved_origin
+            )
+            from_coord = "gaode" if og.get("source") == "amap" else "wgs84"
+            if not city:
+                try:
+                    from agent.map_tools import get_city
+                    city = (get_city(from_lat, from_lon) or "").strip()
+                except Exception:
+                    pass
         g = geocode(dest, city=city)
         if not g and city:
             g = geocode(dest)   # 限定城市没查到，放宽到全国再试一次
@@ -593,10 +825,11 @@ def _navigate_to(args: Dict, session_id: str = "") -> str:
         return _err(f"没查到「{dest}」的位置，请换个说法")
     coord = "gaode" if g.get("source") == "amap" else "wgs84"
     nav_url = navigation_url(g["lat"], g["lon"], dest,
-                             from_lat=from_lat, from_lon=from_lon, coord=coord)
-    # 有当前定位时，顺带算驾车路线距离/预计耗时：小伴先把关键数据报给用户，再打开高德
+                             from_lat=from_lat, from_lon=from_lon, coord=coord, mode=mode,
+                             from_name=from_name, from_coord=from_coord)
+    # 驾车路线估算仅适用于 car；步行/公交/骑行不能报“开车大约多久”。
     distance_km = duration_min = None
-    if from_lat is not None and from_lon is not None:
+    if mode == "car" and from_lat is not None and from_lon is not None:
         try:
             from agent.map_tools import driving_route
             route = driving_route(from_lat, from_lon, g["lat"], g["lon"])
@@ -605,11 +838,21 @@ def _navigate_to(args: Dict, session_id: str = "") -> str:
         if route and route.get("distance_m"):
             distance_km = round(route["distance_m"] / 1000, 1)
             duration_min = max(1, round(route["duration_s"] / 60))
-    msg = "已生成导航链接，会帮你打开高德导航，听着高德的语音播报走就行"
+    mode_label = {"car": "驾车", "walk": "步行", "bus": "公交", "ride": "骑行"}[mode]
+    origin_approximate = bool(origin and origin_query != origin)
+    msg = f"已生成{mode_label}导航链接，会帮你打开高德导航，听着高德的语音播报走就行"
+    if origin_approximate:
+        msg = f"地图暂未收录「{origin}」，起点已先定位到{origin_query}主体。" + msg
     if distance_km is not None:
-        msg = f"到{dest}约【{distance_km}公里】，开车大约【{duration_min}分钟】。" + msg
+        duration_label = "步行" if mode == "walk" else "开车"
+        msg = f"到{dest}约【{distance_km}公里】，{duration_label}大约【{duration_min}分钟】。" + msg
     return _ok({
         "destination": dest,
+        "origin": origin,
+        "origin_query": origin_query if origin else "",
+        "origin_approximate": origin_approximate,
+        "from_name": from_name,
+        "mode": mode,
         "address": g.get("address"),
         "lat": g["lat"], "lon": g["lon"],
         "from_here": from_lat is not None,
@@ -642,13 +885,13 @@ def _set_location(args: Dict, session_id: str = "") -> str:
                         loc["city"] = cur_city
                 except Exception:
                     pass
-        g = geocode(address, city=cur_city) if cur_city else geocode(address)
-        if not g:
-            g = geocode(address)   # 带城市没查到，放宽到全国再试一次
+        g, resolved_query, approximate = _geocode_place_with_fallback(address, cur_city)
         if not g:
             return _err(f"没查到「{address}」的位置，请换个更具体的说法（比如加上城市或校区名）")
         lat, lon = g["lat"], g["lon"]
-        full_addr = (g.get("address") or "").strip() or address
+        full_addr = (g.get("address") or "").strip() or resolved_query
+        if approximate:
+            full_addr = f"{resolved_query}（你说的是{address}，已定位到地点主体）"
         city = ""
         # 逆地理补全详细地址 + 城市（城市供后续地名消歧）
         try:
@@ -658,6 +901,8 @@ def _set_location(args: Dict, session_id: str = "") -> str:
             city = (get_city(lat, lon) or "").strip()
         except Exception:
             pass
+        if approximate and "已定位到地点主体" not in full_addr:
+            full_addr = f"{full_addr}（你说的是{address}，已定位到{resolved_query}主体）"
         from agent.session_store import pin_session_location
         pin_session_location(session_id, lat, lon, full_addr, city)
         return _ok({
@@ -796,14 +1041,14 @@ _SCHEMAS: List[Dict] = [
             "parameters": {
                 "type": "object",
                 "properties": {
-                    "from_station": {"type": "string", "description": "出发城市或站名，如「北京」「北京南」。必填。"},
-                    "to_station": {"type": "string", "description": "到达城市或站名。必填。"},
-                    "start_date": {"type": "string", "description": "出发日期 YYYY-MM-DD，默认今天。"},
+                    "from_station": {"type": "string", "description": "出发城市或站名，如「北京」「北京南」。必填。用户说了具体站名（含「XX站」「XX东/南/西/北」「XX虹桥」）必须原样保留，禁止简化成城市名。"},
+                    "to_station": {"type": "string", "description": "到达城市或站名。必填。用户说了具体站名必须原样保留，禁止简化成城市名。"},
+                    "start_date": {"type": "string", "description": "出发日期 YYYY-MM-DD，必填。用户说今天/明天/后天时按本轮真实日期换算；完全没说日期必须先追问，不得默认今天或展开成七天。只查某一天时传这一个字段即可。"},
                     "end_date": {"type": "string", "description": "结束日期 YYYY-MM-DD，查多天时传。"},
                     "train_type": {"type": "string", "description": "可选车型筛选：高铁/动车/普速。"},
                     "departure_time": {"type": "string", "description": "可选出发时段：凌晨/早上/上午/中午/下午/傍晚/晚上/夜间。"},
                 },
-                "required": ["from_station", "to_station"],
+                "required": ["from_station", "to_station", "start_date"],
             },
         },
     },
@@ -811,15 +1056,15 @@ _SCHEMAS: List[Dict] = [
         "type": "function",
         "function": {
             "name": "query_flights",
-            "description": "查询机票航班与参考票价，每条航班含携程预订链接 ctrip_url。传城市名，自动转换为机场三字码查询。用户问「查机票」「飞上海的航班」时调用。",
+            "description": "查询机票航班与参考票价，每条航班含携程预订链接 ctrip_url。出发/到达可传城市名、机场全名或机场三字码，自动转换。用户问「查机票」「飞上海的航班」时调用。",
             "parameters": {
                 "type": "object",
                 "properties": {
-                    "from_city": {"type": "string", "description": "出发城市名，如「北京」。必填。"},
-                    "to_city": {"type": "string", "description": "到达城市名。必填。"},
-                    "date": {"type": "string", "description": "出发日期 YYYY-MM-DD，默认明天。"},
+                    "from_city": {"type": "string", "description": "出发城市或机场，如「武汉」「武汉天河机场」「WUH」。必填。"},
+                    "to_city": {"type": "string", "description": "到达城市或机场，如「成都天府机场」「TFU」。必填。"},
+                    "date": {"type": "string", "description": "出发日期 YYYY-MM-DD。必填；用户说今天/明天/后天时先按本轮真实日期换算，未说日期必须追问，不得默认明天。"},
                 },
-                "required": ["from_city", "to_city"],
+                "required": ["from_city", "to_city", "date"],
             },
         },
     },
@@ -844,11 +1089,12 @@ _SCHEMAS: List[Dict] = [
         "type": "function",
         "function": {
             "name": "query_weather",
-            "description": "查询某城市的实时天气（温度、体感、天气现象、湿度、风力、今日高低温、降水概率）。数据来自 Open-Meteo，真实实时。用户问「天气怎么样」「北京冷不冷」「下雨吗」时调用。未说城市时可省略 city，由工具使用当前定位城市。",
+            "description": "查询某城市今天实时天气或未来日期预报（天气现象、高低温、降水概率）。数据来自 Open-Meteo。用户问「天气怎么样」「明天冷不冷」「后天会下雨吗」时调用。未说城市时可省略 city，由工具使用当前定位城市。",
             "parameters": {
                 "type": "object",
                 "properties": {
                     "city": {"type": "string", "description": "城市名，如「北京」「上海」。用户明确说了城市时填写；未说时省略，使用当前定位城市。"},
+                    "date": {"type": "string", "description": "目标日期：今天/明天/后天/大后天，或 YYYY-MM-DD。省略表示今天；说明明天时必须传明天或具体日期，不得仍按今天查询。"},
                 },
                 "required": [],
             },
@@ -886,6 +1132,8 @@ _SCHEMAS: List[Dict] = [
                 "type": "object",
                 "properties": {
                     "destination": {"type": "string", "description": "目的地，地名或地址，如「北京西站」「天安门」。必填。"},
+                    "origin": {"type": "string", "description": "可选起点。用户说「我现在在XX」「从XX出发/去Y」时必须填XX；未说明起点时省略，使用当前定位。"},
+                    "mode": {"type": "string", "enum": ["car", "walk", "bus", "ride"], "description": "出行方式：驾车car（默认）、步行walk、公交/地铁bus、骑行ride。用户明确说步行、坐公交、骑车时必须传对应值。"},
                 },
                 "required": ["destination"],
             },

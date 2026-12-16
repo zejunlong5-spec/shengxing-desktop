@@ -55,11 +55,44 @@ def _text_snippet(text: str, n: int = 60) -> str:
     return t[:n] + ("…" if len(t) > n else "")
 
 
-def _synthesize_edge(text: str, voice_id: str, rate_percent: str = "+0%", retries: int = 5) -> bytes:
+def _has_speakable_content(text: str) -> bool:
+    """是否含有可发音字符（字母/汉字/数字）。
+
+    纯标点、问号、省略号、emoji、Markdown 符号没有可朗读内容：
+    edge-tts 对这类文本会稳定地「连接成功但不发音频」，重试多少次都一样；
+    SAPI 则只写出 46 字节 WAV 头。必须在调用引擎前拦截，避免白等约 10 秒。
+    """
+    import unicodedata
+    for ch in (text or ""):
+        if unicodedata.category(ch)[0] in ("L", "N"):  # Letter / Number（含汉字）
+            return True
+    return False
+
+
+def _wav_duration_ms(data: bytes) -> int:
+    """返回 WAV 时长（毫秒）；无法解析时返回 -1（不据此判空）。"""
+    try:
+        import io
+        import wave
+        with wave.open(io.BytesIO(data), "rb") as wf:
+            rate = wf.getframerate()
+            frames = wf.getnframes()
+            return int(frames * 1000 / rate) if rate else 0
+    except Exception:
+        return -1
+
+
+# edge-tts 熔断：一次完整重试仍失败（通常是微软侧限流/网络中断）后，
+# 短时间内直接走 SAPI，避免长回复的每一句都重复等待 5~10 秒才出声。
+_edge_circuit_open_until = 0.0
+_EDGE_CIRCUIT_COOLDOWN = 60.0
+
+
+def _synthesize_edge(text: str, voice_id: str, rate_percent: str = "+0%", retries: int = 3) -> bytes:
     """用 edge-tts（微软神经网络语音，免费）合成，返回 mp3 字节。
 
     微软服务端偶发 close 1006 / 不发音频（限流 / IP 临时封禁 / 单音色抖动 / 网络抖动），
-    一旦失败就会让前端回退到机械的系统语音。这里用同一音色做退避重试（5 次）并加入
+    一旦失败就会让前端回退到机械的系统语音。这里用同一音色做退避重试（3 次）并加入
     随机抖动，既降低偶发抖动导致无声音的概率，也避免重试成功后突然换成另一个发音人。
     失败日志会带上文本片段与长度，便于区分「内容不可读」与「服务端抖动」。
     """
@@ -73,6 +106,10 @@ def _synthesize_edge(text: str, voice_id: str, rate_percent: str = "+0%", retrie
 
     # 重试始终使用用户选定的同一个音色。
     # 之前失败后轮换晓伊/云希等发音人，会让用户听到「说着说着突然换人」。
+    global _edge_circuit_open_until
+    if time.monotonic() < _edge_circuit_open_until:
+        raise RuntimeError("edge-tts 熔断中（近期连续失败，暂时走本地语音）")
+
     vid = voice_id
     snippet = _text_snippet(text)
     last_err: Optional[Exception] = None
@@ -82,6 +119,7 @@ def _synthesize_edge(text: str, voice_id: str, rate_percent: str = "+0%", retrie
             if audio:
                 if i > 0:
                     logger.info(f"TTS(edge) 第{i + 1}次尝试成功 voice={vid} ({len(audio)} bytes) text={snippet!r}")
+                _edge_circuit_open_until = 0.0   # 成功则关闭熔断
                 return audio
             last_err = RuntimeError("edge-tts 返回空音频")
             logger.warning(
@@ -93,8 +131,11 @@ def _synthesize_edge(text: str, voice_id: str, rate_percent: str = "+0%", retrie
                 f"edge-tts 第{i + 1}次失败 (voice={vid}, len={len(text)}): {str(e)[:140]} text={snippet!r}"
             )
         if i < retries - 1:
-            # 退避 0.5s / 1.0s / 1.5s / 2.0s + 随机抖动，避免固定节奏被服务端限流
-            time.sleep(0.5 * (i + 1) + random.uniform(0, 0.3))
+            # 退避 0.4s / 0.8s + 随机抖动，避免固定节奏被服务端限流
+            time.sleep(0.4 * (i + 1) + random.uniform(0, 0.25))
+    # 完整重试仍失败：打开短时熔断，后续句子直接走 SAPI，不再逐句空等
+    _edge_circuit_open_until = time.monotonic() + _EDGE_CIRCUIT_COOLDOWN
+    logger.warning(f"edge-tts 连续 {retries} 次失败，熔断 {_EDGE_CIRCUIT_COOLDOWN:.0f}s，期间直接使用本地语音")
     raise last_err  # type: ignore[misc]
 
 
@@ -140,6 +181,14 @@ def _synthesize_sapi(text: str, rate: float = 1.0) -> Optional[bytes]:
             stream.Close()
             with open(tmp.name, "rb") as f:
                 data = f.read()
+            duration_ms = _wav_duration_ms(data)
+            if duration_ms == 0:
+                # 纯标点/问号或 SAPI 未发声时只写出 46 字节 WAV 头。
+                # 必须判为空音频，不能当成功返回 200，否则前端会「静默播放」。
+                logger.warning(
+                    f"TTS(SAPI) 未生成任何音频帧 ({len(data)}B) text={_text_snippet(text)!r}"
+                )
+                return None
             return data if data else None
         finally:
             try:
@@ -185,6 +234,12 @@ def synthesize(
         raise ValueError("合成文本不能为空")
 
     text = text.strip()[:1000]  # 限制长度
+
+    # 纯标点/问号/emoji/Markdown 符号没有可发音字符，所有引擎都只会返回空音频。
+    # 立即失败，避免 edge 重试十余秒后用户仍听不到任何声音。
+    if not _has_speakable_content(text):
+        logger.info(f"TTS 跳过无可发音内容: {_text_snippet(text)!r}")
+        raise ValueError("没有可朗读的内容（仅含标点或符号）")
 
     # 1) edge-tts（免费、微软神经网络音色、无需 key）—— 主路径
     try:

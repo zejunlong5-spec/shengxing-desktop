@@ -9,12 +9,25 @@ files:
   - dist/**/*
   - electron/**/*
   - "!**/node_modules/*/{test,__tests__,tests,powered-test,example,examples}/**"
+  - "!electron/**/*.test.cjs"
   - "!**/*.{iml,o,hprof,orig,pyc,pyo,rbc,swp,csproj,sln,xproj}"
 extraMetadata:
   main: electron/main.cjs
 asar: true
+afterPack: "E:/OneDrive/文档/Trae-CN/default/.trae/skills/shengxing-build-verify/scripts/verify-after-pack.cjs"
+# 原生 .node 不能留在 asar 内；electron-builder 在 junction/可选依赖场景可能漏收
+# @koromix 平台包，因此下面 extraResources 再显式复制一份 koffi.node 双保险。
+asarUnpack:
+  - "**/*.node"
 # 把后端 calendar_backend 拷到 resources/calendar_backend，打包版才能找到 python 解释器与后端代码
 extraResources:
+  # koffi 运行时会搜索 process.resourcesPath/koffi/win32_x64/koffi.node。
+  # 缺失会导致 GetAsyncKeyState 不可用，桌宠右键菜单无法在点击其他窗口时自动关闭。
+  - from: node_modules/@koromix/koffi-win32-x64/win32_x64/koffi.node
+    to: koffi/win32_x64/koffi.node
+  # 外部 watchdog 必须是真实文件，不能留在 app.asar 内。
+  - from: electron/watchdog.cjs
+    to: watchdog.cjs
   - from: ../calendar_backend
     to: calendar_backend
     filter:
@@ -22,19 +35,48 @@ extraResources:
       - "!**/.venv_broken_backup/**"
       - "!**/.venv/**"
       - "!**/training/**"
+      - "!**/tests/**"
+      - "!**/.pytest_cache/**"
       - "!**/__pycache__/**"
       - "!**/*.pyc"
       - "!**/*.log"
       - "!**/*.bak"
       - "!**/saves/**"
       - "!**/*.db"
+      - "!**/*.db-*"
+      - "!**/*.sqlite"
+      - "!**/*.sqlite3"
+      - "!**/*.sqlite-*"
+      # 任何环境文件都不得进入安装包，包括 .env.test / .env.production；
+      # .env.example 也只是开发模板，运行时不需要。
+      - "!**/.env*"
+      - "!**/audio/**"
+      - "!**/test_audio/**"
+      - "!**/captures/**"
+      - "!**/models/faster-whisper-medium/**"
+      - "!**/models/**/*.zip"
       - "!**/net_test.txt"
+  # Local Python 3.12 runtime and installed wheels. The source .env is never
+  # packaged; Electron loads optional userData/.env instead.
+  - from: D:/timeplay/build/package-python-runtime
+    to: calendar_backend/python-runtime
+    filter:
+      - "**/*"
+      - "!**/__pycache__/**"
+      - "!**/*.pyc"
+      - "!**/pip/**"
+      - "!**/pip-*.dist-info/**"
+      - "!**/setuptools/**"
+      - "!**/setuptools-*.dist-info/**"
+      - "!**/tests/**"
+      - "!**/test/**"
+      - "!**/__pycache__/**"
 win:
   target:
     - target: nsis
       arch: [x64]
   icon: ../assets/app-icon.ico
-  artifactName: 声行-Setup-${version}.${ext}
+  artifactName: 声行安装程序.${ext}
 nsis:
   oneClick: false
   perMachine: false

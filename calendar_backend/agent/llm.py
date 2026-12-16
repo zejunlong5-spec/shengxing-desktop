@@ -33,7 +33,7 @@ except ImportError:
     pass
 
 from dataclasses import dataclass, field
-from typing import Any, AsyncIterator, Optional
+from typing import Any, AsyncIterator, Callable, Optional
 
 from loguru import logger
 from openai import AsyncOpenAI
@@ -121,16 +121,33 @@ def get_runtime_provider() -> Optional[str]:
     return _runtime_provider
 
 
+def provider_has_api_key(name: str) -> bool:
+    """只检查凭据是否存在，不构建客户端、不发起网络请求。"""
+    cfg = _PROVIDERS[name]
+    if os.getenv(cfg["api_key_env"], "").strip():
+        return True
+    fallback = cfg.get("api_key_fallback_env")
+    return bool(fallback and os.getenv(fallback, "").strip())
+
+
 def list_available_providers() -> list[str]:
     """返回已配置 API Key 的供应商列表（前端切换时只展示可用的）。"""
-    out = []
-    for name, cfg in _PROVIDERS.items():
-        has_key = bool(os.getenv(cfg["api_key_env"], "").strip())
-        if not has_key and cfg.get("api_key_fallback_env"):
-            has_key = bool(os.getenv(cfg["api_key_fallback_env"], "").strip())
-        if has_key:
-            out.append(name)
-    return out
+    return [name for name in _PROVIDERS if provider_has_api_key(name)]
+
+
+def get_status_provider(name: Optional[str] = None) -> Provider:
+    """解析用于展示的供应商配置，不因缺少 API Key 让状态接口失败。
+
+    真正的 LLM 调用仍必须走 get_provider() 并校验 Key；这里仅把空 Key
+    用于模型名、运行时覆盖和配置状态展示。
+    """
+    name = (name or _runtime_provider or os.getenv("LLM_PROVIDER", "zhipu")).strip().lower()
+    if name not in _PROVIDERS:
+        raise ValueError(f"未知 LLM 供应商: {name!r}，可选: {list(_PROVIDERS)}")
+    cfg = _PROVIDERS[name]
+    model = os.getenv(cfg["model_env"], "").strip() or cfg["default_model"]
+    base_url = os.getenv(cfg.get("base_url_env", ""), "").strip() or cfg["base_url"]
+    return Provider(name=name, base_url=base_url, api_key="", model=model)
 
 
 def get_provider(name: Optional[str] = None) -> Provider:
@@ -400,12 +417,36 @@ async def chat_stream(
         temperature=temperature,
         max_tokens=max_tokens,
         stream=True,
+        # OpenAI 兼容协议通常在最后一个空 choices chunk 返回用量。
+        # 不支持该参数的供应商在真正产出文本前会返回 400，下面做一次降级。
+        stream_options={"include_usage": True},
     )
     if tools:
         kwargs["tools"] = tools
 
-    stream = await client.chat.completions.create(**kwargs)
+    try:
+        stream = await client.chat.completions.create(**kwargs)
+    except Exception as exc:
+        message = str(exc).lower()
+        unsupported_option = (
+            getattr(exc, "status_code", None) == 400
+            and ("stream_options" in message or "include_usage" in message)
+            and any(word in message for word in (
+                "unknown", "unsupported", "unrecognized", "not support",
+                "invalid", "extra_forbidden", "unknown field",
+            ))
+        )
+        if not unsupported_option:
+            raise
+        kwargs.pop("stream_options", None)
+        stream = await client.chat.completions.create(**kwargs)
     async for chunk in stream:
+        usage = getattr(chunk, "usage", None)
+        if usage is not None:
+            yield {
+                "type": "usage",
+                "usage": usage.model_dump() if hasattr(usage, "model_dump") else dict(usage),
+            }
         if not chunk.choices:
             continue
         delta = chunk.choices[0].delta
@@ -428,6 +469,77 @@ async def chat_stream(
         finish = chunk.choices[0].finish_reason
         if finish:
             yield {"type": "done", "finish_reason": finish}
+
+
+async def chat_stream_accumulate(
+    messages: list[dict],
+    *,
+    system: Optional[str] = None,
+    provider: Optional[str] = None,
+    model: Optional[str] = None,
+    temperature: float = 0.3,
+    max_tokens: int = 1024,
+    tools: Optional[list[dict]] = None,
+    on_delta: Optional[Callable[[str], None]] = None,
+) -> LLMResponse:
+    """流式调用并累积成完整 LLMResponse（结构与 chat() 一致，可直接替换）。
+
+    content 增量通过 on_delta 回调实时推送（供 SSE 打字机）；tool_calls 按 index
+    累积还原。on_delta 为 None 时仍可用，但无增量推送（等价一次性拿结果）。
+
+    流式 usage 由 chat_stream 请求 include_usage 并从末尾 chunk 提取；
+    不支持该选项的供应商可能仍返回空 usage，不能据此推断未发生模型调用。
+    """
+    content_parts: list[str] = []
+    tool_calls_acc: dict[int, dict] = {}
+    usage: dict = {}
+    finish = ""
+    async for ev in chat_stream(
+        messages, system=system, provider=provider, model=model,
+        temperature=temperature, max_tokens=max_tokens, tools=tools,
+    ):
+        etype = ev.get("type")
+        if etype == "content":
+            piece = ev.get("content") or ""
+            if piece:
+                content_parts.append(piece)
+                if on_delta is not None:
+                    try:
+                        on_delta(piece)
+                    except Exception:   # noqa: BLE001 — 推送失败不能中断生成
+                        pass
+        elif etype == "tool_call_delta":
+            for tc in ev.get("tool_calls") or []:
+                idx = tc.get("index")
+                if idx is None:
+                    continue
+                slot = tool_calls_acc.setdefault(
+                    idx, {"id": "", "name": "", "arguments": []}
+                )
+                if tc.get("id"):
+                    slot["id"] = tc["id"]
+                if tc.get("name"):
+                    slot["name"] = tc["name"]
+                if tc.get("arguments"):
+                    slot["arguments"].append(tc["arguments"])
+        elif etype == "usage":
+            usage = ev.get("usage") or {}
+        elif etype == "done":
+            finish = ev.get("finish_reason") or ""
+    tool_calls = []
+    for idx in sorted(tool_calls_acc):
+        s = tool_calls_acc[idx]
+        tool_calls.append({
+            "id": s["id"],
+            "name": s["name"],
+            "arguments": "".join(s["arguments"]),
+        })
+    return LLMResponse(
+        content="".join(content_parts),
+        tool_calls=tool_calls,
+        usage=usage,
+        finish_reason=finish,
+    )
 
 
 # ──────────────────────────────────────────────────────────────

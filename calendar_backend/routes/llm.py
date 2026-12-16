@@ -5,10 +5,12 @@ from pydantic import BaseModel
 from loguru import logger
 
 from agent.llm import (
-    get_provider,
+    get_status_provider,
     get_runtime_provider,
     set_runtime_provider,
     list_available_providers,
+    provider_has_api_key,
+    _PROVIDERS,
 )
 
 router = APIRouter(prefix="/api/llm", tags=["llm"])
@@ -19,12 +21,17 @@ class SwitchReq(BaseModel):
 
 
 def _info() -> dict:
-    prov = get_provider()
+    prov = get_status_provider()
     return {
         "current": prov.name,
         "model": prov.model,
         "runtime_override": get_runtime_provider(),
         "available": list_available_providers(),
+        "providers": [
+            {"name": name, "configured": provider_has_api_key(name)}
+            for name in _PROVIDERS
+        ],
+        "current_configured": provider_has_api_key(prov.name),
     }
 
 

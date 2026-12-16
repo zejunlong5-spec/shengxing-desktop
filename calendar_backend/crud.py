@@ -1,4 +1,6 @@
 import os
+import re
+import unicodedata
 from datetime import datetime, timedelta
 from typing import Optional, List, Dict, Any
 from db import get_db
@@ -252,10 +254,294 @@ def get_stations(
         return result
 
 
+# 不能把“库车站”里的“车站”整体删掉，否则会错误得到“库”。
+# “XX车站”的泛称写法在匹配失败时再单独兜底。
+_TRAIN_SUFFIX_RE = re.compile(r"(?:火车站|站)$")
+_AIRPORT_SUFFIX_RE = re.compile(r"(?:国际机场|机场|国际|internationalairport|airport)$")
+_CITY_SUFFIX_RE = re.compile(r"(?:市|地区|自治州|盟)$")
+
+# 旧内置示例使用过、但已不在当前 12306 快照中的代码。保留输入兼容，
+# 查询时映射到现行代码，避免旧记录导致查票失败。
+_STATION_CODE_ALIASES = {
+    "NJN": "NJH",  # 南京站（现官方快照站名“南京”）
+    "SUH": "SZH",  # 苏州站（现官方快照站名“苏州”）
+}
+
+
+def _normalize_station_identity(value: str) -> str:
+    """只统一空白、标点和全半角，保留“站/机场/国际”等原始后缀。"""
+    text = unicodedata.normalize("NFKC", str(value or "")).strip().casefold()
+    return re.sub(r"[\s·•・,，。.\-—_/\\()（）\[\]【】]+", "", text)
+
+
+def _normalize_city_text(value: str) -> str:
+    """只统一城市行政写法，不能去掉“站/机场”，否则“南京站”会变成南京市。"""
+    return _CITY_SUFFIX_RE.sub("", _normalize_station_identity(value))
+
+
+def _normalize_station_text(value: str, station_type: Optional[str] = None) -> str:
+    """统一站点/城市写法中的空白、标点和常见行政/交通后缀。
+
+    只去除结尾的通用后缀，不删除“南/北/东/西”或机场专名，避免把
+    “武汉东”变成“武汉”、把“成都天府”变成“成都”。
+    """
+    text = _normalize_station_identity(value)
+    if station_type == "train":
+        text = _TRAIN_SUFFIX_RE.sub("", text)
+    elif station_type == "airport":
+        text = _AIRPORT_SUFFIX_RE.sub("", text)
+    return _normalize_city_text(text)
+
+
+def _station_candidates(rows: List[Dict], name: str, station_type: str) -> List[Dict]:
+    """在已限定类型/国家的站点集合中做确定性匹配。
+
+    优先级：代码 → 标准全名 → 去通用后缀全名 → 城市+站名 → 唯一专名包含。
+    任何一步出现多个候选都保留全部，交由上层要求补充城市，不随意取第一条。
+    """
+    raw = unicodedata.normalize("NFKC", str(name or "")).strip()
+    if not raw:
+        return []
+
+    code = raw.upper()
+    code_matches = [r for r in rows if str(r.get("station_code") or "").upper() == code]
+    if code_matches:
+        return code_matches
+
+    identity = _normalize_station_identity(raw)
+    exact_identity = [r for r in rows if identity == _normalize_station_identity(r.get("station_name"))]
+    if exact_identity:
+        return exact_identity
+
+    target = _normalize_station_text(raw, station_type)
+    if not target:
+        return []
+
+    def normalized(row: Dict) -> str:
+        return _normalize_station_text(row.get("station_name"), station_type)
+
+    def city_norm(row: Dict) -> str:
+        return _normalize_city_text(row.get("city"))
+
+    # 去通用后缀后的完整叫法：“武汉天河机场”→“武汉天河”，
+    # “上海虹桥火车站”→“上海虹桥”。
+    exact = [r for r in rows if target == normalized(r)]
+    if exact:
+        return exact
+
+    # 城市 + 站名（跨城市数据里可能存在同名站）
+    qualified = []
+    for row in rows:
+        c, n = city_norm(row), normalized(row)
+        if c and n and target in {c + n, n + c}:
+            qualified.append(row)
+    if qualified:
+        return qualified
+
+    # 输入已含城市时，允许“城市+专名”与标准全名互有长短，例如
+    # “成都天府”对应“成都天府国际机场”，“上海虹桥火车站”对应“上海虹桥”。
+    city_scoped = []
+    for row in rows:
+        c, n = city_norm(row), normalized(row)
+        if not c or c not in target or not n:
+            continue
+        short_name = n[len(c):] if n.startswith(c) else n
+        if len(short_name) >= 2 and (target in n or n in target or target.endswith(short_name)):
+            city_scoped.append(row)
+    if city_scoped:
+        # 若同时命中多个（例如“武汉”是城市，不应在这里返回所有站），
+        # 只在输入确实包含具体专名时采用；纯城市名由城市查询分支处理。
+        return city_scoped
+
+    # “北京车站/武汉车站”等泛称：仅当去掉“车站”后能精确匹配唯一站名时兜底。
+    if raw.endswith("车站") and len(raw) > 2:
+        generic_target = _normalize_station_text(raw[:-2], station_type)
+        generic_exact = [r for r in rows if generic_target == normalized(r)]
+        if generic_exact:
+            return generic_exact
+
+    # 只剩“天河”“虹桥”等专名时，只匹配去掉城市前缀后的完整专名，
+    # 或完整标准名的后缀。不能用任意前缀包含：例如“东京”不能因此
+    # 误选“东京城”，“武汉天河”则仍可命中“武汉天河国际机场”。
+    unique_name = []
+    for row in rows:
+        n, c = normalized(row), city_norm(row)
+        if len(target) < 2 or not n:
+            continue
+        short_name = n[len(c):] if c and n.startswith(c) else n
+        if target == short_name or n.endswith(target):
+            unique_name.append(row)
+    return unique_name
+
+
+def _station_city(row: Dict) -> str:
+    """返回站点所属城市；兼容历史数据把“南京站”误填进 city 的情况。"""
+    city = str(row.get("city") or "").strip()
+    name = str(row.get("station_name") or "").strip()
+    if not city:
+        return ""
+    if not _TRAIN_SUFFIX_RE.search(_normalize_station_identity(city)):
+        return city
+
+    # 例如旧补充记录 city=南京站、station_name=南京、code=NJN。
+    # 同代码的 12306 正常记录若存在，优先使用它的城市字段。
+    code = str(row.get("station_code") or "")
+    if code:
+        with get_db() as conn:
+            other = conn.execute(
+                "SELECT city FROM stations WHERE station_code=? "
+                "AND city NOT LIKE '%站' AND TRIM(city)<>'' LIMIT 1",
+                (code,),
+            ).fetchone()
+        if other and other["city"]:
+            return str(other["city"])
+
+    stripped = _TRAIN_SUFFIX_RE.sub("", city)
+    return _normalize_city_text(stripped) or city
+
+
+def _default_city_station(city_rows: List[Dict], raw: str, station_type: str) -> Dict:
+    """城市输入的默认站：热门城市用原枢纽，其他城市优先同名主站/高优先级站。"""
+    selected = dict(city_rows[0])
+    if station_type == "train":
+        try:
+            from agenda.travel import STATION_MAP
+            city = selected.get("city") or raw
+            mapped = STATION_MAP.get(raw) or STATION_MAP.get(city)
+            if mapped and mapped[1]:
+                match = next(
+                    (r for r in city_rows
+                     if str(r.get("station_code") or "").upper() == mapped[1].upper()
+                     or r.get("station_name") == mapped[0]),
+                    None,
+                )
+                if match:
+                    selected = dict(match)
+                else:
+                    selected.update({"station_name": mapped[0], "station_code": mapped[1]})
+                return selected
+        except Exception:
+            pass
+        city = selected.get("city") or raw
+        same_name = next((r for r in city_rows if r.get("station_name") == city), None)
+        if same_name:
+            return dict(same_name)
+        return dict(max(city_rows, key=lambda r: int(r.get("priority") or 0)))
+    return selected
+
+
+def resolve_station_query(
+    name: str,
+    station_type: str = "train",
+    country: Optional[str] = None,
+    city: Optional[str] = None,
+) -> Dict[str, Any]:
+    """把用户输入解析为城市、具体站点或需消歧的候选。
+
+    返回：
+      status=city       输入是城市，candidates 为该城市全部站点；selected 为默认站
+      status=station    唯一具体站点，selected 即该站
+      status=ambiguous  有多个候选，candidates 可供用户补充城市/国家
+      status=not_found  数据库无可靠匹配
+    """
+    raw = str(name or "").strip()
+    if not raw:
+        return {"status": "not_found", "query": raw, "selected": None, "candidates": []}
+
+    identity = _normalize_station_identity(raw)
+    explicit_station = (
+        (station_type == "train" and bool(_TRAIN_SUFFIX_RE.search(identity)))
+        or (station_type == "airport" and bool(_AIRPORT_SUFFIX_RE.search(identity)))
+    )
+
+    # 先查城市精确名/带“市”的写法。城市查询保留全部站点，不能把
+    # “成都市”误当成某个具体机场或车站；但“南京站/天河机场”是具体站点，
+    # 即使历史数据把它误填进 city，也不能优先按城市返回。
+    if not city and not explicit_station:
+        city_rows = get_stations_by_city_name(raw, station_type=station_type, country=country)
+        if not city_rows and country:
+            city_rows = get_stations_by_city_name(raw, station_type=station_type)
+        if city_rows:
+            for row in city_rows:
+                row["city"] = _station_city(row)
+            return {
+                "status": "city", "query": raw,
+                "selected": _default_city_station(city_rows, raw, station_type),
+                "candidates": city_rows,
+            }
+
+    rows = get_stations(station_type=station_type, country=country, city=city)
+    candidates = _station_candidates(rows, raw, station_type)
+    if not candidates and country and not city:
+        # 前端国家下拉可能停留在中国，但语音说了国外城市。限定范围无结果时
+        # 做一次全球精确解析；若全球有多个重名站，仍返回 ambiguous 让用户选择。
+        global_rows = get_stations(station_type=station_type)
+        global_candidates = _station_candidates(global_rows, raw, station_type)
+        if global_candidates:
+            rows, candidates = global_rows, global_candidates
+    # 同一物理站可能同时存在官方代码和旧内置代码。把旧代码归一到现行代码，
+    # 并优先保留城市字段正常的 12306 记录。
+    normalized_by_code: Dict[str, Dict] = {}
+    for row in candidates:
+        row = dict(row)
+        original_code = str(row.get("station_code") or "").upper()
+        canonical_code = _STATION_CODE_ALIASES.get(original_code, original_code)
+        if canonical_code != original_code:
+            canonical = next(
+                (r for r in rows
+                 if str(r.get("station_code") or "").upper() == canonical_code),
+                None,
+            )
+            if canonical:
+                row = dict(canonical)
+        row["station_code"] = canonical_code
+        row["city"] = _station_city(row)
+        key = row["station_code"] or str(row.get("id") or row.get("station_name"))
+        old = normalized_by_code.get(key)
+        if old is None or (
+            _TRAIN_SUFFIX_RE.search(_normalize_station_identity(old.get("city")))
+            and not _TRAIN_SUFFIX_RE.search(_normalize_station_identity(row.get("city")))
+        ):
+            normalized_by_code[key] = row
+    candidates = list(normalized_by_code.values())
+
+    if len(candidates) == 1:
+        return {"status": "station", "query": raw, "selected": candidates[0], "candidates": candidates}
+    if len(candidates) > 1:
+        return {"status": "ambiguous", "query": raw, "selected": None, "candidates": candidates[:50]}
+    return {"status": "not_found", "query": raw, "selected": None, "candidates": []}
+
+
+def get_stations_by_city_name(
+    city: str,
+    station_type: Optional[str] = None,
+    country: Optional[str] = None,
+) -> List[Dict]:
+    """按城市标准名查询，兼容“武汉市”等行政后缀，但不做模糊包含。"""
+    rows = get_stations(station_type=station_type, country=country, city=city)
+    if rows:
+        return rows
+    target = _normalize_city_text(city)
+    if not target:
+        return []
+    all_rows = get_stations(station_type=station_type, country=country)
+    return [r for r in all_rows if _normalize_city_text(r.get("city")) == target]
+
+
 def get_stations_by_city(city: str, station_type: Optional[str] = None,
                          country: Optional[str] = None) -> List[Dict]:
-    """查某城市的所有车站（可按类型/国家过滤）。"""
-    return get_stations(station_type=station_type, city=city, country=country)
+    """查某城市全部车站；具体站名/机场名/代码也可直接查询。
+
+    城市名返回该城市全部站点；若不是城市，则按具体站点匹配。多个重名
+    候选全部返回，由调用方消歧，不能静默取第一条。
+    """
+    rows = get_stations_by_city_name(city, station_type=station_type, country=country)
+    if rows:
+        return rows
+    if station_type not in {"train", "airport"}:
+        return []
+    rows = get_stations(station_type=station_type, country=country)
+    return _station_candidates(rows, city, station_type)
 
 
 def get_station_by_code(code: str) -> Optional[Dict]:
@@ -287,7 +573,8 @@ def _usable_station_cond(station_type: Optional[str], alias: str = "") -> str:
 
     - 国家 / 城市 / 站名都非空
     - 火车站必须有电报码（12306 查询依赖 station_code）
-    - 机场必须有 3 位 IATA 三字码（航班查询依赖三字码）
+    - 机场允许没有 IATA 三字码的通用/小型机场录入；在线航班查询时
+      再由航班接口明确提示“无可用三字码”，不能因此从城市/机场下拉消失。
     地铁站不强制电报码。
     """
     p = f"{alias}." if alias else ""
@@ -298,8 +585,6 @@ def _usable_station_cond(station_type: Optional[str], alias: str = "") -> str:
     )
     if station_type == "train":
         cond += f" AND {p}station_code IS NOT NULL AND TRIM({p}station_code) <> ''"
-    elif station_type == "airport":
-        cond += f" AND LENGTH(TRIM({p}station_code)) = 3"
     return cond
 
 
@@ -324,10 +609,15 @@ def get_cities(station_type: Optional[str] = None,
     seen = {}
     for r in rows:
         name = r["city"]
+        if name and station_type == "train":
+            # 兼容旧内置表把“南京站/苏州站”写进 city 的脏数据，避免城市下拉重复。
+            name = _normalize_city_text(_TRAIN_SUFFIX_RE.sub("", name))
         if name and name not in seen:
             ini, py = _pinyin_info(name)
             seen[name] = {"name": name, "country": r["country"],
                           "count": r["cnt"], "initial": ini, "pinyin": py}
+        elif name in seen:
+            seen[name]["count"] += r["cnt"]
     result = list(seen.values())
     result.sort(key=lambda d: (d["initial"] == "#", d["initial"], d["pinyin"]))
     return result
@@ -852,7 +1142,13 @@ def refresh_stations(force: bool = False) -> int:
     for name, (sname, scode) in STATION_MAP.items():
         if not scode or scode in existing_codes:
             continue
-        city = name if len(name) <= 3 else sname[:2]
+        # “南京站/苏州站”等具体站键不能直接当城市；城市统一取城市级键。
+        city = name if not name.endswith("站") else ""
+        if not city:
+            city = next((c for c, (n, _) in STATION_MAP.items()
+                         if not c.endswith("站") and n == sname), "")
+        if not city:
+            city = sname
         rows.append((city, sname, scode, "train", json.dumps([]), 1, json.dumps([]),
                      100 if city in ("北京", "上海", "广州", "深圳") else 5, "中国"))
 
@@ -891,6 +1187,11 @@ def refresh_stations(force: bool = False) -> int:
             rows,
         )
     _meta_set("stations_refreshed_at", datetime.now().strftime("%Y-%m-%d %H:%M:%S"))
+    try:
+        import intent
+        intent._KNOWN_PLACES_CACHE = None
+    except Exception:
+        pass
 
     counts: Dict[str, int] = {}
     country_counts: Dict[str, int] = {}

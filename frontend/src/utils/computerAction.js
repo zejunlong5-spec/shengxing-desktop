@@ -2,11 +2,11 @@
 export const COMPUTER_ACTIONS = new Set([
   'volume_up', 'volume_down', 'volume_mute',
   'media_play_pause', 'media_next', 'media_previous',
-  'screenshot', 'open_app',
+  'screenshot', 'start_screen_record', 'stop_screen_record', 'open_app',
 ])
 
 export const COMPUTER_APP_IDS = new Set([
-  'browser', 'notepad', 'calculator', 'explorer', 'wechat',
+  'browser', 'notepad', 'calculator', 'explorer', 'wechat', 'qq',
 ])
 
 const SUCCESS_TEXT = {
@@ -17,6 +17,8 @@ const SUCCESS_TEXT = {
   media_next: '已切换到下一首。',
   media_previous: '已切换到上一首。',
   screenshot: '截图已保存到图片文件夹的「声行」目录。',
+  start_screen_record: '已开始录屏。',
+  stop_screen_record: '录屏已停止并保存到图片文件夹的「声行」目录。',
   open_app: '好的，已经为你打开。',
 }
 

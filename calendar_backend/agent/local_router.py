@@ -26,6 +26,7 @@ from collections import Counter
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, Dict, Optional
+from urllib.parse import urlsplit, urlunsplit
 
 from loguru import logger
 
@@ -167,6 +168,33 @@ def _config_url() -> str:
     return os.getenv("SHENGXING_LOCAL_ROUTER_URL", "http://127.0.0.1:8001/v1").strip() or "http://127.0.0.1:8001/v1"
 
 
+def sanitize_url(url: Optional[str]) -> str:
+    """只保留健康检查可展示的 scheme/host/port/path，不回显凭据与 query。
+
+    重新构造 netloc，而不是从原字符串里删除片段，避免 userinfo、query 或
+    fragment 以编码/异常形式残留。无法解析或不是 HTTP(S) 时返回空字符串。
+    """
+    raw = (url or "").strip()
+    if not raw:
+        return ""
+    try:
+        parts = urlsplit(raw)
+        if parts.scheme.lower() not in {"http", "https"} or not parts.hostname:
+            return ""
+        host = parts.hostname
+        if ":" in host and not host.startswith("["):
+            host = f"[{host}]"
+        try:
+            port = parts.port
+        except ValueError:
+            return ""
+        netloc = f"{host}:{port}" if port is not None else host
+        path = parts.path or ""
+        return urlunsplit((parts.scheme.lower(), netloc, path, "", ""))
+    except Exception:
+        return ""
+
+
 def _config_model() -> str:
     return os.getenv("SHENGXING_LOCAL_ROUTER_MODEL", "gpt-3.5-turbo").strip() or "gpt-3.5-turbo"
 
@@ -200,7 +228,7 @@ def health_status() -> Dict[str, Any]:
     if not is_enabled():
         return {
             "enabled": False, "healthy": False,
-            "url": _config_url(), "model": _config_model(),
+            "url": sanitize_url(_config_url()), "model": _config_model(),
             "last_error_category": None, "probe_error_category": "disabled",
             "checked_at": None, "cached": False,
         }
@@ -209,6 +237,7 @@ def health_status() -> Dict[str, Any]:
         cached_val = _HEALTH_CACHE["value"]
         if cached_val is not None and (now - _HEALTH_CACHE["ts"]) < _HEALTH_TTL:
             out = dict(cached_val)
+            out["url"] = sanitize_url(out.get("url"))
             out["cached"] = True
             return out
     probed = _probe_health()
@@ -218,7 +247,7 @@ def health_status() -> Dict[str, Any]:
     result = {
         "enabled": True,
         "healthy": bool(probed["healthy"]),
-        "url": _config_url(),
+        "url": sanitize_url(_config_url()),
         "model": _config_model(),
         "last_error_category": last_cat,
         "probe_error_category": probed["error_category"],

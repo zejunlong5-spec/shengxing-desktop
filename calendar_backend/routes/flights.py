@@ -106,59 +106,80 @@ def _normalize(rec: dict) -> dict:
 
 
 def _ctrip_url(from_code: str, to_code: str, dep_date: str) -> str:
-    """携程当前有效深链：/online/list/oneway-{机场码小写}0-{机场码小写}0
-    旧 /oneway/城市码-城市码 已失效会重定向到首页（实测 2026-12）。"""
+    """携程当前有效深链（实测 2026-12-12）：/online/list/oneway-{机场码小写}-{机场码小写}
+    注意：带尾缀 0 的 oneway-wuh0-tfu0 以及斜杠式 /oneway/wuh0-tfu0 都会被重定向到
+    机票首页并显示无关的默认机场，必须用不带 0 的连字符格式。"""
     _fc = from_code.lower()
     _tc = to_code.lower()
     return (
-        f"https://flights.ctrip.com/online/list/oneway/"
-        f"{_fc}0-{_tc}0?depdate={dep_date}"
+        f"https://flights.ctrip.com/online/list/oneway-{_fc}-{_tc}"
+        f"?depdate={dep_date}"
         f"&cabin=y_s_c_f&adult=1&child=0&infant=0"
     )
 
 
-@router.get("/search")
-def search_flights(
-    from_code: str = Query(..., alias="from", description="出发机场三字码或中文城市名"),
-    to_code: str = Query(..., alias="to", description="到达机场三字码或中文城市名"),
-    date: Optional[str] = Query(None, description="出发日期 YYYY-MM-DD"),
-):
-    """按出发/到达机场三字码（或中文城市名）+ 日期查询航班时刻表与参考价。"""
-    dep_date = date or (_date.today() + timedelta(days=1)).isoformat()
+def _resolve_flight_endpoints(value: str, role: str):
+    """Resolve a city to all of its airports, or a specific airport to one code."""
+    raw = str(value or "").strip()
+    if len(raw) == 3 and raw.isascii() and raw.isalpha():
+        return [raw.upper()], None
+    from crud import resolve_station_query
+    result = resolve_station_query(raw, station_type="airport")
+    if result.get("status") == "city":
+        codes = []
+        for row in result.get("candidates") or []:
+            code = str(row.get("station_code") or "").upper()
+            if len(code) == 3 and code.isascii() and code.isalpha() and code not in codes:
+                codes.append(code)
+        if codes:
+            return codes, None
+        return "", f"{role}城市「{raw}」没有可用于在线机票查询的 IATA 三字码"
+    if result.get("selected"):
+        selected = result["selected"]
+        code = selected.get("station_code") or ""
+        if len(code) == 3 and code.isascii() and code.isalpha():
+            return [code.upper()], None
+        name = selected.get("station_name") or raw
+        return [], f"{role}机场「{name}」没有可用于在线机票查询的 IATA 三字码"
+    if result.get("status") == "ambiguous":
+        names = [
+            f"{r.get('city')}{r.get('station_name')}({r.get('station_code')})"
+            for r in result.get("candidates", [])[:12]
+        ]
+        return [], f"{role}机场「{raw}」有多个候选，请补充城市或国家：" + "、".join(names)
+    return [], f"没找到{role}地「{raw}」的机场，请确认城市、机场名称或三字码"
 
-    # 命中缓存 → 直接返回，不调用飞猪
+
+def _resolve_flight_endpoint(value: str, role: str):
+    """Backward-compatible single-code resolver for callers requiring one airport."""
+    codes, error = _resolve_flight_endpoints(value, role)
+    if error:
+        return "", error
+    if len(codes) > 1:
+        names = "、".join(codes)
+        return "", f"{role}城市有多个机场（{names}），请指定具体机场"
+    return codes[0], None
+
+
+def _search_single_route(from_code: str, to_code: str, dep_date: str):
+    """Query one airport pair, using the same cache as the HTTP route."""
     ck = _cache_key(from_code, to_code, dep_date)
     cached = _cache_get(ck)
     if cached is not None:
-        cached["cached"] = True
-        return ok(cached)
+        data = dict(cached)
+        data["cached"] = True
+        return data, None
 
     try:
         recs = fliggy_client.search_flights(from_code, to_code, dep_date)
     except Exception as e:
         logger.warning(f"飞猪机票查询失败 {from_code}->{to_code} {dep_date}: {e}")
-        return ok({
-            "configured": True,
-            "flights": [],
-            "error": f"航班查询失败：{e}。可点击「去携程预订」直接查看实时价",
-        })
+        return None, str(e)
 
-    if not recs:
-        return ok({
-            "configured": True,
-            "from": from_code.upper(),
-            "to": to_code.upper(),
-            "date": dep_date,
-            "count": 0,
-            "flights": [],
-            "hint": "未查询到该航线当日航班",
-            "ctrip_url": _ctrip_url(from_code, to_code, dep_date),
-        })
-
-    flights = [_normalize(r) for r in recs]
+    flights = [_normalize(r) for r in (recs or [])]
     ctrip_url = _ctrip_url(from_code, to_code, dep_date)
-    for f in flights:
-        f["ctrip_url"] = ctrip_url
+    for flight in flights:
+        flight["ctrip_url"] = ctrip_url
 
     result_data = {
         "configured": True,
@@ -171,7 +192,104 @@ def search_flights(
         "ctrip_url": ctrip_url,
         "cached": False,
     }
+    result_data["query_status"] = "ok"
+    if not flights:
+        result_data["hint"] = "未查询到该航线当日航班"
     _cache_set(ck, result_data)
+    return result_data, None
+
+
+def search_flights(*, from_code: str, to_code: str, date: Optional[str] = None):
+    """Airport-code query used by both the route and the Agent tool."""
+    dep_date = date or (_date.today() + timedelta(days=1)).isoformat()
+    data, error = _search_single_route(from_code, to_code, dep_date)
+    if data is not None:
+        return ok(data)
+    return ok({
+        "configured": True,
+        "flights": [],
+        "from": from_code.upper(),
+        "to": to_code.upper(),
+        "date": dep_date,
+        "count": 0,
+        "query_status": "query_failed",
+        "error": f"航班查询失败：{error}。可点击「去携程预订」直接查看实时价",
+        "ctrip_url": _ctrip_url(from_code, to_code, dep_date),
+    })
+
+
+@router.get("/search")
+def search_flights_route(
+    from_code: str = Query(..., alias="from", description="出发城市、机场全名或三字码"),
+    to_code: str = Query(..., alias="to", description="到达城市、机场全名或三字码"),
+    date: Optional[str] = Query(None, description="出发日期 YYYY-MM-DD"),
+):
+    """按城市或具体机场查询；城市有多个机场时合并全部机场航线。"""
+    from_codes, from_error = _resolve_flight_endpoints(from_code, "出发")
+    to_codes, to_error = _resolve_flight_endpoints(to_code, "到达")
+    if from_error or to_error:
+        from response import fail
+        fail(from_error or to_error, 400)
+
+    dep_date = date or (_date.today() + timedelta(days=1)).isoformat()
+    if len(from_codes) == 1 and len(to_codes) == 1:
+        return search_flights(from_code=from_codes[0], to_code=to_codes[0], date=dep_date)
+
+    # Sequential requests keep third-party rate usage predictable. Most cities
+    # have one airport; only multi-airport cities incur a small number of calls.
+    flights = []
+    errors = []
+    queried_routes = []
+    cached_any = False
+    ctrip_url = ""
+    for origin in from_codes:
+        for destination in to_codes:
+            data, error = _search_single_route(origin, destination, dep_date)
+            queried_routes.append(f"{origin}->{destination}")
+            if error:
+                errors.append(f"{origin}->{destination}: {error}")
+                continue
+            cached_any = cached_any or bool(data.get("cached"))
+            ctrip_url = ctrip_url or data.get("ctrip_url") or ""
+            flights.extend(data.get("flights") or [])
+
+    deduped = {}
+    for flight in flights:
+        key = (
+            str(flight.get("flightno") or "").upper(),
+            flight.get("from_code"), flight.get("to_code"),
+            flight.get("depart_time"), flight.get("arrive_time"),
+        )
+        deduped[key] = flight
+    merged = list(deduped.values())
+    merged.sort(key=lambda f: (str(f.get("depart_time") or ""), str(f.get("flightno") or "")))
+    result_data = {
+        "configured": True,
+        "source": "fliggy",
+        "from": ",".join(from_codes),
+        "to": ",".join(to_codes),
+        "from_airports": from_codes,
+        "to_airports": to_codes,
+        "queried_routes": queried_routes,
+        "date": dep_date,
+        "count": len(merged),
+        "flights": merged,
+        "ctrip_url": ctrip_url or _ctrip_url(from_codes[0], to_codes[0], dep_date),
+        "cached": cached_any,
+        "partial_errors": errors,
+        "query_status": (
+            "query_failed" if errors and len(errors) == len(queried_routes)
+            else "partial_failure" if errors
+            else "ok"
+        ),
+    }
+    if not merged and errors and len(errors) == len(queried_routes):
+        result_data["error"] = "相关机场航线均查询失败，未能确认是否有航班；可前往携程查看"
+        result_data["hint"] = result_data["error"]
+    elif errors:
+        result_data["hint"] = "部分机场航线查询失败，以下仅覆盖成功返回的组合，不能视为全部机场结果"
+    elif not merged:
+        result_data["hint"] = "成功查询的机场组合均未返回当日航班"
     return ok(result_data)
 
 

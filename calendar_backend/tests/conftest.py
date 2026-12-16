@@ -13,7 +13,11 @@ import tempfile
 # ⚠ 必须位于本文件所有业务 import 之前——db 模块加载时就读取 DB_PATH。
 # 必须强制覆盖：若从已设置生产 DB_PATH 的终端/应用环境运行 pytest，
 # setdefault 会保留该路径，下面的清表夹具可能误删生产数据。
-os.environ["DB_PATH"] = os.path.join(tempfile.gettempdir(), "shengxing_test.db")
+# Each pytest process gets its own database. Parallel acceptance runs must not
+# delete one another's fixed session ids (for example "sc1") between requests.
+os.environ["DB_PATH"] = os.path.join(
+    tempfile.gettempdir(), f"shengxing_test_{os.getpid()}.db"
+)
 
 # 单元/路由测试绝不依赖真实的本地学生服务（8001）：.env 可能开启了
 # SHENGXING_LOCAL_ROUTER_ENABLED，若不强制关闭，首轮请求会真实访问模型，
@@ -53,12 +57,20 @@ def _isolated_state():
     try:
         from agent import agent as _agent_mod
         _agent_mod._SESSIONS.clear()
+        _agent_mod._offline_pending.clear()
+        _agent_mod._event_confirm_pending.clear()
+        _agent_mod._event_confirm_epoch.clear()
     except Exception:
         pass
     try:
         from agent import session_store
         session_store._LOCATIONS.clear()
         session_store._PINNED.clear()
+    except Exception:
+        pass
+    try:
+        import intent
+        intent._KNOWN_PLACES_CACHE = None
     except Exception:
         pass
     yield

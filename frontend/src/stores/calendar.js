@@ -116,12 +116,16 @@ export const useCalendarStore = defineStore('calendar', {
     trainToStation: (typeof localStorage !== 'undefined' && localStorage.getItem('trainToStation')) || '',
     trainFromCity: (typeof localStorage !== 'undefined' && localStorage.getItem('trainFromCity')) || '',
     trainToCity: (typeof localStorage !== 'undefined' && localStorage.getItem('trainToCity')) || '',
+    // 全局语音 → 已常驻的 AgendaPanel 的显式请求通道；面板按 requestId 防旧响应覆盖。
+    tripVoiceRequest: null,
+    tripVoiceRequestSeq: 0,
     trainQueryResults: null,
     trainQueryLoading: false,
     // 机票查询
     flightResults: [],
     flightLoading: false,
     flightError: '',
+    flightWarning: '',
     flightQueried: false,
     // 航班实时状态（飞常准）
     flightStatus: null,
@@ -483,11 +487,39 @@ export const useCalendarStore = defineStore('calendar', {
 
     goToToday() {
       const now = dayjs()
+      this.today = now.format('YYYY-MM-DD')
       this.viewYear = now.year()
       this.viewMonth = now.month() + 1
-      this.fetchDayEvents(now.format('YYYY-MM-DD'))
+      this.fetchDayEvents(this.today)
       this.fetchMonthEvents()
       this.fetchEnrichment()
+    },
+
+    /**
+     * 跨午夜/系统休眠恢复后的统一日期刷新。
+     * 只有仍停留在“旧今天”时才自动切到新今天；用户主动查看的其它日期保持不变。
+     */
+    refreshCalendarDay(nextToday = dayjs().format('YYYY-MM-DD')) {
+      const previousToday = this.today
+      if (!nextToday || nextToday === previousToday) return false
+      const wasFollowingToday = this.selectedDate === previousToday
+      const previous = dayjs(previousToday)
+      this.today = nextToday
+      if (wasFollowingToday) this.selectedDate = nextToday
+      const next = dayjs(nextToday)
+      // 月份视图跟随跨月/跨年；同月不重复请求。
+      if (this.viewYear !== next.year() || this.viewMonth !== next.month() + 1) {
+        this.viewYear = next.year()
+        this.viewMonth = next.month() + 1
+        this.fetchMonthEvents()
+        this.fetchEnrichment()
+      }
+      if (wasFollowingToday) this.fetchDayEvents(nextToday)
+      // 即使选中的是未来日期，也刷新月事件，保证“今天”圆点/提醒数据不陈旧。
+      if (!wasFollowingToday && previous.format('YYYY-MM') !== next.format('YYYY-MM')) {
+        this.fetchMonthEvents()
+      }
+      return true
     },
 
     // ─── 弹窗控制 ────────────────────────────────────────────
@@ -622,6 +654,20 @@ export const useCalendarStore = defineStore('calendar', {
 
     openAgenda() { this.agendaVisible = true },
     closeAgenda() { this.agendaVisible = false },
+
+    /** 提交全局语音行程参数；AgendaPanel watch 后统一解析、回填并查询。 */
+    requestTripVoice(params, speech = '', action = '') {
+      const requestId = ++this.tripVoiceRequestSeq
+      this.agendaVisible = true
+      this.tripVoiceRequest = { requestId, params: { ...params }, speech, action }
+      return requestId
+    },
+
+    clearTripVoiceRequest(requestId) {
+      if (!requestId || this.tripVoiceRequest?.requestId === requestId) {
+        this.tripVoiceRequest = null
+      }
+    },
 
     /** 拉取一份报告；范围由调用方（面板）算好传入。后端离线则静默跳过。
      *  拆成两个并行请求：
@@ -806,7 +852,9 @@ export const useCalendarStore = defineStore('calendar', {
       const backend = useBackend()
       if (!backend.online.value || !from_station || !to_station) return
       this.trainQueryLoading = true
-      this.setTrainStations(from_station, to_station)
+      // from_station/to_station 是接口查询值（城市名或电报码），不一定是下拉框的
+      // 车站选择值。不能在这里覆盖 trainFromStation，否则“全市各站”会被写成城市名，
+      // 下次面板恢复时又可能静默落到某个具体车站。
       try {
         const res = await queryTrains({ from_station, to_station, start_date, end_date })
         this.trainQueryResults = res.data
@@ -823,13 +871,25 @@ export const useCalendarStore = defineStore('calendar', {
       if (!backend.online.value) return
       this.flightLoading = true
       this.flightError = ''
+      this.flightWarning = ''
       this.flightResults = []
       this.flightQueried = true
       try {
         const res = await searchFlightsApi(fromCode, toCode, date)
         const d = res.data || {}
         this.flightResults = d.flights || []
-        this.flightError = d.error || d.hint || ''
+        if (d.query_status === 'partial_failure') {
+          this.flightWarning = d.hint || '部分机场航线查询失败，以下仅覆盖成功返回的组合'
+          this.flightError = ''
+        } else if (d.query_status === 'query_failed' || d.error) {
+          this.flightError = d.error || d.hint || '航班查询失败，未能确认是否有航班'
+        } else if (d.hint && this.flightResults.length) {
+          this.flightWarning = d.hint
+          this.flightError = ''
+        } else {
+          this.flightError = ''
+          this.flightWarning = ''
+        }
       } catch {
         this.flightError = '机票查询失败，请稍后重试'
       } finally {

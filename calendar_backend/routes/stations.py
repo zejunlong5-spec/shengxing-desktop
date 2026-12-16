@@ -8,6 +8,7 @@ from crud import (
     get_cities,
     get_countries,
     get_station_by_code,
+    resolve_station_query,
     refresh_stations,
 )
 
@@ -70,6 +71,20 @@ def stations_by_city(
     """查某城市全部车站（可按国家过滤，避免跨国同名城市混淆）。"""
     rows = get_stations_by_city(city, station_type=type, country=country)
     return ok(rows)
+
+
+@router.get("/resolve")
+def resolve_station(
+    name: str = Query(..., min_length=1, description="城市、站名、机场名或代码"),
+    type: str = Query("train", alias="type", description="train | airport"),
+    country: str = Query(None, description="限定国家"),
+    city: str = Query(None, description="已知城市时限定范围"),
+):
+    """把语音/手工输入解析为标准城市、站点或歧义候选，供表单回填和查票使用。
+
+    name 放在查询参数中，避免机场名里的 "/" 等字符被当成路径分隔符。
+    """
+    return ok(resolve_station_query(name, station_type=type, country=country, city=city))
 
 
 @router.get("/by-code/{code}")

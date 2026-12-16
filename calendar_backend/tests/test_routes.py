@@ -29,6 +29,77 @@ def test_reset_endpoint(client):
     _ok(client.post("/api/agent/reset", json={"session_id": "rs1"}))
 
 
+def test_clear_task_and_delete_session_invalidate_pending(client):
+    from agent import dialogue_state
+
+    for sid in ("clear_task_route", "delete_session_route"):
+        agent_mod._offline_pending[sid] = {
+            "title": "会议", "date": "明天", "time": "15:00",
+            "created_at": __import__("time").time(),
+        }
+        dialogue_state.record_results(sid, "query_events", [{"id": 9}])
+
+    agent_mod._SESSIONS["clear_task_route"] = [
+        {"role": "user", "content": "保留聊天历史"}
+    ]
+    _ok(client.post("/api/agent/clear-task", json={"session_id": "clear_task_route"}))
+    assert "clear_task_route" not in agent_mod._offline_pending
+    assert dialogue_state.get_state("clear_task_route") is None
+    assert agent_mod._SESSIONS["clear_task_route"][-1]["content"] == "保留聊天历史"
+
+    _ok(client.post("/api/agent/sessions", json={
+        "title": "删除清理", "session_id": "delete_session_route",
+    }))
+    _ok(client.delete("/api/agent/sessions/delete_session_route"))
+    assert "delete_session_route" not in agent_mod._offline_pending
+    assert dialogue_state.get_state("delete_session_route") is None
+
+
+def test_session_list_and_messages_storage_errors_are_not_empty_success(client, monkeypatch):
+    from agent import chat_store
+
+    def broken_list():
+        raise RuntimeError("database is locked")
+
+    def broken_messages(session_id):
+        raise RuntimeError("database is locked")
+
+    monkeypatch.setattr(chat_store, "list_sessions", broken_list)
+    resp = client.get("/api/agent/sessions")
+    assert resp.status_code == 503
+
+    monkeypatch.setattr(chat_store, "get_messages", broken_messages)
+    resp = client.get("/api/agent/sessions/sc1/messages")
+    assert resp.status_code == 503
+
+
+def test_create_session_storage_error_is_not_success(client, monkeypatch):
+    from agent import chat_store
+
+    def broken_create(session_id=None, title=None):
+        raise RuntimeError("database is locked")
+
+    monkeypatch.setattr(chat_store, "create_session", broken_create)
+    resp = client.post("/api/agent/sessions", json={"title": "失败测试"})
+    assert resp.status_code == 503
+
+
+def test_delete_session_storage_error_is_not_success_and_missing_is_idempotent(client, monkeypatch):
+    from agent import chat_store
+
+    def broken_delete(session_id):
+        raise RuntimeError("database is locked")
+
+    monkeypatch.setattr(chat_store, "delete_session", broken_delete)
+    resp = client.delete("/api/agent/sessions/sc1")
+    assert resp.status_code == 503
+
+    monkeypatch.setattr(chat_store, "delete_session", lambda session_id: False)
+    resp = client.delete("/api/agent/sessions/sc1")
+    assert resp.status_code == 200
+    assert resp.json()["status"] == "success"
+
+
 def test_session_crud_lifecycle(client):
     # 新建
     _ok(client.post("/api/agent/sessions", json={"title": "测试会话", "session_id": "sc1"}))
@@ -89,6 +160,69 @@ async def test_concurrent_same_session_is_serialized(monkeypatch):
     await asyncio.gather(call("第一句"), call("第二句"))
     # 串行 → A 完整结束 B 才进入；若未加锁会出现 enter 交错
     assert enters == ["第一句", "第二句"], f"历史交错: {enters}"
+
+
+@pytest.mark.asyncio
+async def test_sse_disconnect_cancels_agent_and_releases_session_lock(monkeypatch):
+    """真实 ASGI 断连必须取消后台 agent，并在响应结束时释放同会话锁。"""
+    from routes import agent as agent_routes
+
+    sid = "sse_disconnect_lock"
+    started = asyncio.Event()
+    cancelled = asyncio.Event()
+
+    async def fake_run_agent(message, session_id, **kwargs):
+        if message == "下一条":
+            return {"reply": "下一条完成", "steps": []}
+        started.set()
+        kwargs["on_delta"]("部分回复")
+        try:
+            await asyncio.Event().wait()
+        except asyncio.CancelledError:
+            cancelled.set()
+            raise
+
+    monkeypatch.setattr(agent_routes, "run_agent", fake_run_agent)
+    response = await agent_routes.agent_chat_stream(
+        agent_routes.ChatReq(message="写长文", session_id=sid)
+    )
+
+    async def receive():
+        await asyncio.wait_for(started.wait(), timeout=2)
+        return {"type": "http.disconnect"}
+
+    sent = []
+
+    async def send(message):
+        sent.append(message)
+
+    # uvicorn 当前使用 ASGI spec 2.3：Starlette 会并发监听 http.disconnect，
+    # 并取消 StreamingResponse；这与浏览器 abort 后断开 TCP 的路径一致。
+    scope = {
+        "type": "http",
+        "asgi": {"version": "3.0", "spec_version": "2.3"},
+        "http_version": "1.1",
+        "method": "POST",
+        "scheme": "http",
+        "path": "/api/agent/chat/stream",
+        "raw_path": b"/api/agent/chat/stream",
+        "query_string": b"",
+        "headers": [],
+        "client": ("127.0.0.1", 12345),
+        "server": ("127.0.0.1", 8000),
+    }
+    await asyncio.wait_for(response(scope, receive, send), timeout=3)
+
+    assert cancelled.is_set(), "客户端断开后 run_agent 未收到 CancelledError"
+    lock = await agent_routes._get_session_lock(sid)
+    assert not lock.locked(), "SSE 响应结束后会话锁仍被占用"
+
+    # 不停留在“锁最终会释放”的推测：下一条同会话消息必须实际完成。
+    result = await asyncio.wait_for(
+        agent_routes.agent_chat(agent_routes.ChatReq(message="下一条", session_id=sid)),
+        timeout=2,
+    )
+    assert result["data"]["reply"] == "下一条完成"
 
 
 @pytest.mark.asyncio

@@ -76,15 +76,15 @@ def _default_parse_time(text: str, today: Optional[datetime] = None):
     date_str = time_str = None
     method = "rule"
 
-    # 日期
-    if "今天" in text or "今日" in text:
-        date_str = now.strftime("%Y-%m-%d")
-    elif "明天" in text or "明日" in text:
-        date_str = (now + timedelta(days=1)).strftime("%Y-%m-%d")
+    # 日期。今晚/明晚/今早/明早也明确给出了日期。
+    if "大后天" in text:
+        date_str = (now + timedelta(days=3)).strftime("%Y-%m-%d")
     elif "后天" in text:
         date_str = (now + timedelta(days=2)).strftime("%Y-%m-%d")
-    elif "大后天" in text:
-        date_str = (now + timedelta(days=3)).strftime("%Y-%m-%d")
+    elif "明天" in text or "明日" in text or "明晚" in text or "明早" in text:
+        date_str = (now + timedelta(days=1)).strftime("%Y-%m-%d")
+    elif any(w in text for w in ("今天", "今日", "今晚", "今夜", "今早")):
+        date_str = now.strftime("%Y-%m-%d")
     else:
         # 周X
         wk = {"一": 0, "二": 1, "三": 2, "四": 3, "五": 4, "六": 5, "日": 6, "天": 6}

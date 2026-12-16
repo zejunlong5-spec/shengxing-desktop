@@ -1,8 +1,8 @@
 <template>
-  <div class="app-container">
+  <div class="app-container" :class="{ 'care-chat-open': view === 'chat', 'care-home-open': view === 'calendar' && settings.minimalHome }">
     <header class="app-header">
       <div class="title-wrap">
-        <h1 class="app-title"><img :src="logoImg" alt="" style="width:36px;height:36px;vertical-align:middle;margin-right:10px;border-radius:8px;box-shadow:0 2px 6px rgba(0,0,0,.25)" />{{ projectInfo.shortName }}</h1>
+        <h1 class="app-title" :title="projectInfo.name"><img :src="logoImg" alt="" class="app-title-logo" /><span class="app-title-text">{{ projectInfo.name }}</span></h1>
         <div class="app-subtitle">{{ projectInfo.competition }} · {{ projectInfo.category }}</div>
       </div>
       <div class="header-actions">
@@ -160,7 +160,7 @@
     <!-- 显示与无障碍设置（标准模式 / 安心模式 + 独立开关） -->
     <SettingsPanel v-model="settingsOpen" />
 
-    <footer class="app-footer">
+    <footer v-show="view !== 'chat' || !settings.isCare" class="app-footer">
       <span>{{ projectInfo.competition }} · {{ projectInfo.stage }} · {{ projectInfo.category }}</span>
       <span>{{ projectInfo.name }}</span>
       <span>团队成员：{{ projectInfo.team }} ｜ 指导教师：{{ projectInfo.advisors }}</span>
@@ -177,9 +177,12 @@ import { useConversationsStore } from '@/stores/conversations'
 import { useSettingsStore } from '@/stores/settings'
 import { onEventsChanged } from '@/utils/eventChanges'
 import { parseModeCommand, MODE_VOICE_REPLY } from '@/utils/modeVoiceCommand'
+import { skipNextContextForMode, consumeContextSkipForMode } from '@/utils/modeAnnouncement'
 import { catLabel } from '@/config/categories'
 import { useReminder } from '@/composables/useReminder'
+import { useCalendarDay } from '@/composables/useCalendarDay'
 import { useSpeech } from '@/composables/useSpeech'
+import { usePetWakeLock } from '@/composables/usePetWakeLock'
 import { useCue } from '@/composables/useCue'
 import CalendarGrid from '@/components/CalendarGrid.vue'
 import EventList from '@/components/EventList.vue'
@@ -222,11 +225,11 @@ const wakeLabel = computed(() => {
 
 // 视图切换不再控制唤醒（唤醒已移到桌宠，常驻桌面）
 
-// 对话页：打开→切到 chat 视图并暂停桌宠唤醒（让麦给对话录音）；关闭→回首页并恢复唤醒
+// 对话页只负责视图切换；打开页面本身不占用麦克风，避免外部订票页面期间
+// 桌宠被永久静音。真正的录音/识别/朗读由下方 voiceState 互斥暂停。
 watch(agentOpen, (open) => {
   if (open) {
     view.value = 'chat'
-    window.electron?.petWakePause?.()
   } else {
     // 不在 watcher 里 stopSpeech：这里在 view 变化之后执行，会作废刚启动的首页播报。
     // 旧回复由 goHome() 在切换前停止；其它关闭路径由 announceContext 的新朗读自然打断。
@@ -236,11 +239,12 @@ watch(agentOpen, (open) => {
   }
 })
 
-// 麦克风互斥：日程/对话录音时暂停桌宠唤醒，结束后恢复
-watch(() => store.voiceState, (st) => {
-  if (st === 'idle') window.electron?.petWakeResume?.()
-  else window.electron?.petWakePause?.()
-})
+// 麦克风互斥：仅日程/对话录音、识别或朗读时暂停桌宠唤醒，结束后恢复。
+usePetWakeLock(() => store.voiceState)
+
+// 应用跨午夜不重启时，日历“今天”、首页日期和默认查询日期都必须前进，
+// 不能继续使用 Pinia 初始化时的旧日期。手动选中的其它日期不被打断。
+useCalendarDay((next) => { store.refreshCalendarDay(next) })
 
 // ─── 桌宠小伴：把语音状态同步给桌面形象；点击桌宠也能唤醒 ────────
 const petStateMap = { idle: 'idle', recording: 'listening', processing: 'confirm', speaking: 'speaking' }
@@ -321,9 +325,10 @@ async function deleteCareEvent(id) {
 function applyVoiceMode(mode) {
   const target = mode === 'toggle' ? (settings.isCare ? 'standard' : 'care') : mode
   // 只有本次确实会改变被监听的设置时才跳过随后的位置播报，避免留下失效的抑制标记。
+  // 聊天窗的模式确认语由 modeAnnouncement 的一次性标记合并，不经过 IPC 设置同步。
   const nextContextVoice = target === 'care'
   if (settings.mode !== target || settings.contextVoice !== nextContextVoice) {
-    suppressContextSettingMode = target
+    skipNextContextForMode(target)
   }
   // 作废尚未开始的 F1/切页播报，避免它们在模式确认语之后突然插入。
   contextRequestSeq += 1
@@ -368,7 +373,7 @@ async function announceToday() {
 
 // ─── ③「我在哪」上下文语音（安心模式默认开，标准模式可单独开） ──
 // 每个分支说清"在哪 + 能干什么"，避免与前缀重复造成废话
-function announceContext() {
+function announceContext({ manual = false } = {}) {
   if (!settings.contextVoice) return
   let txt = ''
   if (view.value === 'calendar') {
@@ -384,12 +389,14 @@ function announceContext() {
   }
   // 诊断只记录页面与字数，不记录日程正文；便于确认返回首页播报确实触发。
   console.info('[context-voice]', view.value, 'chars=', txt.length)
-  speak(txt)
+  // 页面位置介绍是可跳过的背景提示：若回复/简报正在说话，让现有内容优先。
+  // F1 主动询问传 manual，仍按普通主动播报接管。
+  speak(txt, undefined, undefined, { kind: manual ? 'answer' : 'context' })
 }
 // 所有「我在哪」主动播报的统一入口。
 // 进首页/F1 先取今天的日程；请求序号防止查库期间切页或重复触发后旧播报仍响起。
 let contextRequestSeq = 0
-async function requestContextVoice({ refreshHome = false } = {}) {
+async function requestContextVoice({ refreshHome = false, manual = false } = {}) {
   if (!settings.contextVoice) return
   const seq = ++contextRequestSeq
   const targetView = view.value
@@ -398,7 +405,7 @@ async function requestContextVoice({ refreshHome = false } = {}) {
     if (seq !== contextRequestSeq || view.value !== targetView || !settings.contextVoice) return
   }
   if (seq !== contextRequestSeq || view.value !== targetView || !settings.contextVoice) return
-  announceContext()
+  announceContext({ manual })
 }
 
 // 语音从大字日程页切回标准模式时，已经播「已切换到标准模式」，跳过紧随的首页位置播报。
@@ -416,15 +423,10 @@ watch(view, (v) => {
 
 // 设置面板切换模式/开关时，同一轮状态变化只触发一次，避免模式与开关两个 watcher 重复播报。
 // 语音切换已有「已切换到…」确认语，通过标记跳过这一次位置播报。
-let suppressContextSettingMode = null
 watch(
   () => [settings.mode, settings.contextVoice],
   ([mode, enabled], [oldMode, oldEnabled] = []) => {
-    if (suppressContextSettingMode) {
-      const skip = suppressContextSettingMode === mode
-      suppressContextSettingMode = null
-      if (skip) return
-    }
+    if (consumeContextSkipForMode(mode)) return
     if (!enabled) return
     const modeChanged = mode !== oldMode
     const turnedOn = enabled && !oldEnabled
@@ -445,15 +447,20 @@ watch(() => settings.minimalHome, (enabled) => {
   }
 })
 
-// F1：随时问「我在哪」（焦点在输入框时不拦截，避免影响打字）
+// F1：开启「我在哪」后询问当前位置；焦点在 INPUT/TEXTAREA 时不拦截，避免影响打字
 function onGlobalKeydown(e) {
   if (e.key !== 'F1') return
   const tag = (e.target && e.target.tagName) || ''
   if (tag === 'INPUT' || tag === 'TEXTAREA') return
   e.preventDefault()
-  if (settings.contextVoice) requestContextVoice({ refreshHome: view.value === 'calendar' })
+  if (settings.contextVoice) requestContextVoice({ refreshHome: view.value === 'calendar', manual: true })
   else if (settings.auditoryFeedback) cue.tick()
 }
+
+// 在父组件 setup 阶段先注册会话同步：早于子组件挂载、数据库同步和后端冷启动广播。
+window.electron?.onChatMessageAppended?.((p) => convStore.onRemoteMessage(p))
+window.electron?.onChatActiveSessionChanged?.((id) => convStore.onRemoteActiveChanged(id))
+window.electron?.onChatSessionsChanged?.(() => convStore.onRemoteSessionsChanged())
 
 onMounted(async () => {
   // 应用初始模式对应的全局样式
@@ -506,10 +513,9 @@ onMounted(async () => {
   // 智能助手会话：拉取当前活跃会话 + 列表 + 消息，并注册跨窗口实时同步
   // （桌宠说的话实时进消息流；在助手页发的内容桌宠也接着同一会话聊）
   try {
+
     await convStore.init()
-    e?.onChatMessageAppended?.((p) => convStore.onRemoteMessage(p))
-    e?.onChatActiveSessionChanged?.((id) => convStore.onRemoteActiveChanged(id))
-    e?.onChatSessionsChanged?.(() => convStore.onRemoteSessionsChanged())
+
   } catch { /* 后端未启动时忽略，抽屉打开时会再尝试 */ }
 
   syncPetState()
@@ -567,9 +573,20 @@ body {
   padding: 12px 0;
   margin-bottom: 16px;
 }
+.title-wrap {
+  flex: 1 1 0;
+  width: 0;
+  min-width: 0;
+  margin-right: 18px;
+}
 .header-actions {
   display: flex;
+  flex: 0 0 auto;
+  flex-wrap: wrap;
+  justify-content: flex-end;
   align-items: center;
+  gap: 6px 0;
+  max-width: 48%;
 }
 .wake-status {
   margin-left: 10px;
@@ -582,8 +599,26 @@ body {
   user-select: none;
 }
 .app-title {
-  font-size: 22px;
+  display: flex;
+  align-items: flex-start;
+  font-size: 18px;
+  line-height: 1.45;
   margin: 0;
+}
+.app-title-logo {
+  flex: 0 0 auto;
+  width: 36px;
+  height: 36px;
+  margin-right: 10px;
+  border-radius: 8px;
+  box-shadow: 0 2px 6px rgba(0,0,0,.25);
+}
+.app-title-text {
+  flex: 1 1 auto;
+  min-width: 0;
+  white-space: normal;
+  overflow-wrap: anywhere;
+  word-break: break-word;
 }
 .app-subtitle {
   margin-top: 4px;
@@ -603,12 +638,25 @@ body {
   margin-bottom: 8px;
 }
 
-/* 智能助手整页：定高撑满首屏与页脚之间，内部消息列表自行滚动 */
+/* 智能助手整页：占用头部之后的首屏空间，只有消息区内部滚动。 */
+.app-container.care-chat-open {
+  height: 100vh;
+  min-height: 0;
+  overflow: hidden;
+  display: flex;
+  flex-direction: column;
+}
+.app-container.care-chat-open .app-header { flex: 0 0 auto; }
+.app-container.care-chat-open .chat-main {
+  flex: 1 1 0;
+  height: 0;
+  min-height: 0;
+}
+.app-container.care-chat-open .chat-main + .app-footer { display: none; }
 .chat-main {
   display: flex;
   flex-direction: column;
-  height: calc(100vh - 200px);
-  min-height: 480px;
+  min-height: 0;
 }
 
 .app-footer {
@@ -711,30 +759,38 @@ body {
 
 /* ── 安心模式：全局放大字号 ─────────────────────────────── */
 body.mode-care { font-size: 18px; }
-body.mode-care .app-title { font-size: 26px; }
+body.mode-care .app-title { font-size: 21px; line-height: 1.4; }
+body.mode-care .app-header { align-items: flex-start; }
+body.mode-care .header-actions { max-width: 43%; }
 body.mode-care .app-subtitle { font-size: 13px; }
 
 /* ── 安心模式：极简主页（两大入口） ─────────────────────── */
 .care-home {
   display: flex;
+  flex: 1 1 auto;
   flex-direction: column;
-  gap: 24px;
+  gap: clamp(16px, 2.2vh, 28px);
+  min-height: 0;
 }
 .care-cards {
   display: grid;
+  flex: 1 1 auto;
   grid-template-columns: 1fr 1fr;
-  gap: 24px;
+  gap: clamp(16px, 1.6vw, 28px);
+  min-height: 240px;
 }
 .care-card {
   background: #fff;
   border-radius: 18px;
-  padding: 40px 28px;
+  padding: clamp(28px, 4vh, 64px) clamp(22px, 2.4vw, 44px);
   text-align: center;
   cursor: pointer;
   box-shadow: 0 2px 10px rgba(0, 0, 0, 0.06);
   border: 3px solid transparent;
   transition: transform 0.12s, box-shadow 0.12s, border-color 0.12s;
-  min-height: 200px;
+  min-height: 240px;
+  height: 100%;
+  box-sizing: border-box;
   display: flex;
   flex-direction: column;
   align-items: center;
@@ -752,9 +808,9 @@ body.mode-care .app-subtitle { font-size: 13px; }
   border-color: #67c23a;
   box-shadow: 0 6px 20px rgba(103, 194, 58, 0.2);
 }
-.care-card-icon { font-size: 56px; line-height: 1; margin-bottom: 14px; }
-.care-card-title { font-size: 26px; font-weight: 700; color: #303133; margin-bottom: 8px; }
-.care-card-sub { font-size: 16px; color: #6b7a90; line-height: 1.6; }
+.care-card-icon { font-size: clamp(56px, 7vh, 92px); line-height: 1; margin-bottom: clamp(12px, 1.8vh, 24px); }
+.care-card-title { font-size: clamp(26px, 3.2vh, 40px); font-weight: 700; color: #303133; margin-bottom: clamp(8px, 1.2vh, 16px); }
+.care-card-sub { font-size: clamp(16px, 1.8vh, 22px); color: #6b7a90; line-height: 1.6; max-width: 34em; }
 .care-events {
   background: #fff;
   border-radius: 14px;
@@ -763,12 +819,13 @@ body.mode-care .app-subtitle { font-size: 13px; }
 }
 .care-listen-today {
   align-self: center;
+  flex: 0 0 auto;
   border: 2px solid #b7d3ff;
   background: #f2f8ff;
   color: #1f5fae;
-  font-size: 20px;
+  font-size: clamp(20px, 2.2vh, 27px);
   font-weight: 700;
-  padding: 14px 28px;
+  padding: clamp(12px, 1.7vh, 20px) clamp(24px, 2.4vw, 40px);
   border-radius: 16px;
   cursor: pointer;
 }
@@ -918,6 +975,35 @@ body.mode-care .care-back-btn {
 }
 body.mode-care .settings-btn { font-size: 19px; min-height: 46px; }
 body.mode-care .app-footer { font-size: 13px; }
+/* 安心模式对话页：头部固定，主体占满剩余视口，不出现整页滚动。 */
+body.mode-care .app-container {
+  display: flex;
+  flex-direction: column;
+  min-height: 100vh;
+}
+body.mode-care .app-container.care-home-open {
+  height: 100vh;
+  min-height: 560px;
+  overflow: hidden;
+}
+body.mode-care .app-container.care-home-open .app-footer {
+  flex: 0 0 auto;
+  margin-top: clamp(10px, 1.6vh, 24px);
+  padding-top: clamp(8px, 1.2vh, 16px);
+  padding-bottom: 4px;
+}
+body.mode-care .app-header { flex: 0 0 auto; margin-bottom: 12px; }
+body.mode-care .app-container.care-chat-open {
+  height: 100vh;
+  min-height: 0;
+  overflow: hidden;
+}
+body.mode-care .care-chat-open .chat-main {
+  flex: 1 1 0;
+  height: 0;
+  min-height: 0;
+}
+body.mode-care .care-chat-open .chat-main + .app-footer { display: none; }
 
 /* 安心模式：行程分析 / 车次 / 航班抽屉整体放大（ teleport 到 body，必须用全局样式） */
 body.mode-care .el-drawer { width: min(940px, 96vw) !important; }
@@ -962,8 +1048,17 @@ body.mode-care .train-row { padding: 20px; margin-bottom: 14px; border-width: 2p
   .ca-event-time { min-width: 115px; font-size: 32px; }
   .ca-event-title { font-size: 27px; }
 }
+@media (max-height: 640px) and (min-width: 701px) {
+  body.mode-care .app-container.care-home-open { height: auto; min-height: 100vh; overflow: visible; }
+  body.mode-care .care-home { flex: 0 0 auto; }
+  .care-cards { flex: 0 0 auto; }
+}
+
 @media (max-width: 700px) {
-  .care-cards { grid-template-columns: 1fr; }
+  .care-cards { grid-template-columns: 1fr; min-height: 0; }
+  .care-card { min-height: 210px; }
+  body.mode-care .app-container.care-home-open { height: auto; min-height: 100vh; overflow: visible; }
+  body.mode-care .care-home { flex: 0 0 auto; }
   .care-agenda-page { padding: 14px; }
   .ca-datebar { grid-template-columns: 1fr 1fr; gap: 10px; }
   .ca-date-center { grid-column: 1 / -1; grid-row: 1; }

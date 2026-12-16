@@ -10,16 +10,22 @@
             <div class="brand-sub">智能助手</div>
           </div>
         </div>
-        <el-button size="small" type="primary" class="new-btn" @click="onNewChat">＋ 新对话</el-button>
+        <el-button size="small" type="primary" class="new-btn" :disabled="loading" @click="onNewChat">＋ 新对话</el-button>
         <div class="sessions-list">
           <div
             v-for="s in store.sessions"
             :key="s.id"
             class="session-item"
             :class="{ active: s.id === store.activeId }"
-            @click="onSwitch(s.id)"
           >
-            <span class="session-title" :title="s.title">{{ s.title }}</span>
+            <button
+              type="button"
+              class="session-switch"
+              :aria-current="s.id === store.activeId ? 'page' : undefined"
+              :disabled="loading"
+              :title="s.title"
+              @click="onSwitch(s.id)"
+            >{{ s.title }}</button>
             <el-popconfirm
               title="删除这个对话？"
               confirm-button-text="删除"
@@ -28,7 +34,7 @@
               @confirm.stop.prevent="onDelete(s.id)"
             >
               <template #reference>
-                <span class="session-del" @click.stop>✕</span>
+                <button type="button" class="session-del" aria-label="删除这个对话" :disabled="loading" @click.stop>✕</button>
               </template>
             </el-popconfirm>
           </div>
@@ -43,25 +49,27 @@
             <span class="chat-title-main">{{ settings.isCare ? '和小伴说话' : '智能助手' }}</span>
             <span v-if="!settings.isCare" class="chat-title-sub">声行 · 小伴</span>
           </div>
-          <el-button v-if="settings.isCare" size="large" plain @click="onNewChat">＋ 新对话</el-button>
-          <div class="model-bar" v-if="llmInfo.current && !settings.isCare">
+          <el-button v-if="settings.isCare" size="large" plain :disabled="loading" @click="onNewChat">＋ 新对话</el-button>
+          <div class="model-bar" v-if="llmInfo.current">
             <span class="model-label">模型</span>
             <el-select
               :model-value="llmInfo.current"
               size="small"
               class="model-select"
+              aria-label="切换对话模型"
               :loading="llmSwitching"
               placeholder="选择模型"
               @change="switchModelTo"
             >
               <el-option
-                v-for="p in llmInfo.available"
-                :key="p"
-                :label="modelLabel(p)"
-                :value="p"
+                v-for="p in modelOptions"
+                :key="p.name"
+                :label="p.configured ? modelLabel(p.name) : `${modelLabel(p.name)}（待配置 Key）`"
+                :value="p.name"
+                :disabled="!p.configured"
               />
             </el-select>
-            <span class="model-id" v-if="llmInfo.model">{{ llmInfo.model }}</span>
+            <span class="model-id" v-if="llmInfo.model && !settings.isCare">{{ llmInfo.model }}</span>
           </div>
         </div>
 
@@ -69,7 +77,7 @@
           全程语音交互：按住 🎤 说话，或打字。我会帮你管日程、查票、规划出行，并用语音回复你。
         </div>
 
-        <div class="msg-list" ref="listRef">
+        <div class="msg-list" ref="listRef" @scroll="onMsgListScroll">
           <div
             v-for="m in messages"
             :key="m.id"
@@ -91,7 +99,11 @@
                   </el-collapse-item>
                 </el-collapse>
               </div>
-              <div class="text" v-html="displayHtml(m.text)"></div>
+              <!-- 流式占位气泡：还没收到字时显示“思考中…”，避免出现一个空灰框像坏了；收到字后逐字显示 -->
+              <template v-if="m.id === streamingId && !m.text">
+                <div class="stream-thinking" aria-live="polite"><span class="typing-dots"></span>思考中…</div>
+              </template>
+              <div v-else class="text" v-html="displayHtml(m.text)"></div>
               <!-- 链接下拉框：正文不再堆长链接，需要的用户自行展开点击 -->
               <div v-if="(linksByMsg.get(m.id) || []).length" class="links-box">
                 <button
@@ -123,7 +135,7 @@
               </div>
               <!-- ② 重听本条（安心模式：消息可回听） -->
               <button
-                v-if="settings.msgReplay && m.role === 'assistant'"
+                v-if="settings.msgReplay && m.role === 'assistant' && !(m.id === streamingId)"
                 type="button"
                 class="replay-btn"
                 aria-label="朗读这条消息"
@@ -145,7 +157,8 @@
               <span class="chip" @click="send('明天武汉到上海的高铁')">明天武汉到上海的高铁</span>
             </div>
           </div>
-          <div v-if="loading" class="msg assistant">
+          <!-- 占位气泡创建前的短暂“思考中”（占位一旦创建就由它自己显示思考中/逐字，避免重复两个气泡） -->
+          <div v-if="loading && !streamingId" class="msg assistant">
             <div class="avatar"><img :src="assistantAvatar" alt="助手" /></div>
             <div class="bubble"><span class="typing">思考中…</span></div>
           </div>
@@ -182,6 +195,17 @@
           </div>
         </div>
 
+        <!-- 语音阶段反馈：结束短语命中后也明确显示“已结束录音”，避免误以为没听到。 -->
+        <div v-if="voiceBusy && !loading" class="gen-status voice-status" role="status" aria-live="polite">
+          <span class="gen-stage">{{ recording ? '正在聆听…说完后可以说“我说完了”' : '已结束录音，正在识别…' }}</span>
+        </div>
+
+        <!-- 生成阶段提示 + 叫停按钮：让用户清楚知道小伴正在思考/回复，且随时可以停 -->
+        <div v-if="loading || stopVoiceListening" class="gen-status" role="status" aria-live="polite">
+          <span class="gen-stage">{{ streamingStage }}</span>
+          <button v-if="loading" type="button" class="halt-btn" @click="haltGeneration" aria-label="停止生成">■ 停止生成</button>
+        </div>
+
         <div class="input-bar">
           <el-input
             v-model="input"
@@ -193,10 +217,10 @@
           <el-button
             :type="recording ? 'danger' : 'primary'"
             :loading="voiceBusy && !recording"
-            :disabled="loading"
+            :disabled="loading && voiceBusy && !stopVoiceListening"
             circle
             @click="toggleMic"
-            :title="recording ? '停止录音' : '按住/点击说话'"
+            :title="recording ? '停止录音' : (loading ? '说“停止生成”' : '按住/点击说话')"
           >
             {{ recording ? '■' : '🎤' }}
           </el-button>
@@ -212,19 +236,22 @@
 <script setup>
 import { ref, computed, nextTick, onMounted, onBeforeUnmount, watch } from 'vue'
 import { ElMessage } from 'element-plus'
-import { agentChat, getLlmStatus, switchLlm, readScreen } from '@/api'
+import { agentChat, agentChatStream, getLlmStatus, switchLlm, readScreen, recognizeAsr, recognizeAsrPartial } from '@/api'
 import { runComputerAction } from '@/utils/computerAction'
+import { cleanAssistantText, hasToolCallMetadata } from '@/utils/chatContent'
 import { useSpeech } from '@/composables/useSpeech'
 import { wgs84ToGcj02 } from '@/utils/geo'
-import { extractUrls, stripUrls, replaceUrls, decodePct } from '@/utils/text'
+import { extractUrls, stripUrls, stripMarkdownLinkTargets, replaceUrls, decodePct, humanReadableText, needsPreciseLocation, markersToSpeech, stripMarkers } from '@/utils/text'
 import { usePageReader } from '@/composables/usePageReader'
 import { useRecorder } from '@/composables/useRecorder'
+import { isStopGenerationText, stripTrailingStopPhrase } from '@/pet/stopPhrases'
 import assistantAvatar from '@/assets/assistant-avatar.png'
 import { useConversationsStore } from '@/stores/conversations'
 import { useCalendarStore } from '@/stores/calendar'
 import { applyEventChanges } from '@/utils/eventChanges'
 import { useSettingsStore } from '@/stores/settings'
 import { parseModeCommand, MODE_VOICE_REPLY } from '@/utils/modeVoiceCommand'
+import { skipNextContextForMode } from '@/utils/modeAnnouncement'
 import { useCue } from '@/composables/useCue'
 import { acknowledgeReminders } from '@/composables/useReminder'
 
@@ -236,7 +263,7 @@ const props = defineProps({
 })
 const emit = defineEmits(['update:modelValue', 'consumed'])
 
-const { speak, stop: stopSpeak } = useSpeech()
+const { speak, stop: stopSpeak, speaking } = useSpeech()
 const settings = useSettingsStore()
 const cue = useCue()
 const _fb = () => settings.auditoryFeedback   // 听觉反馈是否开启
@@ -268,7 +295,7 @@ const visibleQuickActions = computed(() =>
 // ─── ② 消息可回听（安心模式默认开）：重播 / 跳读 / 暂停 ────────
 const replayIndex = ref(-1)
 const assistantMsgs = computed(() =>
-  (store.messages || []).filter(m => m.role === 'assistant' && m.text))
+  (store.messages || []).filter(m => m.role === 'assistant' && m.text && !hasToolCallMetadata(m)))
 function isSpeaking(m) {
   return replayIndex.value >= 0 && assistantMsgs.value[replayIndex.value] === m
 }
@@ -278,9 +305,9 @@ function speakMessage(i) {
   if (i < 0) i = 0
   if (i >= list.length) i = list.length - 1
   replayIndex.value = i
-  const text = markersToSpeech(stripUrls(cleanRawDump(list[i].text || '')))
+  const text = markersToSpeech(humanReadableText(cleanRawDump(list[i].text || '')))
   if (_fb()) cue.tick()
-  speak(text)
+  speak(text, undefined, undefined, { bubbleText: cleanRawDump(list[i].text || '') })
 }
 function replayMsg(m) {
   const i = assistantMsgs.value.findIndex(x => x === m)
@@ -312,7 +339,8 @@ function onReplayKeydown(e) {
   if (e.altKey || e.ctrlKey || e.metaKey) return         // 不抢 Alt+← 等系统/浏览器快捷键
   if (e.key === 'ArrowLeft' || e.key === 'j' || e.key === 'J') { e.preventDefault(); replayPrev() }
   else if (e.key === 'ArrowRight' || e.key === 'k' || e.key === 'K') { e.preventDefault(); replayNext() }
-  else if (e.key === 'Escape' || e.key === ' ') { e.preventDefault(); replayStop() }
+  else if (e.key === 'Escape') { e.preventDefault(); if (loading.value) haltGeneration(); else replayStop() }
+  else if (e.key === ' ') { e.preventDefault(); replayStop() }
 }
 // 网页阅读器：读任意网页 → 抓重点朗读 + 「继续/下一段」本地指令
 const pageReader = usePageReader({
@@ -324,10 +352,28 @@ const pageReader = usePageReader({
 // onResult：VAD 静音自动停止时，识别结果通过回调送达（手动停止仍走 stopRecording 的 Promise）
 const { startRecording, stopRecording, cancelRecording, finishRecording } = useRecorder({
   onResult: (r) => handleVoiceResult(r),
+  recognize: recognizeAsr,
+  recognizeEarly: recognizeAsrPartial,
+  // 生成中/回复朗读中仍可快速识别“停止生成”；所有录音轮次都支持“我说完了”。
+  isEarlyStopText: (text) => (text === undefined
+    ? Boolean(loading.value || speaking.value || pageReader.isActive())
+    : isStopGenerationText(text)),
+  isFinishPhrase: (text) => {
+    const signal = matchStopSignal(text || '')
+    return Boolean(signal && /^(?:我)?(?:说完|讲完|输完|是完|是晚)/.test(signal.canonical || ''))
+      || /(?:我说完了|我输完了|我讲完了|说完了|讲完了)\s*[。！？!?；;]?\s*$/u.test(String(text || '').trim())
+  },
+  onFinishPhrase: () => {
+    // 仅改变反馈状态，不把 partial 文本当作用户消息发送。
+    recording.value = false
+    voiceBusy.value = true
+  },
 })
 
 // 唤醒模式：播报结束后自动续听下一轮（盲人无需再找按钮 / 再喊唤醒词）
-function _autoContinueAfterSpeak() {
+function _autoContinueAfterSpeak(endState = {}) {
+  // 被桌宠/新的页面播报抢占不是“本轮正常说完”，不能立刻开麦抢回声音。
+  if (endState?.interrupted) return
   if (!props.autoRecord || !props.modelValue) return
   if (loading.value || voiceBusy.value) return
   // 延迟一下，确保 voiceState 已归位 idle 且 TTS 音频已完全释放
@@ -340,18 +386,70 @@ function _autoContinueAfterSpeak() {
 
 const store = useConversationsStore()
 const calendarStore = useCalendarStore()
+// 工具调用中间消息由后端历史接口和 conversations.normalize 过滤；
+// 这里保持原始列表引用，确保流式 patch 原地更新时气泡立即重绘。
 const messages = computed(() => store.messages)
 const input = ref('')
 const loading = ref(false)
+// 流式生成状态：streamingId 是当前正在逐字回填的占位气泡 id；streamedText 镜像已累积
+// 文本，供“阶段提示”判断小伴是在思考（还没字）还是在回复（已有字）。
+const streamingId = ref(null)
+const streamedText = ref('')
+const userHalted = ref(false)
+let lastHaltedGeneration = 0         // AbortController 尚未创建时也记住本轮已停止
+let currentAbort = null   // 当前请求的 AbortController，点“停止生成”时 abort → 后端真停
+const stopVoiceListening = ref(false)   // 正在生成中录“停止生成”口令
+let activeVoiceRound = 0                // 当前录音/识别轮次；0 表示没有语音流程占用麦克风
+let voiceRoundSeq = 0                   // 单调递增；关闭重开/取消也不能让旧轮次 ID 被复用
+let voiceGenerationAtStart = 0          // 本轮录音开始时的对话世代，防止旧口令误停新请求
+const streamingStage = computed(() => {
+  if (stopVoiceListening.value) {
+    return recording.value ? '正在聆听，说“停止”或“停止生成”即可叫停' : '已结束录音，正在识别停止口令…'
+  }
+  if (!loading.value) return ''
+  const base = streamedText.value ? '小伴正在回复，随时可叫停' : '小伴正在思考，随时可叫停'
+  return `${base}；也可以点麦克风说“停止”`
+})
+function haltGeneration() {
+  // abort SSE：前端断开，后端 routes/agent.py finally 会 cancel agent 任务并释放会话锁（真停）。
+  if (!loading.value && !currentAbort) {
+    stopSpeak()
+    return
+  }
+  userHalted.value = true
+  lastHaltedGeneration = chatGeneration
+  _clearProgress()
+  if (currentAbort) { try { currentAbort.abort() } catch { /* ignore */ } }
+  // abort 事件和 fetch catch 可能晚几秒才到；先同步收起思考态并提交已有片段，
+  // 不能让用户喊停后仍看着“正在思考/回复”等待网络 Promise。
+  const ac = currentAbort
+  if (ac && ac._chatPhId && !ac._haltCommitted) {
+    ac._haltCommitted = true
+    const partial = String(streamedText.value || '').trim()
+    store.commitStreamedMessage(
+      ac._chatPhId,
+      { reply: partial ? `${partial}\n\n（已停止生成）` : '（已停止生成）', steps: [] },
+      ac._chatSessionId || store.activeId,
+    )
+  }
+  if (ac && currentAbort === ac) {
+    currentAbort = null
+    streamingId.value = null
+    streamedText.value = ''
+  }
+  loading.value = false
+  stopSpeak()
+  if (_fb()) cue.tick()
+}
 // 每次打开/离开对话页都会 +1。旧请求返回时若世代不一致，只更新消息，不再自动出声，
 // 避免用户已返回首页后，迟到的 AI 回复/进度提示把「当前是首页」播报顶掉。
 let chatGeneration = 0
 function isChatCurrent(gen) {
   return !!props.modelValue && gen === chatGeneration
 }
-function speakIfChatCurrent(gen, text, onEnd) {
+function speakIfChatCurrent(gen, text, onEnd, bubbleText = text) {
   if (!isChatCurrent(gen) || !text) return false
-  speak(text, undefined, onEnd)
+  speak(text, undefined, onEnd, { bubbleText })
   return true
 }
 const recording = ref(false)
@@ -368,11 +466,25 @@ watch(() => calendarStore.voiceState, (state) => {
   } else if (state === 'idle') {
     recording.value = false
     voiceBusy.value = false
+    // 录音器在“录音过短/无声/识别失败”时可能直接回 idle，不再回调结果；
+    // 此时必须作废本轮，否则停止提示和请求 finally 会一直误以为语音仍在占用。
+    if (activeVoiceRound) {
+      activeVoiceRound = 0
+      stopVoiceListening.value = false
+      voiceGenerationAtStart = 0
+    }
   }
 })
 const listRef = ref(null)
-const llmInfo = ref({ current: '', model: '', available: [] })
+const llmInfo = ref({ current: '', model: '', available: [], providers: [] })
 const llmSwitching = ref(false)
+// 兼容旧后端：没有 providers 明细时，available 中的供应商视为已配置。
+const modelOptions = computed(() => {
+  if (Array.isArray(llmInfo.value.providers) && llmInfo.value.providers.length) {
+    return llmInfo.value.providers
+  }
+  return (llmInfo.value.available || []).map(name => ({ name, configured: true }))
+})
 // WGS84 → GCJ02（火星坐标系）转换。
 // 前端 navigator.geolocation 拿到的是 WGS84，但高德导航/逆地理/POI 搜索都要 GCJ02，
 // 不转换直接传会让位置在中国偏移 100~500 米（实测武汉偏了约 500 米，定位到八公房子）。
@@ -417,32 +529,66 @@ async function ensureLocation() {
   })
 }
 
+// 用户主动向上翻历史时，流式增长不能强行把视图拽回底部。
+// 距底阈值覆盖滚轮/触摸滚动的小幅偏差；新消息仍由 scrollBottom 无条件定位。
+let stickToBottom = true
+function onMsgListScroll() {
+  const el = listRef.value
+  if (!el) return
+  stickToBottom = el.scrollHeight - el.scrollTop - el.clientHeight <= 48
+}
 function scrollBottom() {
+  stickToBottom = true
   nextTick(() => {
     const el = listRef.value
-    if (el) el.scrollTop = el.scrollHeight
+    if (!el) return
+    el.scrollTop = el.scrollHeight
+    // 历史消息里的头像、折叠面板和字体可能在首帧后继续改变高度，下一帧再校正一次，
+    // 避免「已经滚过，但只滚到半中间」。页面仍隐藏时此操作无效，打开时会再次调用。
+    requestAnimationFrame(() => {
+      if (listRef.value === el) el.scrollTop = el.scrollHeight
+    })
+  })
+}
+function followStreamingBottom() {
+  if (!stickToBottom) return
+  nextTick(() => {
+    const el = listRef.value
+    if (el && stickToBottom) el.scrollTop = el.scrollHeight
+  })
+}
+// 切换安心模式、出现重听按钮/快捷操作栏或窗口缩放都会改变消息视口高度。
+// 原本跟随最新消息时，重排后要重新贴底；用户已主动上翻则保留其阅读位置。
+let layoutBottomFrame = 0
+function followBottomAfterLayout() {
+  if (!stickToBottom || layoutBottomFrame) return
+  layoutBottomFrame = requestAnimationFrame(() => {
+    layoutBottomFrame = 0
+    const el = listRef.value
+    if (el && stickToBottom) el.scrollTop = el.scrollHeight
   })
 }
 
 // 仅本地显示、不广播也不入库（网页阅读器的状态/进度提示用）
-function pushMsg(role, text, steps = []) {
-  store.appendLocalOnly(role, text, steps)
-  scrollBottom()
+function pushMsg(role, text, steps = [], sessionId = store.activeId) {
+  const msg = store.appendLocalOnly(role, text, steps, sessionId)
+  if (msg && sessionId === store.activeId) scrollBottom()
 }
 
 // 从回复文本提取订票/导航链接，自动用浏览器打开（盲人看不见也复制不了，直接帮打开）
-const _openedLinks = new Set()
 function openBookingLinks(text) {
   if (!text) return false
   const urls = extractUrls(text)
   let opened = false
   let openedThisTurn = 0
+  // 去重仅限本轮：同一路线/日期再次查询是新一轮明确意图，不能因历史打开过就跳过。
+  const openedUrls = new Set()
   for (const u of urls) {
     if (openedThisTurn >= 2) break   // 单轮最多开 2 个，避免一下弹一堆标签页
-    if (_openedLinks.has(u)) continue
+    if (openedUrls.has(u)) continue
     // 只打开订票/导航相关链接，避免误开普通网址
     if (/12306|ctrip|amap|uri\.amap|fliggy|qunar|travel|weather|airchina|ceair|csair|hainanairlines|xiamenair|shenzhenairlines|sichuanair|shandongair|ch\.com|juneyaoair|flychinaunited|cdal|loongair|9air|donghaiair|chongqingairlines|hbhk|qdairlines|okair|westair|tianjin-air|variflight/i.test(u)) {
-      _openedLinks.add(u)
+      openedUrls.add(u)
       window.electron?.openExternalUrl?.(u)
       opened = true
       openedThisTurn++
@@ -464,11 +610,6 @@ function linkify(text) {
   text = decodePct(text)   // 气泡展示前解码百分号编码，避免界面显示「武汉%2CWHN」
   return replaceUrls(highlightMarkers(escapeHtml(text)), '<a href="$1" target="_blank" rel="noopener" class="bubble-link">$1</a>')
 }
-// 朗读用：】→ 短停顿（逗号）、去掉【，让关键数据念完自然停顿一下以示强调
-function markersToSpeech(text) {
-  return (text || '').replace(/】/g, '，').replace(/【/g, '')
-}
-
 // ── 链接下拉框：把回复里的长链接从正文抽出来，老人可读干净正文，需要时展开自行点击 ──
 function extractLinks(text) {
   if (!text) return []
@@ -484,18 +625,13 @@ function extractLinks(text) {
   }
   return out
 }
-// 旧历史里可能存着模型抄回来的整段工具 JSON；展示和朗读都不能把它直接放出来。
-const RAW_DUMP_OK_RE = /['"]ok['"]\s*:\s*(?:true|false)/i
-const RAW_DUMP_REPLY = '我已经帮你查到了，详细内容放在下方的「相关链接」里。需要我把关键信息念给你听吗？'
+// 旧历史里可能存着模型抄回来的整段工具/协议 JSON；展示和朗读都不能直接放出来。
 function cleanRawDump(text) {
-  const raw = String(text || '')
-  const head = raw.replace(/^\s*```(?:json|python)?\s*/i, '').trimStart()
-  if (/^[[({]/.test(head) && RAW_DUMP_OK_RE.test(raw)) return RAW_DUMP_REPLY
-  return raw
+  return cleanAssistantText(text)
 }
 // 正文展示：去掉链接 + 折叠多余空白，避免长链接干扰老人阅读
 function displayHtml(text) {
-  const t = stripUrls(decodePct(cleanRawDump(text)))
+  const t = humanReadableText(cleanRawDump(text))
     .replace(/[ \t]{2,}/g, ' ')
     .replace(/\n{3,}/g, '\n\n')
   return highlightMarkers(escapeHtml(t))
@@ -505,7 +641,7 @@ const linksByMsg = computed(() => {
   const map = new Map()
   for (const m of store.messages) {
     if (m.role !== 'assistant') continue
-    const links = extractLinks(m.text)
+    const links = extractLinks(cleanRawDump(m.text))
     if (links.length) map.set(m.id, links)
   }
   return map
@@ -542,17 +678,57 @@ function stripAckEcho(text) {
 
 // 等待进度提示：超过一定时间还没回复，播一句让盲人知道还在处理，
 // 避免把"思考中"误判为卡死。走浏览器原生 speechSynthesis（0 延迟）。
+let _streamBubbleTimer = null
+let _streamBubbleText = ''
+function flushStreamingPetBubble() {
+  if (_streamBubbleTimer) { clearTimeout(_streamBubbleTimer); _streamBubbleTimer = null }
+  const text = humanReadableText(cleanRawDump(_streamBubbleText)).trim()
+  if (text) {
+    // 非负 token 仅用于和朗读 token 区分；流式内容在停止/切会话前保持可见。
+    window.electron?.petShowBubble?.(text, `stream-${chatGeneration}`)
+  }
+}
+function syncStreamingPetBubble(text, gen) {
+  if (!isChatCurrent(gen)) return
+  _streamBubbleText = text
+  if (!_streamBubbleTimer) {
+    _streamBubbleTimer = setTimeout(flushStreamingPetBubble, 150)
+  }
+}
+function clearStreamingPetBubble(gen = chatGeneration) {
+  _streamBubbleText = ''
+  if (_streamBubbleTimer) { clearTimeout(_streamBubbleTimer); _streamBubbleTimer = null }
+  // 流式显示使用独立所有者；只清定时器不会收起已经显示的最后一段。
+  // token 让主进程/桌宠忽略迟到的旧清理，避免关掉新一轮回复。
+  try { window.electron?.petHideBubble?.(`stream-${gen}`) } catch { /* ignore */ }
+}
+
 let _progressTimer = null
+let _progressToken = 0
+let _progressStarted = false
 function _clearProgress() {
   if (_progressTimer) { clearTimeout(_progressTimer); _progressTimer = null }
-  // 进度提示现在走后端 speak()，回复的 speak() 会自动 stopAudio 停掉它，无需手动 cancel
+  const wasSpeaking = _progressStarted
+  _progressStarted = false
+  _progressToken = 0
+  // 只有提示真的开始播放才停止；尚未触发的定时器取消即可，避免误停其它朗读。
+  if (wasSpeaking) stopSpeak()
 }
 function _scheduleProgress(gen) {
   _clearProgress()
+  const token = ++_progressToken
   _progressTimer = setTimeout(() => {
-    if (!loading.value || !isChatCurrent(gen)) return
-    // 统一走后端 edge-tts（Cherry 音色），与 AI 回答音色一致
-    speak('还在查询中，请稍等一下')
+    _progressTimer = null
+    if (!loading.value || !isChatCurrent(gen) || token !== _progressToken) return
+    _progressStarted = true
+    // 统一走后端 edge-tts（Cherry 音色），与 AI 回答音色一致。
+    // onEnd 在真实播放结束/被打断时才触发，不能用 speak() 的 Promise 完成时机。
+    speak('还在查询中，请稍等一下', undefined, () => {
+      if (token === _progressToken) {
+        _progressToken = 0
+        _progressStarted = false
+      }
+    })
   }, 4500)
 }
 
@@ -564,29 +740,30 @@ function _isScreenReadCmd(text) {
 // 截当前主屏 → 后端视觉模型提取关键信息 → 显示并朗读
 async function doReadScreen(content) {
   const gen = ++chatGeneration
+  const requestSessionId = store.activeId
   input.value = ''
-  store.appendUser(content)
+  store.appendUser(content, requestSessionId)
   loading.value = true
   stopSpeak()
-  pushMsg('assistant', '好的，我看一下屏幕……')
+  pushMsg('assistant', '好的，我看一下屏幕……', [], requestSessionId)
   speakIfChatCurrent(gen, '好的，我看一下屏幕')
   try {
     if (!window.electron?.screenCapture) {
-      pushMsg('assistant', '当前环境不支持读取屏幕。')
+      pushMsg('assistant', '当前环境不支持读取屏幕。', [], requestSessionId)
       speakIfChatCurrent(gen, '当前环境不支持读取屏幕'); return
     }
     const cap = await window.electron.screenCapture()
     if (!cap || !cap.ok) {
-      pushMsg('assistant', '截屏失败了：' + (cap?.error || '未知错误'))
+      pushMsg('assistant', '截屏失败了：' + (cap?.error || '未知错误'), [], requestSessionId)
       speakIfChatCurrent(gen, '截屏失败了'); return
     }
     const res = await readScreen(cap.image)
     const text = (res && res.data && res.data.text) || '没看清屏幕上有什么。'
-    pushMsg('assistant', text)
-    speakIfChatCurrent(gen, markersToSpeech(text))
+    pushMsg('assistant', text, [], requestSessionId)
+    speakIfChatCurrent(gen, markersToSpeech(text), undefined, text)
   } catch (e) {
     console.error('[read-screen]', e)
-    pushMsg('assistant', '读取屏幕时出了点问题，你可以再说一次。')
+    pushMsg('assistant', '读取屏幕时出了点问题，你可以再说一次。', [], requestSessionId)
     speakIfChatCurrent(gen, '读取屏幕时出了点问题')
   } finally {
     _clearProgress()
@@ -595,10 +772,13 @@ async function doReadScreen(content) {
   }
 }
 
-function switchMode(mode) {
+function switchMode(mode, sessionId = store.activeId) {
+  if (settings.mode !== mode || settings.contextVoice !== (mode === 'care')) {
+    skipNextContextForMode(mode)
+  }
   settings.setMode(mode)
   const reply = MODE_VOICE_REPLY[mode]
-  store.appendAssistant({ reply })
+  store.appendAssistant({ reply }, sessionId)
   speak(reply)
   if (_fb()) cue.success()
 }
@@ -607,38 +787,114 @@ async function send(text) {
   const content = (text || '').trim()
   if (!content || loading.value) return
   const gen = ++chatGeneration
+  let requestHalted = gen === lastHaltedGeneration  // 本轮独立停止状态，不受下一轮复位影响
   // 「切换安心 / 标准模式」本地执行，不经过大模型，也不创建任何日程
   const modeCmd = parseModeCommand(content)
   if (modeCmd) {
     input.value = ''
     acknowledgeReminders()
-    store.appendUser(content)
+    store.appendUser(content, store.activeId)
     const target = modeCmd === 'toggle' ? (settings.isCare ? 'standard' : 'care') : modeCmd
-    switchMode(target)
+    switchMode(target, store.activeId)
     return
   }
   // 阅读器激活时，「继续/下一段/不念了」本地处理，不走 agent
-  if (pageReader.tryHandleCommand(content)) return
+  if (pageReader.tryHandleCommand(content, store.activeId)) return
   // 屏幕读取：读屏幕/念一下这个页面 → 截图给视觉模型，不走 agent、不需要定位
   if (_isScreenReadCmd(content)) { doReadScreen(content); return }
-  await ensureLocation()   // 导航/附近搜索需要新鲜定位；已有 2 分钟内定位则立即返回不卡
-  if (!store.activeId) { try { await store.init() } catch { /* 后端未就绪，忽略 */ } }
-  // 等待定位/会话初始化期间可能已经返回首页：仍发送请求并保留消息，但不能停掉首页播报。
+  // 先给可见/可听反馈，再做会话恢复和按需定位，避免普通查询被 GPS 超时堵在“无响应”状态。
   const chatWasOpen = isChatCurrent(gen)
   input.value = ''
-  acknowledgeReminders()   // 用户开始说话 → 视为已应答，停止重复提醒
-  store.appendUser(content)
-  if (chatWasOpen && _fb()) cue.tick()
+  acknowledgeReminders()
   loading.value = true
+  // 在入口就复位叫停标记：初始化/定位等待期间用户也可能点停止，不能被稍后的复位覆盖。
+  userHalted.value = gen === lastHaltedGeneration
+  streamedText.value = ''
   if (chatWasOpen) {
     stopSpeak()
-    instantAck()   // 立刻给听觉反馈，避免盲人等待时静默焦虑
+    instantAck()
   }
-  _scheduleProgress(gen)   // 等太久就播一句进度提示，避免误以为卡死
+  _scheduleProgress(gen)
+  let requestSessionId = store.activeId
+  let ac = null   // 本次请求的 AbortController；提到 try 外，finally 里也要用
   try {
-    const res = await agentChat(content, store.activeId, userLocation.value, settings.confirmGate)
-    const data = res.data || {}
-    let replyTxt = data.reply || ''
+    if (!requestSessionId) {
+      try { await store.init() } catch { /* 由下方错误提示统一处理 */ }
+      requestSessionId = store.activeId
+    }
+    if (!requestSessionId) throw new Error('no active session')
+    store.appendUser(content, requestSessionId)
+    if (chatWasOpen && _fb()) cue.tick()
+    // 占位空气泡：流式期间逐字更新，结束后用最终文本回填（本地不广播，避免高频刷新）
+    const ph = store.appendLocalOnly('assistant', '', [], requestSessionId)
+    if (lastHaltedGeneration === gen) {
+      store.commitStreamedMessage(ph.id, { reply: '（已停止生成）', steps: [] }, requestSessionId)
+      return
+    }
+    streamingId.value = ph.id
+    ac = new AbortController()
+    ac._chatPhId = ph.id
+    ac._chatSessionId = requestSessionId
+    currentAbort = ac
+    // 只有附近/导航/路线请求值得等待新鲜 GPS；日程和票务不能被定位权限或超时阻塞。
+    if (needsPreciseLocation(content)) await ensureLocation()
+    let acc = ''
+    let finalData = null
+    // 若用户在初始化/定位等待期间已点停止（此时 ac 尚未创建），直接跳过实际请求。
+    if (!requestHalted && lastHaltedGeneration !== gen) {
+      try {
+        await agentChatStream(content, requestSessionId, userLocation.value, settings.confirmGate, {
+          onDelta: (piece) => {
+            if (!acc) {
+              // 首个正文分片已到达：不能让 4.5 秒等待提示再补播“还在思考/查询”。
+              _clearProgress()
+            }
+            acc += piece
+            streamedText.value = acc
+            if (requestSessionId === store.activeId) {
+              store.patchMessage(ph.id, { text: acc })
+              followStreamingBottom()
+              syncStreamingPetBubble(acc, gen)
+            }
+          },
+          onDone: (data) => { finalData = data },
+        }, ac.signal)
+      } catch (err) {
+        // 用户主动叫停：保留已经显示的部分文本，不报错、不重发。
+        if (userHalted.value || ac.signal.aborted) {
+          userHalted.value = true
+        } else if (!acc && !finalData) {
+          // 流式连接断开：后端可能已执行（尤其写操作），绝不自动重发。
+          // 完全没收到则清理占位，交给外层 catch 提示。
+          store.removeMessage(ph.id)
+          streamingId.value = null
+          if (!err?.response && err?.code !== 'ECONNABORTED') {
+            try { await window.electron?.ensureBackendReady?.() } catch { /* 保留原始错误 */ }
+          }
+          throw err
+        }
+      }
+    }
+    const data = finalData || {}
+    // 用户已叫停：丢弃后续副作用（电脑动作/日程回写/自动开链接/语音播报），
+    // 只把已生成的半截话留在对话里；即使一个字都没生成，也保留一条明确的
+    // “已停止生成”提示，避免用户看到自己的提问后没有任何回应、不确定是否停成功。
+    if (userHalted.value) {
+      if (ac?._haltCommitted) return
+      const partial = (data.reply || acc || '').trim()
+      store.commitStreamedMessage(
+        ph.id,
+        {
+          reply: partial ? `${partial}\n\n（已停止生成）` : '（已停止生成）',
+          steps: data.steps || [],
+        },
+        requestSessionId,
+      )
+      if (requestSessionId !== store.activeId) window.electron?.chatSessionsChanged?.()
+      return
+    }
+    // 没拿到 done 但有部分流式文本：用已累积内容兜底（可能不完整）
+    let replyTxt = data.reply || acc || ''
     // 电脑控制由主进程执行固定白名单动作，再把真实结果写回对话与播报。
     if (data.computer_action) {
       const controlled = await runComputerAction(data.computer_action)
@@ -649,36 +905,76 @@ async function send(text) {
       const evChanged = await applyEventChanges(data.event_changes)
       if (evChanged) await calendarStore.reloadEvents()
     }
-    store.appendAssistant({ reply: replyTxt || '（没有回复）', steps: data.steps || [] })
-    const chatStillOpen = isChatCurrent(gen)
+    // 电脑控制/日程回写也有 await；必须在它们之后重新判断，并且写入函数
+    // 始终使用 requestSessionId，防止等待期间新建/切换会话造成串消息。
+    const sameSession = requestSessionId === store.activeId
+    store.commitStreamedMessage(
+      ph.id,
+      { reply: replyTxt || '（没有回复）', steps: data.steps || [] },
+      requestSessionId,
+    )
+    // streamingId 在 finally 才清空，重听按钮随后出现会再增加气泡高度；
+    // 等这一轮 DOM 更新结束后再定位，避免最后一行/按钮被消息区下沿遮住。
+    if (sameSession && stickToBottom) scrollBottom()
+    if (!sameSession) {
+      // 后端已保存完整问答；通知原会话刷新，但绝不写入当前显示的新会话。
+      window.electron?.chatSessionsChanged?.()
+    }
+    const chatStillOpen = sameSession && isChatCurrent(gen)
     if (chatStillOpen && _fb()) cue.arrive()
     // ⑧ 出错给建议：识别「没查到」类回复，展示可点的下一步
     lastErrorMsg.value = /没查到|查不到|没有找到|暂无|没找到|找不到|没连上/.test(replyTxt) ? 'notfound' : ''
     // 网页朗读：agent 标记了要读的页面 → 阅读器接管（打开页面→抓重点→朗读）。
     // 已离开聊天页则不自动打开阅读器，避免与首页播报冲突。
     if (data.read_pages && data.read_pages.length) {
-      if (chatStillOpen) pageReader.handleReadPages(data.read_pages)
+      if (chatStillOpen) pageReader.handleReadPages(data.read_pages, requestSessionId)
     } else {
       // 自动打开订票/导航链接（盲人无需复制）；离开后只保留消息中的链接。
       const opened = chatStillOpen ? openBookingLinks(data.reply || '') : false
       // 语音播报：去掉 URL 避免读字母；打开了页面就补一句提示
-      let speakText = stripAckEcho(markersToSpeech(stripUrls(data.reply || '')))
+      const rawBubbleText = cleanRawDump(data.reply || '')
+      let speakText = stripAckEcho(markersToSpeech(humanReadableText(rawBubbleText)))
       if (opened) speakText += '。已为你打开。'
       if (speakText.trim()) {
-        if (chatStillOpen) speak(speakText, undefined, _autoContinueAfterSpeak)
+        if (chatStillOpen) speak(speakText, undefined, _autoContinueAfterSpeak, { bubbleText: rawBubbleText })
       } else if (chatStillOpen) {
         _autoContinueAfterSpeak()
       }
     }
-  } catch {
-    store.appendError('抱歉，我这边没连上，你再说一次试试。')
-    if (isChatCurrent(gen) && _fb()) cue.fail()
+  } catch (err) {
+    // 主动叫停导致的 abort 不算故障，不追加“连接中断”错误提示。
+    if (userHalted.value || ac?._haltCommitted || err?.name === 'AbortError') return
+    const sameSession = requestSessionId && requestSessionId === store.activeId
+    if (requestSessionId) {
+      const unknownOutcome = !err?.response
+      store.appendError(unknownOutcome
+        ? '连接中断，请求是否已完成尚不确定。请先查看日程和对话记录，确认结果后再决定是否重发；不要直接重复确认删除或新增。'
+        : '抱歉，这次请求没有完成，请稍后再试。', requestSessionId)
+    }
+    if (sameSession && isChatCurrent(gen) && _fb()) cue.fail()
     lastErrorMsg.value = 'connect'
   } finally {
-    _clearProgress()
-    loading.value = false
-    voiceBusy.value = false
-    finishRecording()   // 重置 voiceState→idle，确保下次录音不被卡死
+    if (gen === chatGeneration) _clearProgress()
+    // 无论成功、电脑动作异常、交给网页阅读器还是请求中断，都不能把最后一段
+    // 流式正文永久留在桌宠头顶。若随后开始 TTS，新 token 会接管气泡，
+    // 这条旧 stream token 的隐藏通知不会关闭 TTS 的新气泡。
+    clearStreamingPetBubble(gen)
+    // 旧请求可能在用户已停止并开始下一问后才迟到；不能清掉新请求的 loading。
+    if (gen === chatGeneration) loading.value = false
+    // 若用户正在录音/识别（包括为了叫停），语音状态由 handleVoiceResult 收尾；
+    // 更不能误清随后开始的新一轮录音。没有活动语音轮次时才做兜底复位。
+    if (!activeVoiceRound) {
+      voiceBusy.value = false
+      finishRecording()
+    }
+    // 清理流式状态：用请求身份判断（关闭聊天页会改变 chatGeneration，但请求仍要正常收尾，
+    // 不能因此把 streamingId 遗留成“永久流式中”，否则该消息会一直没有重听按钮）。
+    if (ac && currentAbort === ac) {
+      currentAbort = null
+      streamingId.value = null
+      streamedText.value = ''
+      userHalted.value = false
+    }
   }
 }
 
@@ -688,64 +984,124 @@ function sendText() {
 
 // 统一处理识别结果：手动停止（Promise）和 VAD 自动停止（onResult 回调）都走这里，
 // 避免两套逻辑导致状态不一致、二次录音无反应。
-async function handleVoiceResult(data) {
+async function handleVoiceResult(data, round = activeVoiceRound) {
+  // 旧一轮录音的异步结果（取消、超时）不能覆盖新一轮状态。
+  if (!round || round !== activeVoiceRound) return
   recording.value = false
-  const text = data && data.text ? data.text.trim() : ''
-  if (!text) {
+  const rawText = data && data.text ? data.text.trim() : ''
+  const text = stripTrailingStopPhrase(rawText)
+  const wasStopCommand = stopVoiceListening.value
+  const startedLoading = voiceGenerationAtStart > 0
+  const stopGen = voiceGenerationAtStart
+  const sameGeneration = chatGeneration === stopGen
+  const stillLoading = loading.value && startedLoading && sameGeneration
+  stopVoiceListening.value = false
+  voiceGenerationAtStart = 0
+
+  const releaseVoice = () => {
+    if (round !== activeVoiceRound) return
+    activeVoiceRound = 0
     voiceBusy.value = false
     finishRecording()
+  }
+
+  if (isStopGenerationText(text) && (wasStopCommand || !loading.value)) {
+    // 停止口令只控制开始录音时的那一轮/当前朗读，绝不能作为用户消息再发给 agent。
+    // 即使 ASR 返回时生成恰好结束（wasStopCommand 仍为 true），也不能补发给下一轮。
+    if (sameGeneration || !startedLoading) {
+      // 网页朗读有独立的串行队列；只 stopSpeak 会让下一段继续播放。
+      // deactivate 推进阅读器世代并关闭窗口，再停止当前 TTS。
+      if (pageReader.isActive()) pageReader.deactivate({ stopAudio: false })
+    }
+    if (stillLoading) haltGeneration()
+    else if (sameGeneration || !startedLoading) stopSpeak()
+    if (_fb()) cue.success()
+    releaseVoice()
     return
   }
-  voiceBusy.value = true
-  try {
-    // send 的提前返回（本地模式命令、屏幕阅读等）不一定经过它自己的 finally，
-    // 因此语音这一轮的状态必须由调用方在 await 结束后统一收尾。
-    await send(text)
-  } finally {
-    voiceBusy.value = false
-    finishRecording()
+
+  if (!text) {
+    releaseVoice()
+    if (wasStopCommand && loading.value && props.modelValue) {
+      ElMessage.info('没听清停止口令，可以再说一次“停止生成”，或点击下方停止按钮')
+    }
+    return
   }
+
+  if (loading.value) {
+    // 生成期间只开放“停止口令”通道。无论录音何时开始，只要结果返回时仍在生成，
+    // 都不并发提交给 agent（尤其写日程/删除等动作不能和上一轮交叉执行）。
+    // 先放到输入框，停止后由用户确认发送，避免静默丢弃或撞上 send 的 loading 保护。
+    input.value = text
+    ElMessage.info('小伴还在回复，这句话已放到输入框；停止当前回复后可再发送')
+    releaseVoice()
+    return
+  }
+
+  releaseVoice()
+  // send 的提前返回（本地模式命令、屏幕阅读等）不经过网络 finally，
+  // 但语音按钮也不能被它占用整个生成周期：说完即释放，生成中可再次开麦叫停。
+  await send(text)
 }
 
 async function beginVoiceRecording() {
+  const round = ++voiceRoundSeq
+  activeVoiceRound = round
+  // 生成中允许开麦，但这一轮只用于说“停止/停止生成”，并绑定当前请求世代。
+  stopVoiceListening.value = loading.value
+  voiceGenerationAtStart = loading.value ? chatGeneration : 0
   recording.value = true
   voiceBusy.value = true
   try {
     const started = await startRecording()
+    if (round !== activeVoiceRound) return
     // 权限拒绝/启动失败时录音器已回到 idle；同步复位按钮，避免一直 loading。
     if (!started && calendarStore.voiceState === 'idle') {
+      activeVoiceRound = 0
       recording.value = false
       voiceBusy.value = false
+      stopVoiceListening.value = false
+      voiceGenerationAtStart = 0
     }
   } catch (err) {
+    if (round !== activeVoiceRound) return
     console.error('启动录音失败', err)
+    activeVoiceRound = 0
     recording.value = false
     voiceBusy.value = false
+    stopVoiceListening.value = false
+    voiceGenerationAtStart = 0
     finishRecording()
   }
 }
 
 async function toggleMic() {
-  if (loading.value) return
+  if (!recording.value && voiceBusy.value) return
   if (!recording.value) {
     await beginVoiceRecording()
   } else {
+    const round = activeVoiceRound
     recording.value = false
     voiceBusy.value = true
     try {
       // 手动停止：结果同样交给 handleVoiceResult 统一处理（保证与 VAD 路径一致）
       const data = await stopRecording()
-      await handleVoiceResult(data)
+      await handleVoiceResult(data, round)
     } catch (err) {
+      if (round !== activeVoiceRound) return
       console.error('停止录音失败', err)
+      activeVoiceRound = 0
       recording.value = false
       voiceBusy.value = false
+      stopVoiceListening.value = false
+      voiceGenerationAtStart = 0
       finishRecording()
     }
   }
 }
 
 async function onNewChat() {
+  if (loading.value) return
   stopSpeak()
   try { await store.newSession() } catch { /* ignore */ }
   // 新会话空状态会显示欢迎气泡；给盲人一句语音问候
@@ -756,9 +1112,12 @@ async function onSwitch(id) {
   if (loading.value || id === store.activeId) return
   stopSpeak()
   try { await store.switchSession(id) } catch { /* ignore */ }
+  // 等目标会话消息真正替换并完成渲染后，再定位到该会话最新一条。
+  scrollBottom()
 }
 
 async function onDelete(id) {
+  if (loading.value) return
   try { await store.deleteSession(id) } catch { /* ignore */ }
 }
 
@@ -767,16 +1126,24 @@ function modelLabel(name) {
   return map[name] || name
 }
 
+let llmStatusRequestId = 0
 async function refreshLlmStatus() {
+  // 切换中的 GET 可能读到切换前的旧值；让切换响应作为这段时间的权威状态。
+  if (llmSwitching.value) return
+  const requestId = ++llmStatusRequestId
   try {
     const res = await getLlmStatus()
-    if (res && res.data) llmInfo.value = res.data
-  } catch { /* 后端未启动时忽略 */ }
+    if (requestId === llmStatusRequestId && !llmSwitching.value && res?.data) {
+      llmInfo.value = res.data
+    }
+  } catch { /* 后端未启动时忽略；下次打开聊天可重试 */ }
 }
 
 // 下拉切换可用模型；即时生效，重启后端后恢复 .env 默认
 async function switchModelTo(provider) {
   if (!provider || provider === llmInfo.value.current || llmSwitching.value) return
+  // 使切换前发出的状态请求失效，防止旧响应把下拉覆盖回旧供应商。
+  llmStatusRequestId += 1
   llmSwitching.value = true
   try {
     const res = await switchLlm(provider)
@@ -800,7 +1167,19 @@ watch(() => props.initialMessage, (val) => {
 // 语音唤醒模式：打开后自动开始听；关闭时停掉录音与播报
 watch(() => props.modelValue, (open) => {
   if (open) {
-    if (!props.autoRecord) return
+    // 组件由 v-show 常驻：历史加载时页面可能还隐藏着，scrollHeight 虽存在但滚动位置
+    // 会在重新显示/布局恢复时被浏览器重置。每次进入都重新定位到最新消息。
+    scrollBottom()
+    if (!props.autoRecord) {
+      // 首次挂载可能早于后端就绪；每次打开聊天都重试未完成的初始化。
+      store.init().catch(() => {})
+      // 模型状态同样可能早于后端；每次进入重新拉取，失败后下次进入可重试。
+      refreshLlmStatus()
+      return
+    }
+    // 自动录音路径同样补初始化；init 内部复用 Promise，成功后不会重复拉取。
+    store.init().catch(() => {})
+    refreshLlmStatus()
     // 唤醒刚停掉监听，给麦克风一点释放时间，避免 getUserMedia 抢不到
     setTimeout(() => {
       if (!props.modelValue || !props.autoRecord) return
@@ -819,25 +1198,63 @@ watch(() => props.modelValue, (open) => {
     // 旧回复由 App 在 goHome() 切换前统一停止，再按 contextVoice 播报新页面。
     recording.value = false
     voiceBusy.value = false
+    activeVoiceRound = 0
+    stopVoiceListening.value = false
+    voiceGenerationAtStart = 0
   }
 })
 
 onMounted(async () => {
-  tryLocate()   // 尝试获取定位（供附近搜索/导航，不阻塞）
+  // 不做启动预定位；只有明确的附近/导航请求才获取位置，避免无意义占用定位权限。
   refreshLlmStatus()
   document.addEventListener('keydown', onReplayKeydown)   // ② 消息回听快捷键
   // App 已初始化会话；这里兜底（组件可能在 App init 完成前挂载）
   try { await store.init() } catch { /* 后端未启动时忽略 */ }
+  if (props.modelValue) scrollBottom()
 })
 
-// 切换会话 / 远程追加消息 → 自动滚到底（含桌宠实时同步过来的消息）
-watch(() => [store.activeId, store.messages.length], () => {
+// 切换会话 / 历史消息整体替换 / 远程追加消息 → 自动滚到底（含桌宠实时同步）。
+// 同时监听 messages 引用，避免两个会话条数相同、切换后 length 不变而漏掉滚动。
+watch(() => store.activeId, (next, previous) => {
+  // 切换/新建/远端改选后，未完成的网页读取和续听不能继续向当前显示注入内容。
+  if (next !== previous && pageReader.isActive()) pageReader.deactivate()
+})
+
+watch(() => [store.activeId, store.messages, store.messages.length], () => {
   scrollBottom()
   replayIndex.value = -1
 })
 
+// 只观察会改变消息区高度的设置；不监听音量、简报时间等无关偏好。
+watch(
+  () => [settings.isCare, settings.msgReplay, settings.quickActions, settings.errorSuggestions],
+  async () => {
+    await nextTick()
+    followBottomAfterLayout()
+  },
+)
+
+let resizeObserver = null
+onMounted(() => {
+  if (typeof ResizeObserver !== 'undefined' && listRef.value) {
+    resizeObserver = new ResizeObserver(() => followBottomAfterLayout())
+    resizeObserver.observe(listRef.value)
+  }
+  window.addEventListener('resize', followBottomAfterLayout, { passive: true })
+})
+
 onBeforeUnmount(() => {
+  if (layoutBottomFrame) cancelAnimationFrame(layoutBottomFrame)
+  layoutBottomFrame = 0
+  resizeObserver?.disconnect()
+  resizeObserver = null
+  window.removeEventListener('resize', followBottomAfterLayout)
+  activeVoiceRound = 0
+  voiceGenerationAtStart = 0
+  stopVoiceListening.value = false
   document.removeEventListener('keydown', onReplayKeydown)
+  // 应用/组件真正销毁时才中止请求；仅关闭聊天页不中止（后台仍要把结果写入会话）。
+  if (currentAbort) { try { currentAbort.abort() } catch { /* ignore */ } currentAbort = null }
   try { cancelRecording() } catch { /* ignore */ }   // 释放麦克风，避免卸载后 MediaRecorder 占麦
   if (_progressTimer) { clearTimeout(_progressTimer); _progressTimer = null }
   try { pageReader.deactivate() } catch { /* ignore */ }
@@ -925,27 +1342,58 @@ onBeforeUnmount(() => {
 }
 .session-item:hover { background: #eef3fa; }
 .session-item.active { background: #e8f1ff; color: #1f6feb; font-weight: 600; }
-.session-title {
+.session-switch {
   flex: 1;
   min-width: 0;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  text-align: left;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+  cursor: pointer;
+}
+.session-switch:focus-visible,
+.session-del:focus-visible {
+  outline: 3px solid #409eff;
+  outline-offset: 2px;
+  border-radius: 4px;
 }
 .session-del {
   opacity: 0;
+  flex: 0 0 auto;
+  border: 0;
+  background: transparent;
   font-size: 12px;
   color: #c0c4cc;
-  padding: 0 2px;
+  padding: 4px 6px;
+  cursor: pointer;
   transition: opacity .15s;
 }
-.session-item:hover .session-del { opacity: 1; }
+.session-item:hover .session-del,
+.session-item:focus-within .session-del { opacity: 1; }
 .session-del:hover { color: #f56c6c; }
 .sessions-empty {
   font-size: 12px;
   color: #b0b6c0;
   text-align: center;
   padding: 20px 4px;
+}
+
+.input-bar :deep(.el-input__wrapper:focus-within) {
+  outline: 3px solid #409eff;
+  outline-offset: 1px;
+}
+.chat-col :deep(.el-button:focus-visible),
+.chat-col :deep(.el-select__wrapper:focus-within),
+.chat-col :deep(.el-collapse-item__header:focus-visible),
+.replay-btn:focus-visible,
+.link-url:focus-visible {
+  outline: 3px solid #409eff;
+  outline-offset: 2px;
 }
 
 /* 右侧：对话列 */
@@ -1045,6 +1493,42 @@ onBeforeUnmount(() => {
 .tool-ok.ok { color: #67c23a; }
 .tool-ok.fail { color: #f56c6c; }
 .typing { color: #9aa4b2; }
+/* 流式占位气泡里的“思考中”：三个跳动的点 + 文字，明确告诉用户小伴正在处理 */
+.stream-thinking {
+  display: inline-flex;
+  align-items: center;
+  gap: 20px;
+  color: #5a6a80;
+  font-size: 15px;
+  padding: 2px 0;
+}
+.typing-dots {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: #409eff;
+  animation: typing-pulse 1.1s ease-in-out infinite;
+}
+.typing-dots::before,
+.typing-dots::after {
+  content: '';
+  position: absolute;
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: #409eff;
+  animation: typing-pulse 1.1s ease-in-out infinite;
+}
+.typing-dots { position: relative; }
+.typing-dots::before { left: -12px; animation-delay: 0.18s; }
+.typing-dots::after { left: 12px; animation-delay: 0.36s; }
+@keyframes typing-pulse {
+  0%, 60%, 100% { opacity: 0.3; transform: scale(0.8); }
+  30% { opacity: 1; transform: scale(1); }
+}
+@media (prefers-reduced-motion: reduce) {
+  .typing-dots, .typing-dots::before, .typing-dots::after { animation: none; opacity: 0.85; }
+}
 
 /* 空状态建议气泡：整页更充实，帮用户快速起步 */
 .suggestions {
@@ -1082,6 +1566,39 @@ onBeforeUnmount(() => {
   border-color: #1f6feb;
   transform: translateY(-1px);
 }
+
+/* 生成阶段条：明确“正在思考/正在回复”，右侧高对比停止按钮，用户随时可叫停 */
+.gen-status {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  margin-top: 8px;
+  padding: 8px 12px;
+  background: #eef5ff;
+  border: 1px solid #c6ddff;
+  border-radius: 10px;
+}
+.gen-stage {
+  color: #1f5fbf;
+  font-size: 14px;
+  font-weight: 600;
+}
+.halt-btn {
+  flex: none;
+  min-height: 36px;
+  padding: 0 16px;
+  border: 1px solid #f0a020;
+  border-radius: 8px;
+  background: #fff7e8;
+  color: #b25f00;
+  font-size: 14px;
+  font-weight: 700;
+  cursor: pointer;
+  transition: background 0.15s, color 0.15s;
+}
+.halt-btn:hover { background: #f0a020; color: #fff; }
+.halt-btn:focus-visible { outline: 3px solid #409eff; outline-offset: 2px; }
 
 .input-bar {
   display: flex;
@@ -1233,14 +1750,24 @@ onBeforeUnmount(() => {
 }
 
 /* ── 安心模式：对话区大字、大按钮，隐藏高级信息后把空间留给消息 ── */
-body.mode-care .chat-main { height: calc(100vh - 160px); }
-body.mode-care .chat-col { padding: 14px 24px; }
+body.mode-care .chat-col { padding: 14px 24px; overflow: hidden; }
 body.mode-care .chat-topbar { margin-bottom: 6px; }
 body.mode-care .chat-title-main { font-size: 28px; }
+body.mode-care .model-bar {
+  gap: 10px;
+  font-size: 19px;
+  min-height: 48px;
+}
+body.mode-care .model-select { width: 176px; }
+body.mode-care .model-select :deep(.el-select__wrapper) {
+  min-height: 48px;
+  border-radius: 12px;
+  font-size: 19px;
+}
+body.mode-care .model-select :deep(.el-select__selected-item) { font-size: 19px; }
 body.mode-care .bubble { font-size: 23px; line-height: 1.75; max-width: 88%; }
-body.mode-care .msg .avatar img,
-body.mode-care .msg .avatar > span { width: 46px; height: 46px; }
-body.mode-care .msg .avatar { font-size: 20px; }
+body.mode-care .msg .avatar { width: 46px; height: 46px; font-size: 20px; }
+body.mode-care .msg .avatar > span { width: 100%; height: 100%; display: flex; align-items: center; justify-content: center; }
 body.mode-care .msg-list { padding: 12px 6px; }
 body.mode-care .qa-btn {
   flex: 1 1 calc(50% - 12px);
@@ -1250,7 +1777,20 @@ body.mode-care .qa-btn {
   padding: 10px 16px;
   text-align: center;
 }
+body.mode-care .quick-actions-wrap {
+  flex: 0 1 auto;
+  min-height: 0;
+  max-height: min(26vh, 220px);
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  border-top: 1px solid #eef3fa;
+}
 body.mode-care .quick-actions { gap: 10px; padding: 8px 4px 4px; }
+body.mode-care .error-suggest {
+  flex: 0 1 auto;
+  max-height: 20vh;
+  overflow-y: auto;
+}
 .qa-more-toggle {
   display: block;
   margin: 6px auto 0;
@@ -1278,6 +1818,9 @@ body.mode-care .steps { font-size: 18px; }
 
 @media (max-width: 700px) {
   body.mode-care .chat-col { padding: 12px; }
+  body.mode-care .chat-topbar { gap: 8px; }
+  body.mode-care .model-bar { width: 100%; }
+  body.mode-care .model-select { flex: 1 1 auto; width: auto; max-width: 240px; }
   body.mode-care .bubble { font-size: 20px; max-width: 90%; }
   body.mode-care .qa-btn { flex-basis: 100%; font-size: 21px; }
   body.mode-care .input-bar { flex-wrap: wrap; }

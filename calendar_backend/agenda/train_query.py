@@ -66,39 +66,126 @@ _DEFAULT_DAYS = 7
 _TRANSIT_BUFFER = 60  # 赶火车提前量（分钟）
 _CACHE_SESSION = {"cookie": None, "expires_at": 0}  # 缓存自动获取的 session
 
-# 席别索引映射（G/D 高铁动车常用）
+# 12306 leftTicketQuery 原始 pipe 字段索引。不要把 parts[35]（seat_types）
+# 当成余票：它是席别代码串，曾导致几乎所有车次都被误判为“商务座有票”。
+# 25 是部分车次的特等座/商务座备用位置，26 是无座，29 是硬座。
 _SEAT_INDEX = {
-    "商务座": 35,   # 或特等座
-    "一等座": 34,
-    "二等座": 33,
-    "无座": 29,
+    "商务座": (32, 25),
+    "一等座": (31,),
+    "二等座": (30,),
+    "高级软卧": (21,),
+    "软卧/动卧": (23,),
+    "硬卧": (28,),
+    "软座": (24,),
+    "硬座": (29,),
+    "无座": (26,),
 }
-_SEAT_LABELS = ["商务座", "一等座", "二等座"]
+_SEAT_LABELS = list(_SEAT_INDEX)
+_SEAT_UNAVAILABLE = {"", "无", "--", "候补"}
 
 
-# ── 车站码查找（支持模糊匹配） ────────────────────────────────────────
+# ── 车站码查找（城市/具体站名/电报码统一解析） ────────────────────────
+def _resolve_train_input(name: str) -> Dict[str, Any]:
+    """返回统一解析结果；城市沿用主要站默认值，具体站不被城市覆盖。"""
+    from crud import get_station_by_code, resolve_station_query
+
+    raw = str(name or "").strip()
+    # 前端下拉框优先传电报码；代码是消除“南京/南京站”名称歧义的稳定标识。
+    if len(raw) == 3 and raw.isascii() and raw.isalpha():
+        from crud import _STATION_CODE_ALIASES
+        code = _STATION_CODE_ALIASES.get(raw.upper(), raw.upper())
+        row = get_station_by_code(code)
+        if row and row.get("station_type") != "train":
+            row = None
+        if row:
+            row = dict(row)
+            from crud import _station_city
+            row["city"] = _station_city(row)
+            return {"status": "station", "query": raw, "selected": row, "candidates": [row]}
+        mapped_name, mapped_code = STATION_MAP.get(code, ("", ""))
+        if mapped_code:
+            return {
+                "status": "station", "query": raw,
+                "selected": {"station_name": mapped_name, "station_code": mapped_code, "city": ""},
+                "candidates": [],
+            }
+
+    result = resolve_station_query(name, station_type="train")
+    if result.get("status") == "city":
+        # 保留 STATION_MAP 中主要城市的默认枢纽站（如上海→虹桥）。
+        mapped = STATION_MAP.get(name)
+        if not mapped:
+            try:
+                from crud import get_stations_by_city_name
+                rows = get_stations_by_city_name(name, station_type="train")
+                city = rows[0].get("city") if rows else name
+                mapped = STATION_MAP.get(city)
+            except Exception:
+                mapped = None
+        if mapped and mapped[1]:
+            selected = dict(result.get("selected") or {})
+            selected.update({"station_name": mapped[0], "station_code": mapped[1]})
+            result["selected"] = selected
+        return result
+
+    # 兼容内置表中可能存在、但 DB 尚未刷新的车站。
+    if result.get("status") == "not_found" and name in STATION_MAP:
+        sname, code = STATION_MAP[name]
+        return {
+            "status": "station", "query": name,
+            "selected": {"station_name": sname, "station_code": code, "city": name},
+            "candidates": [],
+        }
+    return result
+
+
 def _find_station_code(name: str) -> Tuple[str, str]:
-    """
-    根据城市名或站名查找电报码。
-    先精确匹配 STATION_MAP 的 key → 站名，
-    再模糊匹配（包含关系），
-    最后回退到数据库查找（覆盖 STATION_MAP 之外的车站）。
-    """
+    """兼容旧调用：返回 (标准站名, 电报码)。歧义/未知返回空码。"""
     if not name:
         return ("", "")
-    # 精确匹配
-    if name in STATION_MAP:
-        return STATION_MAP[name]
-    # 模糊匹配站名
-    for city, (sname, scode) in STATION_MAP.items():
-        if name in sname or sname in name or name in city or city in name:
-            return (sname, scode)
-    # 数据库回退（_station_of 有完整的 内置 → DB 链路）
-    db_result = _station_of(name)
-    if db_result[1]:
-        return db_result
-    # 未知
-    return (f"{name}（请在 12306 选择车站）", "")
+    result = _resolve_train_input(name)
+    selected = result.get("selected") or {}
+    code = selected.get("station_code") or ""
+    if code:
+        return (selected.get("station_name") or name, code)
+    return (f"{name}（请补充具体车站）", "")
+
+
+def _station_error(result: Dict[str, Any], role: str) -> str:
+    query = result.get("query") or ""
+    if result.get("status") == "ambiguous":
+        names = []
+        for row in (result.get("candidates") or [])[:12]:
+            names.append(f"{row.get('city')}{row.get('station_name')}({row.get('station_code')})")
+        return f"{role}地「{query}」对应多个车站，请补充城市或具体站名：" + "、".join(names)
+    return f"未识别{role}地车站「{query}」，请使用城市名、完整站名或12306电报码"
+
+
+# ── 站码 -> 站名 缓存（主线程预热，工作线程只读）──────────────────────────
+_STATION_NAME_CACHE: Dict[str, str] = {}
+
+
+def _warm_station_name_cache() -> None:
+    if _STATION_NAME_CACHE:
+        return
+    try:
+        from crud import get_stations
+        for row in get_stations(station_type="train"):
+            code = str(row.get("station_code") or "").upper()
+            if code:
+                _STATION_NAME_CACHE.setdefault(code, row.get("station_name") or "")
+    except Exception:
+        pass
+    for _n, (_nm, _c) in STATION_MAP.items():
+        if _c:
+            _STATION_NAME_CACHE.setdefault(str(_c).upper(), _nm)
+
+
+def _station_name(code: str) -> str:
+    c = str(code or "").upper()
+    if not c:
+        return ""
+    return _STATION_NAME_CACHE.get(c, "")
 
 
 # ── 12306 API 请求 ────────────────────────────────────────────────────
@@ -120,14 +207,26 @@ def _parse_train_from_pipe(raw: str) -> Optional[Dict[str, Any]]:
             return None
 
         seats = {}
-        for label, idx in _SEAT_INDEX.items():
-            if idx < len(parts):
-                raw = parts[idx] or ""
-                seats[label] = _normalize_seat(raw) if raw else "售罄"
+        for label, indices in _SEAT_INDEX.items():
+            raw = ""
+            for idx in indices:
+                if idx >= len(parts):
+                    continue
+                candidate = parts[idx] or ""
+                if candidate:
+                    raw = candidate
+                    break
+            # 空字符串与 “--” 都可能表示此车无该席别；统一为“无此席别”，
+            # 与明确返回“无”的售罄区分。余票判断均不会把它当作可订。
+            seats[label] = _normalize_seat(raw) if raw else "无此席别"
 
         return {
             "train_no": train_no,
             "train_no_raw": parts[2] or "",
+            # parts[6]/[7] 是 12306 的到发电报码（站名需后续查库还原），
+            # parts[16]/[17] 是该车次内的站序号，用于查票价，二者不能混用。
+            "from_code": parts[6] if len(parts) > 6 else "",
+            "to_code": parts[7] if len(parts) > 7 else "",
             "from_no": parts[16] if len(parts) > 16 else "",
             "to_no": parts[17] if len(parts) > 17 else "",
             "seat_types": parts[35] if len(parts) > 35 else "",
@@ -154,7 +253,7 @@ def _normalize_seat(val: str) -> str:
       - 字母数字混合如 "9MOO" → 有余票（编码格式，显示"有"）
     """
     if not val or val == "--":
-        return "售罄"
+        return "无此席别"
     if val == "无":
         return "售罄"
     if val == "候补":
@@ -169,22 +268,23 @@ def _normalize_seat(val: str) -> str:
 
 
 def _has_available_seat(train: Dict[str, Any]) -> bool:
-    """判断车次是否有余票（任一座位类型非无/非空/非候补）。"""
-    for label in _SEAT_LABELS:
-        val = train.get("seats", {}).get(label, "")
-        if val and val not in ("无", "--", "", "候补"):
-            return True
-    return False
+    """任一实际席别有明确余票；无此席别、售罄和候补均不算可订。"""
+    seats = train.get("seats") or {}
+    return any(
+        bool(val) and val not in _SEAT_UNAVAILABLE
+        and val not in ("售罄", "无此席别")
+        for val in seats.values()
+    )
 
 
 def _count_available(train: Dict[str, Any]) -> int:
-    """统计有余票的席别数量。"""
-    cnt = 0
-    for label in _SEAT_LABELS:
-        val = train.get("seats", {}).get(label, "")
-        if val and val not in ("无", "--", "", "候补"):
-            cnt += 1
-    return cnt
+    """统计有明确余票的席别数量（兼容 G/D 与 Z/T/K 普速）。"""
+    seats = train.get("seats") or {}
+    return sum(
+        1 for val in seats.values()
+        if val and val not in _SEAT_UNAVAILABLE
+        and val not in ("售罄", "无此席别")
+    )
 
 
 import threading
@@ -326,7 +426,7 @@ def _fetch_price_one(train: Dict[str, Any], date_str: str, cookie: str, headers:
     req = urllib.request.Request(url, headers=headers)
     ctx = ssl.create_default_context()
     with urllib.request.urlopen(req, timeout=8, context=ctx) as resp:
-        data = json.loads(resp.read().decode("utf-8", "ignore"))
+        data = json.loads(resp.read().decode("utf-8-sig", "ignore"))
 
     d = data.get("data") or {}
     prices: Dict[str, str] = {}
@@ -390,7 +490,7 @@ def _fetch_day(from_code: str, to_code: str, date_str: str):
     }
 
     urls = [_12306_QUERY_URL] + _12306_FALLBACK_URLS
-    got_response = False
+    confirmed_empty = False
     for url in urls:
         try:
             import urllib.request
@@ -402,18 +502,29 @@ def _fetch_day(from_code: str, to_code: str, date_str: str):
             ctx = ssl.create_default_context()
             req = urllib.request.Request(full_url, headers=headers)
             with urllib.request.urlopen(req, timeout=10, context=ctx) as resp:
-                body = resp.read().decode("utf-8")
+                body = resp.read().decode("utf-8-sig", "ignore")
                 data = json.loads(body)
 
-            got_response = True
-            if not data.get("status") or not data.get("data", {}).get("result"):
-                continue  # 换备用 URL
+            if not isinstance(data, dict) or data.get("status") is not True:
+                logger.warning(f"12306 业务失败 ({url}): {data.get('messages') or data.get('msg') or 'status=false'}")
+                continue  # 换备用 URL，不能当成“无车次”
+            payload = data.get("data")
+            if not isinstance(payload, dict) or not isinstance(payload.get("result"), list):
+                logger.warning(f"12306 响应结构异常 ({url}): 缺少 data.result 列表")
+                continue
 
+            raw_results = payload["result"]
+            if not raw_results:
+                confirmed_empty = True
+                continue
             trains = []
-            for raw in data["data"]["result"]:
+            for raw in raw_results:
                 t = _parse_train_from_pipe(raw)
                 if t:
                     trains.append(t)
+            if not trains:
+                logger.warning(f"12306 {len(raw_results)} 条原始记录均无法解析 ({url})")
+                continue
 
             # 按发车时间排序后，为靠前的车次补充票价
             trains.sort(key=lambda t: t.get("depart_time") or "")
@@ -425,8 +536,9 @@ def _fetch_day(from_code: str, to_code: str, date_str: str):
             logger.warning(f"12306 查询失败 ({url}): {e}")
             continue
 
-    # 全部 URL 都试过：有响应但无 result → 线路无车；全部异常 → 网络问题
-    return None, ("no_trains" if got_response else "network")
+    # 只有明确的 status=true + result=[] 才能确认无车；业务失败/限流/结构异常
+    # 即使返回 HTTP 200，也必须归入查询失败，避免误导用户“没有车次”。
+    return None, ("no_trains" if confirmed_empty else "network")
 
 
 # ── 日历冲突检测 ─────────────────────────────────────────────────────
@@ -508,6 +620,28 @@ def _fallback_trains(from_station: str, to_station: str,
 
 
 # ── 主查询入口 ────────────────────────────────────────────────────────
+def _arrival_day_offset(depart_time: str, arrive_time: str, duration: str = "") -> int:
+    """返回相对出发日的到达天数；优先使用 12306 历时，避免只看钟点猜测。"""
+    def minutes(value: str) -> Optional[int]:
+        m = re.match(r"^(\d{1,3}):(\d{2})$", str(value or "").strip())
+        if not m:
+            return None
+        hour, minute = int(m.group(1)), int(m.group(2))
+        if minute > 59:
+            return None
+        return hour * 60 + minute
+
+    dep = minutes(depart_time)
+    arr = minutes(arrive_time)
+    if dep is None or arr is None:
+        return 0
+    elapsed = minutes(duration)
+    if elapsed is None or elapsed <= 0:
+        elapsed = (arr - dep) % (24 * 60)
+    # 23:31 + 21:10 => 次日 20:41；耗时可能超过 24 小时。
+    return max(0, (dep + elapsed) // (24 * 60))
+
+
 def _train_matches_filters(t: Dict[str, Any], train_type: str = "",
                            departure_time: str = "") -> bool:
     """按车型与出发时段过滤；无法识别的过滤值不擅自排除车次。"""
@@ -577,17 +711,57 @@ def query_trains(
           "method": "live" | "fallback"
         }
     """
-    from_name, from_code = _find_station_code(from_station)
-    to_name, to_code = _find_station_code(to_station)
+    from_resolution = _resolve_train_input(from_station)
+    to_resolution = _resolve_train_input(to_station)
+    from_selected = from_resolution.get("selected") or {}
+    to_selected = to_resolution.get("selected") or {}
+    # 关键：用户输入城市名（如“北京”）时，status=city，selected 默认套了一个
+    # 枢纽站（北京南 VNP）。12306 对大城市按城市聚合——用任一属站码查询都会
+    # 返回该市全部车站的车次，所以查询码保留默认枢纽即可；但展示名必须用城市名，
+    # 否则会把“武汉→北京”错误显示/跳转到“武汉→北京南”。
+    from_is_city = from_resolution.get("status") == "city"
+    to_is_city = to_resolution.get("status") == "city"
+    from_city_name = (from_selected.get("city") if from_is_city else None) or None
+    to_city_name = (to_selected.get("city") if to_is_city else None) or None
+    from_name = from_city_name or from_selected.get("station_name") or f"{from_station}（请补充具体车站）"
+    from_code = from_selected.get("station_code") or ""
+    to_name = to_city_name or to_selected.get("station_name") or f"{to_station}（请补充具体车站）"
+    to_code = to_selected.get("station_code") or ""
+
+    # 预热站码->站名缓存（供 per-train 站名还原 + 跳转链接选码）。
+    _warm_station_name_cache()
+
+    # 跳转链接选“站名正好等于城市名”的站码（如 北京→BJP），让 12306 页面的到达框
+    # 显示城市名而不是默认枢纽名；数据查询仍用默认枢纽码（12306 按城市聚合，覆盖全市）。
+    def _link_code(city_name: Optional[str], default_code: str) -> str:
+        if not city_name:
+            return default_code
+        for code, name in _STATION_NAME_CACHE.items():
+            if name == city_name:
+                return code
+        return default_code
+    from_link_code = _link_code(from_city_name, from_code)
+    to_link_code = _link_code(to_city_name, to_code)
 
     if not from_code or not to_code:
+        hint = ""
+        if not from_code:
+            hint = _station_error(from_resolution, "出发")
+        elif not to_code:
+            hint = _station_error(to_resolution, "到达")
         return {
             "from_station": from_name, "from_code": from_code,
             "to_station": to_name, "to_code": to_code,
+            "from_is_city": from_is_city, "to_is_city": to_is_city,
+            "from_city": from_city_name or "", "to_city": to_city_name or "",
             "date_range": {"start_date": start_date, "end_date": end_date},
             "days": [],
-            "method": "fallback",
-            "hint": "未识别到车站电报码，请在 12306 手动查询",
+            "method": "invalid_station",
+            "hint": hint,
+            "resolution": {
+                "from": from_resolution,
+                "to": to_resolution,
+            },
         }
 
     # 默认日期范围
@@ -631,6 +805,11 @@ def query_trains(
 
         day_events = events_by_day.get(ds, [])
         for t in trains:
+            t["from_station"] = _station_name(t.get("from_code"))
+            t["to_station"] = _station_name(t.get("to_code"))
+            t["arrive_day_offset"] = _arrival_day_offset(
+                t.get("depart_time"), t.get("arrive_time"), t.get("duration"),
+            )
             has_conflict, conflict_titles = _check_calendar_conflict(
                 ds, t["depart_time"], t["arrive_time"], day_events
             )
@@ -639,20 +818,51 @@ def query_trains(
             t["conflict_titles"] = conflict_titles
             t["available"] = (not is_fb) and _has_available_seat(t) and (not has_conflict)
 
+        # 具体站查询不能把 12306 按城市聚合出的同城其他站车次挂到用户所选站名下。
+        # 城市级查询仍保留各站结果，并由 from_station/to_station 明确实际乘降站。
+        from_mismatched = 0
+        to_mismatched = 0
+        if not from_is_city:
+            kept = []
+            for t in trains:
+                actual = str(t.get("from_code") or "").upper()
+                if actual and actual != from_code:
+                    from_mismatched += 1
+                else:
+                    kept.append(t)
+            trains = kept
+        if not to_is_city:
+            kept = []
+            for t in trains:
+                actual = str(t.get("to_code") or "").upper()
+                if actual and actual != to_code:
+                    to_mismatched += 1
+                else:
+                    kept.append(t)
+            trains = kept
+
         trains.sort(key=lambda t: (not t["available"], t["depart_time"]))
         if train_type or departure_time:
             trains = [t for t in trains if _train_matches_filters(t, train_type, departure_time)]
         available_trains = [t for t in trains if t["available"]]
         top3 = available_trains[:3]
         for t in top3:
-            t["deeplink"] = leftticket_url(from_name, from_code, to_name, to_code, ds)
+            actual_from_name = t.get("from_station") or from_name
+            actual_to_name = t.get("to_station") or to_name
+            t["deeplink"] = leftticket_url(
+                actual_from_name, t.get("from_code") or from_link_code,
+                actual_to_name, t.get("to_code") or to_link_code, ds,
+            )
 
         return {
             "date": ds,
             "available_count": len(available_trains),
             "total_count": len(trains),
             "trains": top3,
+            "from_station_filtered_count": from_mismatched,
+            "to_station_filtered_count": to_mismatched,
             "_live": is_live,
+            "query_error": None if is_live else reason,
         }
 
     # 并发执行（max_workers=4 避免 12306 封 IP）
@@ -675,26 +885,52 @@ def query_trains(
                     "available_count": 0,
                     "total_count": 0,
                     "trains": [],
+                    "query_error": "exception",
                 })
 
-    # 按日期恢复排序 + 空闲数量降序
+    # 始终按出发日期先后排序：多天查询时也不能按“车次多少”把后面的日期顶到
+    # days[0]，否则 agent 会播报/打开错误日期（如查明天却打开 12-16）。
     days_result.sort(key=lambda d: date_list.index(d["date"]) if d["date"] in date_list else 99)
-    days_result.sort(key=lambda d: d["available_count"], reverse=True)
+
+    # 给每趟车补上实际到发站站名：12306 返回的是电报码，城市级查询时各车次
+    # 终到站可能是该市任一属站（如“北京西/北京南/北京丰台”），必须还原成站名
+    # 让用户看清楚每趟车到底到哪个站，而不是笼统显示查询用的默认枢纽。
+    _warm_station_name_cache()
+    for _d in days_result:
+        for _t in _d.get("trains", []) or []:
+            _t["from_station"] = _station_name(_t.get("from_code"))
+            _t["to_station"] = _station_name(_t.get("to_code"))
 
     method = "live" if live_count > 0 else "fallback"
+    failed_days = [
+        {"date": d.get("date"), "reason": d.get("query_error")}
+        for d in days_result if d.get("query_error") not in (None, "no_trains")
+    ]
+    no_train_days = [d.get("date") for d in days_result if d.get("query_error") == "no_trains"]
+    if failed_days and live_count:
+        status = "partial_failure"
+    elif failed_days:
+        status = "query_failed"
+    else:
+        status = "ok"
     hint = ""
-    if method == "fallback":
-        if "cookie" in day_reasons or "network" in day_reasons:
-            hint = "12306 连接失败，请检查网络连接或稍后重试"
-        elif "no_trains" in day_reasons:
-            hint = "该线路暂无直达车次，可尝试在 12306 中转换乘查询"
-        else:
-            hint = "12306 查询失败，当前为占位数据"
+    if status == "query_failed":
+        hint = "12306 查询失败，未能确认是否有车次；请检查网络或稍后重试，不要说‘没有车次’"
+    elif status == "partial_failure":
+        hint = "部分日期查询失败；只能播报成功日期的结果，并明确说明失败日期尚未确认"
+    elif no_train_days:
+        hint = "成功响应的日期中未查询到直达车次，可尝试在 12306 中转换乘查询"
     return {
         "from_station": from_name, "from_code": from_code,
         "to_station": to_name, "to_code": to_code,
+        # 城市级输入标记：消费方据此知道这是“全市”查询，每趟车的 to_station 才是实际终到站
+        "from_is_city": from_is_city, "to_is_city": to_is_city,
+        "from_city": from_city_name or "", "to_city": to_city_name or "",
         "date_range": {"start_date": start.strftime("%Y-%m-%d"), "end_date": end.strftime("%Y-%m-%d")},
         "days": days_result,
         "method": method,
+        "status": status,
+        "failed_days": failed_days,
+        "no_train_days": no_train_days,
         "hint": hint,
     }

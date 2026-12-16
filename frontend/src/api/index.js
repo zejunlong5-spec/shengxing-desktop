@@ -4,19 +4,24 @@ import { ElMessage } from 'element-plus'
 // dev 走 vite 代理（/api → 127.0.0.1:8000）
 // Electron（file://）直连本地后端；浏览器/手机/平板访问时走同源 /api，由部署端反向代理到后端
 const IS_FILE = typeof window !== 'undefined' && window.location.protocol === 'file:'
-const API_BASE = import.meta.env.DEV ? '/api' : (IS_FILE ? 'http://127.0.0.1:8000/api' : '/api')
+const API_BASE = String(import.meta.env.VITE_API_BASE || '').replace(/\/+$/, '')
+  || (import.meta.env.DEV ? '/api' : (IS_FILE ? 'http://127.0.0.1:8000/api' : '/api'))
 
 const http = axios.create({
   baseURL: API_BASE,
   timeout: 10000,
 })
 
+// 后端冷启动时多个自动请求可能同时失败；相同的无响应网络错误只提示一次。
+const NETWORK_TOAST_DEDUPE_MS = 1500
+let lastNetworkToastAt = -Infinity
+
 // ---- 响应拦截器：统一错误处理 ----
 http.interceptors.response.use(
   (res) => {
     // 后端统一返回 { status, message, data }
     if (res.data.status === 'error') {
-      ElMessage.error(res.data.message || '操作失败')
+      if (!res.config?.silent) ElMessage.error(res.data.message || '操作失败')
       return Promise.reject(res.data)
     }
     return res.data // 直接返回 { status, message, data }
@@ -33,7 +38,12 @@ http.interceptors.response.use(
       err.response?.data?.detail?.message ||
       err.response?.data?.message ||
       '网络异常，请稍后重试'
-    ElMessage.error(msg)
+    const genericNetworkFailure = !err.response && msg === '网络异常，请稍后重试'
+    const now = Date.now()
+    if (!genericNetworkFailure || now - lastNetworkToastAt >= NETWORK_TOAST_DEDUPE_MS) {
+      ElMessage.error(msg)
+      if (genericNetworkFailure) lastNetworkToastAt = now
+    }
     return Promise.reject(err)
   },
 )
@@ -117,12 +127,20 @@ export const recognizeVoice = (audioBlob) => {
   })
 }
 
-/** 纯 ASR（语音唤醒专用）：只返回识别文本，空文本不报错、不弹全局提示 */
-export const recognizeAsr = (audioBlob) => {
+/** 纯 ASR（唤醒/聊天指令）：不跑日程 NLP，空文本也不弹全局错误。 */
+export const recognizeAsr = (audioBlob, timeout = 45000) => {
   const form = new FormData()
-  form.append('file', audioBlob, 'wake.wav')
-  return http.post('/voice/asr', form, {
-    timeout: 15000,
+  form.append('file', audioBlob, 'recording.wav')
+  return http.post('/voice/asr', form, { timeout })
+}
+
+/** 低延迟 Vosk 转写，仅用于停止口令快速通道；普通提问仍走 Whisper。 */
+export const recognizeAsrPartial = (audioBlob) => {
+  const form = new FormData()
+  form.append('file', audioBlob, 'recording.wav')
+  return http.post('/voice/asr-partial', form, {
+    params: { detect_stop: 0 },
+    timeout: 12000,
   })
 }
 
@@ -130,10 +148,11 @@ export const recognizeAsr = (audioBlob) => {
  * 文本转语音（DashScope qwen3-tts，返回音频 Blob）。
  * voice 为空时使用后端默认音色（Cherry）。
  */
-export const synthesizeSpeech = (text, voice) =>
+export const synthesizeSpeech = (text, voice, config = {}) =>
   http.post('/voice/synthesize', voice ? { text, voice } : { text }, {
     responseType: 'blob',
     timeout: 45000,
+    ...config,
   })
 
 /**
@@ -141,18 +160,29 @@ export const synthesizeSpeech = (text, voice) =>
  * 返回 { status, message, data:{ spoken, nvda_available } }；
  * data.spoken=true 表示已由 NVDA 接管，前端无需再播自有 TTS。
  */
-export const tryNvdaSpeak = (text) =>
-  http.post('/voice/nvda-speak', { text })
+export const tryNvdaSpeak = (text, owner = 'main', requestId = null, config = {}) =>
+  http.post('/voice/nvda-speak', {
+    text,
+    ...(requestId ? { owner, request_id: requestId } : {}),
+  }, config)
+
+/** 停止属于指定请求的 NVDA 朗读；旧请求的迟到取消不会停掉新声音。 */
+export const cancelNvdaSpeech = (owner = 'main', requestId = null, releaseOnly = false) =>
+  http.post('/voice/nvda-cancel', requestId ? { owner, request_id: requestId, release_only: releaseOnly } : null, {
+    silent: true,
+    timeout: 1500,
+  })
 
 /**
  * 行程语音专用识别（Day5）。
  * 使用独立的 /recognize-trip 端点，返回扁平 trip 格式。
  * 响应 data：{ action, from_station, to_station, from_city, to_city, date, time, period, speech, method }
  */
-export const recognizeTripVoice = (audioBlob) => {
+export const recognizeTripVoice = (audioBlob, mode = 'train') => {
   const form = new FormData()
   form.append('file', audioBlob, 'recording.wav')
   return http.post('/voice/recognize-trip', form, {
+    params: { mode },
     timeout: 30000,
   })
 }
@@ -169,6 +199,10 @@ export const recognizeTripVoice = (audioBlob) => {
 export const analyzeAgenda = (payload = {}, config = {}) =>
   http.post('/agenda/analyze', payload, { timeout: 60000, ...config })
 
+/** 联网搜索并由 LLM 汇总今日综合热点；慢请求，失败由调用方在设置区内说明。 */
+export const getNewsHotspots = (config = {}) =>
+  http.get('/news/hotspots', { timeout: 55000, silent: true, ...config })
+
 /** 火车票实时查询（Day4 增强） */
 /** 火车票查询（慢接口：后端需请求 12306，单天 ~4s，多天并发） */
 export const queryTrains = (payload = {}) =>
@@ -177,6 +211,10 @@ export const queryTrains = (payload = {}) =>
 /** 获取有车站/机场的国家列表（中国置顶），供「国家」下拉 */
 export const getCountries = (type) =>
   http.get('/stations/countries', { params: type ? { type } : {} })
+
+/** 按类型/关键词搜索站点；机场下拉用于未选城市时的全局检索。 */
+export const listStations = (params = {}) =>
+  http.get('/stations', { params, silent: true })
 
 /** 获取有火车站的城市列表（可按国家过滤） */
 export const getTrainCities = (country = '') =>
@@ -193,6 +231,10 @@ export const getAirportCities = (country = '') =>
 /** 获取某城市的机场列表（可按国家过滤） */
 export const getAirportsByCity = (city, country = '') =>
   http.get(`/stations/by-city/${encodeURIComponent(city)}`, { params: { type: 'airport', ...(country ? { country } : {}) } })
+
+/** 将语音/手工输入解析为标准站点（city/station/ambiguous/not_found） */
+export const resolveStation = (name, type = 'train', params = {}) =>
+  http.get('/stations/resolve', { params: { name, type, ...params } })
 
 /** 手动刷新全国车站/机场数据（12306 + 民航局） */
 export const refreshStationData = () => http.post('/stations/refresh', null, { timeout: 180000 })
@@ -226,22 +268,89 @@ export const agentChat = (message, sessionId = 'default', location = null, confi
     ...(location ? { lat: location.lat, lon: location.lon } : {}),
   }, { timeout: 90000 })
 
+/**
+ * SSE 流式对话：逐字推送回复。
+ * handlers: { onDelta(piece), onDone(fullResult), onError(errObj) }
+ *  - onDelta：每段文本增量（可能是几个字）
+ *  - onDone：最终完整结果 { reply, steps, usage, ... }，调用方应用其 reply 回填
+ *  - onError：后端 error 帧
+ * 正常结束（收到 done）resolve；未收到 done 或连接异常则 reject，由调用方降级。
+ */
+export const agentChatStream = async (
+  message, sessionId = 'default', location = null, confirmGate = true,
+  handlers = {}, signal = null,
+) => {
+  const { onDelta, onDone, onError } = handlers
+  const body = {
+    message,
+    session_id: sessionId,
+    confirm_gate: confirmGate,
+    ...(location ? { lat: location.lat, lon: location.lon } : {}),
+  }
+  const resp = await fetch(`${API_BASE}/agent/chat/stream`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(body),
+    // 传入 AbortSignal：用户点“停止生成”时 abort，前端断开 SSE，
+    // 后端 routes/agent.py 的 finally 会 cancel agent 任务并释放会话锁（真停）。
+    ...(signal ? { signal } : {}),
+  })
+  if (!resp.ok || !resp.body) {
+    throw new Error(`stream http ${resp.status}`)
+  }
+  const reader = resp.body.getReader()
+  const decoder = new TextDecoder()
+  let buffer = ''
+  let evt = ''
+  let gotDone = false
+  const flush = (frame) => {
+    let data = ''
+    for (const line of frame.split('\n')) {
+      if (line.startsWith('event:')) evt = line.slice(6).trim()
+      else if (line.startsWith('data:')) data += line.slice(5).trim()
+    }
+    if (!evt || !data) return
+    try {
+      if (evt === 'delta') onDelta?.(JSON.parse(data))
+      else if (evt === 'done') { gotDone = true; onDone?.(JSON.parse(data)) }
+      else if (evt === 'error') onError?.(JSON.parse(data))
+    } catch { /* 单帧解析失败不中断整体流 */ }
+  }
+  while (true) {
+    const { done, value } = await reader.read()
+    if (done) break
+    buffer += decoder.decode(value, { stream: true })
+    let idx
+    while ((idx = buffer.indexOf('\n\n')) !== -1) {
+      flush(buffer.slice(0, idx))
+      buffer = buffer.slice(idx + 2)
+    }
+  }
+  if (buffer.trim()) flush(buffer)
+  if (!gotDone) throw new Error('stream ended without done')
+}
+
 /** 清空某个会话的对话历史 */
 export const agentReset = (sessionId = 'default') =>
   http.post('/agent/reset', { session_id: sessionId })
+
+/** 只清当前任务槽位/查询结果/待确认写操作，保留聊天历史 */
+export const agentClearTask = (sessionId = 'default') =>
+  http.post('/agent/clear-task', { session_id: sessionId }, { silent: true })
 
 // ---- 智能助手会话历史（持久化，桌宠/助手共用同一 session_id）----
 
 /** 历史会话列表（按最近消息倒序）。进助手页自动加载，失败静默（UI 保留空列表/旧数据）。 */
 export const listAgentSessions = () => http.get('/agent/sessions', { silent: true })
 
-/** 取某会话全部消息（时间正序）。data = [{id,role,text,created_at,...meta}] */
-export const getAgentMessages = (sessionId) =>
-  http.get(`/agent/sessions/${encodeURIComponent(sessionId)}/messages`)
+/** 取某会话全部消息（时间正序）。data = [{id,role,text,created_at,...meta}]
+ *  启动恢复/后台广播可传 { silent: true }，避免后端冷启动时自动弹全局错误。 */
+export const getAgentMessages = (sessionId, config = {}) =>
+  http.get(`/agent/sessions/${encodeURIComponent(sessionId)}/messages`, config)
 
 /** 新建空会话。data = {id,title,created_at,...} */
-export const createAgentSession = (title) =>
-  http.post('/agent/sessions', { title: title || '新对话' })
+export const createAgentSession = (title, config = {}) =>
+  http.post('/agent/sessions', { title: title || '新对话' }, config)
 
 /** 删除会话及其全部消息 */
 export const deleteAgentSession = (sessionId) =>

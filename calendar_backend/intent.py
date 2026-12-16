@@ -60,7 +60,7 @@ _ALL_INTENT_RE = re.compile(
 # ── 2. 时间词正则（剥离后得到纯标题）────────────────────────────────────────
 _TIME_WORDS = re.compile(
     r"("
-    r"今天|明天|后天|大后天|前天|大前天|昨天|今晚|明晚|今早|明早|"
+    r"今天|明天|后天|大后天|前天|大前天|昨天|今晚|今夜|明晚|今早|明早|"
     r"下下周|下周|这周|本周|上周|周末|"
     r"周[一二三四五六日天]|星期[一二三四五六日天]|礼拜[一二三四五六日天]|"
     r"凌晨|清晨|早上|早晨|上午|中午|下午|傍晚|晚上|夜里|"
@@ -197,9 +197,32 @@ def parse_relative_delta(text: str) -> Optional[int]:
 # 城市/车站名后缀清理
 _STATION_SUFFIX = re.compile(r"[东南西北]?站$")
 
-# 从 STATION_MAP 构建已知城市+站名集合（用于匹配语音中的地名）
+# 已知地名缓存：数据库有数千个车站，不能每次语音解析都全表读取。
+_KNOWN_PLACES_CACHE: Optional[List[str]] = None
+
+
 def _build_known_places() -> List[str]:
-    """从 travel.STATION_MAP 构建已知地名列表，按长度降序（优先长匹配）。"""
+    """从全国车站表构建城市+站名列表，长名称优先，避免城市名抢占具体站。
+
+    STATION_MAP 仅作为数据库不可用时的兜底；不能再把它当作全部地名来源，
+    否则非热门城市的车站即使已录入，也无法从语音文本中提取。
+    """
+    global _KNOWN_PLACES_CACHE
+    if _KNOWN_PLACES_CACHE is not None:
+        return _KNOWN_PLACES_CACHE
+    try:
+        from crud import get_stations
+        places = set()
+        for row in get_stations(station_type="train"):
+            if row.get("city"):
+                places.add(row["city"])
+            if row.get("station_name"):
+                places.add(row["station_name"])
+        if places:
+            _KNOWN_PLACES_CACHE = sorted(places, key=len, reverse=True)
+            return _KNOWN_PLACES_CACHE
+    except Exception:
+        pass
     try:
         from agenda.travel import STATION_MAP
         places = set()
@@ -244,21 +267,21 @@ def extract_trip_params(text: str,
     # ── 模式1："从X到Y"（最精确）──
     m = re.search(r"从(\S{2,10}?)到(\S{2,10}?)(?:的|。|，|、|$|\s)", text)
     if m:
-        from_station = _STATION_SUFFIX.sub("", m.group(1))
-        to_station = _STATION_SUFFIX.sub("", m.group(2))
+        from_station = m.group(1).strip(" ，,。")
+        to_station = m.group(2).strip(" ，,。")
 
     # ── 模式2："去X的火车/高铁/动车"（只有目的地，出发地默认 home_city）──
     if not to_station:
         m = re.search(r"去(\S{2,10}?)的[火车高铁动车]", text)
         if m:
-            to_station = _STATION_SUFFIX.sub("", m.group(1))
+            to_station = m.group(1).strip(" ，,。")
 
     # ── 模式3："X到Y的票/火车"（省略"从"）──
     if not from_station and not to_station:
         m = re.search(r"(\S{2,10}?)到(\S{2,10}?)(?:的|。|，|、|$|\s)", text)
         if m:
-            from_station = _STATION_SUFFIX.sub("", m.group(1))
-            to_station = _STATION_SUFFIX.sub("", m.group(2))
+            from_station = m.group(1).strip(" ，,。")
+            to_station = m.group(2).strip(" ，,。")
 
     # ── 模式4：用已知地名列表匹配文本中的城市/站名（兜底）──
     if not from_station and not to_station:
@@ -278,23 +301,26 @@ def extract_trip_params(text: str,
             # 检查是否有"出发/离开"语义的 from 位置
             m = re.search(r"(?:从|在|出发地?[：:]\s*)(\S{2,10})", text)
             if m:
-                from_station = _STATION_SUFFIX.sub("", m.group(1))
+                from_station = m.group(1).strip(" ，,。")
 
-    # 清理站名后缀
+    # 不要预先删除“站”字：南京站(NJN)与南京(NJH)是不同车站。
+    # 后缀统一交给 resolve_station；这里仅去掉捕获时可能带上的语气词。
     if from_station:
-        from_station = _STATION_SUFFIX.sub("", from_station)
+        from_station = from_station.strip(" ，,。")
     if to_station:
-        to_station = _STATION_SUFFIX.sub("", to_station)
+        to_station = to_station.strip(" ，,。")
 
     # ── 站名解析：调用 resolve_station 统一校验 ──
     resolved_from_city = None
     resolved_to_city = None
+    from_code = None
+    to_code = None
     try:
         from agenda.travel import resolve_station
         if from_station:
-            from_station, resolved_from_city, _ = resolve_station(from_station)
+            from_station, resolved_from_city, from_code = resolve_station(from_station)
         if to_station:
-            to_station, resolved_to_city, _ = resolve_station(to_station)
+            to_station, resolved_to_city, to_code = resolve_station(to_station)
     except Exception:
         pass
 
@@ -320,6 +346,8 @@ def extract_trip_params(text: str,
     return {
         "from_station": from_station,
         "to_station":   to_station,
+        "from_code":    from_code,
+        "to_code":      to_code,
         "from_city":    resolved_from_city or from_station,
         "to_city":      resolved_to_city or to_station,
         "date":         date_str,

@@ -11,16 +11,17 @@
 """
 
 import asyncio
+import re
 import time
 from datetime import datetime
 from typing import Optional
 
-from fastapi import APIRouter, UploadFile, File, HTTPException
+from fastapi import APIRouter, UploadFile, File, HTTPException, Query
 from fastapi.responses import Response
 from pydantic import BaseModel, Field
 from loguru import logger
 
-from asr_service import recognize_audio
+from asr_service import recognize_audio, get_asr_pipeline_status
 from crud import fuzzy_search_events, get_events_by_date
 from voice_command import handle_command
 from utils.text_utils import DateTimeHumanizer
@@ -28,7 +29,12 @@ from match_resolver import resolve_matches, build_speech
 from tts import synthesize, VOICES
 from config import TTS_FORMAT, TTS_VOICE
 from metrics import record_voice_metric
-from nvda_bridge import try_speak as nvda_try_speak, is_nvda_running
+from nvda_bridge import (
+    try_speak as nvda_try_speak,
+    cancel_speech as nvda_cancel_speech,
+    release_speech as nvda_release_speech,
+    is_nvda_running,
+)
 
 router = APIRouter(prefix="/api/voice", tags=["语音"])
 
@@ -222,6 +228,42 @@ def _parse_date_range(text: str, today: datetime) -> list:
     return []
 
 
+def _trip_mode_from_text(raw_text: str) -> str:
+    """只在明确航空语境走机场表，避免“机场”作为目的地时误查火车站。"""
+    return "airport" if re.search(r"机票|航班|飞机场|机场|航空|飞回|飞到|飞[\u4e00-\u9fffA-Za-z]", raw_text or "") else "train"
+
+
+def _resolve_trip_place(raw: str, mode: str = "train"):
+    """返回 (标准站名, 城市, 代码, 国家)；歧义/未知返回 None。"""
+    if not raw:
+        return None
+    try:
+        from crud import resolve_station_query
+        if mode == "airport":
+            result = resolve_station_query(raw, station_type="airport")
+            selected = result.get("selected") or {}
+            if result.get("status") == "city" and len(result.get("candidates") or []) > 1:
+                return None
+            if selected.get("station_code") and result.get("status") in {"city", "station"}:
+                return (
+                    selected.get("station_name") or raw,
+                    selected.get("city") or "",
+                    selected.get("station_code") or "",
+                    selected.get("country") or "",
+                )
+            return None
+
+        from agenda.travel import resolve_station
+        station, city, code = resolve_station(raw)
+        if code:
+            resolved = resolve_station_query(code, station_type="train")
+            country = ((resolved.get("selected") or {}).get("country")) or None
+            return station, city, code, country
+    except Exception:
+        logger.exception("行程语音站点解析失败: mode=%s raw=%s", mode, raw)
+    return None
+
+
 # ── 从 LLM ParseResult 提取统一格式 ──────────────────────────────
 def _from_parse_result(pr: dict, raw_text: str = "") -> dict:
     """
@@ -249,21 +291,20 @@ def _from_parse_result(pr: dict, raw_text: str = "") -> dict:
         time_str         = t.get("time")
         period           = t.get("period", "any")
 
-        # ── 站名统一解析（城市名 → 默认站）──
-        from_city = to_city = None
-        try:
-            from agenda.travel import resolve_station, DEFAULT_HOME_CITY
-            if from_station_raw:
-                from_station, from_city, _ = resolve_station(from_station_raw)
-            else:
-                from_station = None
-            if to_station_raw:
-                to_station, to_city, _ = resolve_station(to_station_raw)
-            else:
-                to_station = None
-        except Exception:
+        # ── 站名/机场统一解析（城市名 → 默认站；具体站保留代码）──
+        mode = _trip_mode_from_text(raw_text)
+        from_city = to_city = from_country = to_country = None
+        from_code = to_code = None
+        resolved_from = _resolve_trip_place(from_station_raw, mode)
+        resolved_to = _resolve_trip_place(to_station_raw, mode)
+        if resolved_from:
+            from_station, from_city, from_code, from_country = resolved_from
+        else:
             from_station = from_station_raw
-            to_station   = to_station_raw
+        if resolved_to:
+            to_station, to_city, to_code, to_country = resolved_to
+        else:
+            to_station = to_station_raw
 
         # LLM 的 from_city/to_city 作为 fallback
         if not from_city:
@@ -271,13 +312,12 @@ def _from_parse_result(pr: dict, raw_text: str = "") -> dict:
         if not to_city:
             to_city = t.get("to_city")
 
-        # ── 缺失 from_station：默认 home_city ──
-        if not from_station and to_station:
-            try:
-                from agenda.travel import resolve_station, DEFAULT_HOME_CITY
-                from_station, from_city, _ = resolve_station(DEFAULT_HOME_CITY)
-            except Exception:
-                pass
+        # ── 缺失 from_station：火车默认 home_city；机场让用户补出发地 ──
+        if not from_station and to_station and mode != "airport":
+            from agenda.travel import DEFAULT_HOME_CITY
+            resolved_home = _resolve_trip_place(DEFAULT_HOME_CITY, mode)
+            if resolved_home:
+                from_station, from_city, from_code, from_country = resolved_home
 
         # 最终 fallback：确保 city 不为空
         if not from_city and from_station:
@@ -323,10 +363,15 @@ def _from_parse_result(pr: dict, raw_text: str = "") -> dict:
             dates = [date_str]
 
         params = {
+            "mode":         mode,
             "from_station": from_station,
             "to_station":   to_station,
+            "from_code":    from_code,
+            "to_code":      to_code,
             "from_city":    from_city,
             "to_city":      to_city,
+            "from_country": from_country,
+            "to_country":   to_country,
             "date":         date_str,
             "dates":        dates,
             "time":         time_str,
@@ -520,25 +565,47 @@ async def voice_asr(file: UploadFile = File(...)):
     return _ok({"text": text, "confidence": conf})
 
 
+@router.get("/asr/status")
+def voice_asr_status():
+    """查询 ASR 管道状态：在线通道/主后端/兜底，以及云通道熔断器状态。"""
+    return _ok(get_asr_pipeline_status())
+
+
 @router.post("/asr-partial")
-async def voice_asr_partial(file: UploadFile = File(...)):
+async def voice_asr_partial(file: UploadFile = File(...), detect_stop: bool = False):
     """录音中途的部分识别：返回当前已识别文本，供前端检测「我说完了」等结束短语。
 
     - 只跑本地 Vosk（离线、低延迟），不做 NLP、不触发全局错误提示；
+    - detect_stop=1 时额外返回结束短语专用语法候选 stop_text/stop_confidence；
     - 空文本 / 失败都返回 status=ok data.text=""，前端轮询时静默忽略；
     - 前端发 16kHz/16bit/单声道 WAV，_to_pcm 走内置 wave 直提，无需 ffmpeg。
     """
     audio_bytes = await file.read()
     try:
         from local_asr import recognize_partial
-        text = await asyncio.to_thread(recognize_partial, audio_bytes)
+        result = await asyncio.to_thread(recognize_partial, audio_bytes, detect_stop)
     except Exception as e:
         logger.warning(f"asr-partial 失败: {e}")
-        return _ok({"text": ""})
-    text = (text or "").strip()
+        return _ok({"text": "", "stop_text": "", "stop_confidence": 0.0})
+    if isinstance(result, dict):
+        text = (result.get("text") or "").strip()
+        stop_text = (result.get("stop_text") or "").strip()
+        if text:
+            logger.debug(f"asr-partial: {text!r}")
+        if stop_text and stop_text != "[unk]":
+            logger.info(
+                f"asr-stop-grammar: {stop_text!r} "
+                f"conf={float(result.get('stop_confidence') or 0):.2f}"
+            )
+        return _ok({
+            "text": text,
+            "stop_text": stop_text,
+            "stop_confidence": result.get("stop_confidence", 0.0),
+        })
+    text = (result or "").strip()
     if text:
         logger.debug(f"asr-partial: {text!r}")
-    return _ok({"text": text})
+    return _ok({"text": text, "stop_text": "", "stop_confidence": 0.0})
 
 
 # ════════════════════════════════════════════════════════════════════
@@ -650,12 +717,14 @@ async def voice_recognize(file: UploadFile = File(...)):
 #  Day5 行程语音：专用端点（与主语音识别类分开 + 返回扁平格式）
 # ════════════════════════════════════════════════════════════════════
 
-def _from_trip_result(pr: dict, raw_text: str = "") -> dict:
+def _from_trip_result(pr: dict, raw_text: str = "", mode: str = "train") -> dict:
     """
     从 LLM/规则结果中提取扁平 trip 格式。
     与 _from_parse_result 不同：返回字段直接在顶层，无 intent/candidates/ambiguity。
+    mode=airport 时按机场表解析，避免把机场名误当火车站。
 
-    返回：{ action, from_station, to_station, from_city, to_city,
+    返回：{ action, mode, from_station, to_station, from_code, to_code,
+             from_city, to_city, from_country, to_country,
              date, time, period, speech, method }
     """
     today = datetime.now()
@@ -668,18 +737,23 @@ def _from_trip_result(pr: dict, raw_text: str = "") -> dict:
     period           = t.get("period", "any")
     method           = pr.get("method", "llm")
 
-    # ── 站名统一解析 ──
-    from_station = from_city = None
-    to_station   = to_city   = None
-    try:
-        from agenda.travel import resolve_station, DEFAULT_HOME_CITY
-        if from_station_raw:
-            from_station, from_city, _ = resolve_station(from_station_raw)
-        if to_station_raw:
-            to_station, to_city, _ = resolve_station(to_station_raw)
-    except Exception:
-        from_station = from_station_raw
-        to_station   = to_station_raw
+    # ── 站名/机场统一解析；歧义或未知保留原文，由前端候选选择 ──
+    from_station = from_city = from_country = None
+    to_station   = to_city   = to_country   = None
+    from_code = to_code = None
+
+    if from_station_raw:
+        resolved_from = _resolve_trip_place(from_station_raw, mode)
+        if resolved_from:
+            from_station, from_city, from_code, from_country = resolved_from
+        else:
+            from_station = from_station_raw
+    if to_station_raw:
+        resolved_to = _resolve_trip_place(to_station_raw, mode)
+        if resolved_to:
+            to_station, to_city, to_code, to_country = resolved_to
+        else:
+            to_station = to_station_raw
 
     # LLM 的 from_city/to_city 作为 fallback
     if not from_city:
@@ -687,13 +761,12 @@ def _from_trip_result(pr: dict, raw_text: str = "") -> dict:
     if not to_city:
         to_city = t.get("to_city")
 
-    # ── 缺失 from_station：默认 home_city ──
-    if not from_station and to_station:
-        try:
-            from agenda.travel import resolve_station, DEFAULT_HOME_CITY
-            from_station, from_city, _ = resolve_station(DEFAULT_HOME_CITY)
-        except Exception:
-            pass
+    # ── 缺失 from_station：默认 home_city（机场模式不擅自补出发机场）──
+    if not from_station and to_station and mode != "airport":
+        from agenda.travel import DEFAULT_HOME_CITY
+        resolved_home = _resolve_trip_place(DEFAULT_HOME_CITY, mode)
+        if resolved_home:
+            from_station, from_city, from_code, from_country = resolved_home
 
     # 最终 fallback
     if not from_city and from_station:
@@ -719,10 +792,11 @@ def _from_trip_result(pr: dict, raw_text: str = "") -> dict:
         dates = [date_str]
 
     # ── 动作判定 ──
+    vehicle_label = "机票" if mode == "airport" else "车票"
     if not to_station:
         action = "need_trip_info"
         from_label = from_city or from_station or "出发地"
-        speech = f"想查去哪里的车票呢？请说一下目的地（当前出发地：{from_label}）"
+        speech = f"想查去哪里的{vehicle_label}呢？请说一下目的地（当前出发地：{from_label}）"
     else:
         action = "plan_trip"
         from_label = from_city or from_station or "出发地"
@@ -731,14 +805,22 @@ def _from_trip_result(pr: dict, raw_text: str = "") -> dict:
             d_label = f"{DateTimeHumanizer.date(dates[0], today)}至{DateTimeHumanizer.date(dates[-1], today)}共{len(dates)}天"
         else:
             d_label = DateTimeHumanizer.date(date_str, today)
-        speech = f"正在查询{d_label}从{from_label}到{to_label}的车次，将自动添加到出行计划"
+        if mode == "airport":
+            speech = f"正在查询{d_label}从{from_label}到{to_label}的航班"
+        else:
+            speech = f"正在查询{d_label}从{from_label}到{to_label}的车次，将自动添加到出行计划"
 
     return {
         "action":        action,
+        "mode":          mode,
         "from_station":  from_station,
         "to_station":    to_station,
+        "from_code":     from_code,
+        "to_code":       to_code,
         "from_city":     from_city,
         "to_city":       to_city,
+        "from_country":  from_country,
+        "to_country":    to_country,
         "date":          date_str,
         "dates":         dates,
         "time":          time_str,
@@ -749,7 +831,10 @@ def _from_trip_result(pr: dict, raw_text: str = "") -> dict:
 
 
 @router.post("/recognize-trip")
-async def voice_recognize_trip(file: UploadFile = File(...)):
+async def voice_recognize_trip(
+    file: UploadFile = File(...),
+    mode: str = Query("train", pattern="^(train|airport)$"),
+):
     """
     行程语音专用端点 —— 与主语音 /recognize 使用不同的识别类 + 返回扁平格式。
 
@@ -798,8 +883,8 @@ async def voice_recognize_trip(file: UploadFile = File(...)):
     result = None
     try:
         from nlp_parser import parse_trip_with_llm
-        pr = await parse_trip_with_llm(text)
-        result = _from_trip_result(pr, raw_text=text)
+        pr = await parse_trip_with_llm(text, mode=mode)
+        result = _from_trip_result(pr, raw_text=text, mode=mode)
         logger.info(f"Trip LLM 解析: action={result['action']}  "
                     f"from={result.get('from_station')} to={result.get('to_station')}")
     except Exception as e:
@@ -825,6 +910,7 @@ async def voice_recognize_trip(file: UploadFile = File(...)):
                 "period":       vc_result.get("period", "any"),
             }, "method": "rule"},
             raw_text=text,
+            mode=mode,
         )
         logger.info(f"Trip 规则兜底: action={result['action']}")
 
@@ -842,10 +928,15 @@ async def voice_recognize_trip(file: UploadFile = File(...)):
         "text":          text,
         "confidence":    asr.confidence,
         "action":        result["action"],
+        "mode":          result.get("mode", mode),
         "from_station":  result.get("from_station"),
         "to_station":    result.get("to_station"),
+        "from_code":     result.get("from_code"),
+        "to_code":       result.get("to_code"),
         "from_city":     result.get("from_city"),
         "to_city":       result.get("to_city"),
+        "from_country":  result.get("from_country"),
+        "to_country":    result.get("to_country"),
         "date":          result.get("date"),
         "dates":         result.get("dates", []),
         "time":          result.get("time"),
@@ -891,6 +982,8 @@ def voice_synthesize(body: SynthesizeRequest):
 
 class NvdaSpeakRequest(BaseModel):
     text: str = Field(..., min_length=1, max_length=1000)
+    owner: str | None = Field(default=None, pattern="^(main|pet)$")
+    request_id: int | None = Field(default=None, ge=1, le=9_000_000_000_000_000)
 
 
 @router.post("/nvda-speak")
@@ -905,10 +998,33 @@ def voice_nvda_speak(body: NvdaSpeakRequest):
     try:
         available = bool(is_nvda_running())
         if available:
-            spoken = bool(nvda_try_speak(body.text))
+            spoken = bool(nvda_try_speak(body.text, body.owner, body.request_id))
     except Exception as e:
         logger.warning(f"nvda-speak 失败: {e}")
     return _ok({"spoken": spoken, "nvda_available": available})
+
+
+class NvdaCancelRequest(BaseModel):
+    owner: str | None = Field(default=None, pattern="^(main|pet)$")
+    request_id: int | None = Field(default=None, ge=1, le=9_000_000_000_000_000)
+    release_only: bool = False
+
+
+@router.post("/nvda-cancel")
+def voice_nvda_cancel(body: NvdaCancelRequest | None = None):
+    """跨窗口抢占/用户停止时打断 NVDA；不结束 NVDA，也不影响其它屏幕阅读器功能。"""
+    cancelled = False
+    try:
+        if body and body.release_only and body.owner and body.request_id:
+            cancelled = bool(nvda_release_speech(body.owner, body.request_id))
+        else:
+            cancelled = bool(nvda_cancel_speech(
+                body.owner if body else None,
+                body.request_id if body else None,
+            ))
+    except Exception as e:  # noqa: BLE001
+        logger.debug(f"nvda-cancel 失败（忽略）: {e}")
+    return _ok({"cancelled": cancelled})
 
 
 @router.get("/voices")

@@ -245,72 +245,16 @@ export function useVoicePipeline() {
     }
   }
 
-  // ── plan_trip：预填车次查询参数 + 打开行程面板 + 自动查车次 ──
-  async function handlePlanTrip(params, speech) {
+  // ── 行程参数统一交给 AgendaPanel：解析、三级列表回填、查询使用同一时序 ──
+  function handlePlanTrip(params, speech) {
     if (!params) return
-
-    // 预填起止站和城市
-    if (params.from_station || params.to_station) {
-      store.setTrainStations(
-        params.from_station || '',
-        params.to_station || ''
-      )
-    }
-    if (params.from_city || params.to_city) {
-      store.setTrainCities(
-        params.from_city || '',
-        params.to_city || ''
-      )
-    }
-
-    // 打开行程安排面板
-    store.openAgenda()
-
-    // 多天日期范围：优先取 dates 数组，其次取单日 date
-    const dList = (params.dates && params.dates.length) ? params.dates : (params.date ? [params.date] : [])
-
-    // 有完整参数（起止站+日期）→ 自动触发车次查询
-    if (params.from_station && params.to_station && dList.length) {
-      // 延迟一点等面板打开
-      setTimeout(async () => {
-        try {
-          await store.runTrainQuery({
-            from_station: params.from_station,
-            to_station: params.to_station,
-            start_date: dList[0],
-            end_date: dList[dList.length - 1],
-          })
-        } catch {
-          // 查询失败不阻塞，用户可手动查
-        }
-      }, 500)
-    }
-
-    if (speech) ElMessage.info(speech)
+    // 成功/歧义提示统一由 AgendaPanel 在解析完成后展示，避免双重 toast。
+    store.requestTripVoice(params, speech || '', 'plan_trip')
   }
 
-  // ── need_trip_info：部分参数预填 + 打开面板让用户补全 ──
+  // ── need_trip_info：部分参数走同一回填入口，让用户补全 ──
   function handleNeedTripInfo(params, speech) {
-    if (params) {
-      // 有多少填多少
-      if (params.from_station || params.to_station) {
-        store.setTrainStations(
-          params.from_station || '',
-          params.to_station || ''
-        )
-      }
-      if (params.from_city || params.to_city) {
-        store.setTrainCities(
-          params.from_city || '',
-          params.to_city || ''
-        )
-      }
-    }
-
-    // 打开行程面板让用户手动补全
-    store.openAgenda()
-
-    ElMessage.warning(speech || '请补充出发地、目的地和日期信息')
+    store.requestTripVoice(params || {}, speech || '', 'need_trip_info')
   }
 
   return { handleStructuredResult }

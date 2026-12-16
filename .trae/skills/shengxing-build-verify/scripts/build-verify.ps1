@@ -50,6 +50,17 @@ if (Test-Path $BUILD_DIR) {
 if ($LASTEXITCODE -ne 0) { throw "electron-builder 打包失败 (exit code $LASTEXITCODE)" }
 Write-Host '打包成功' -ForegroundColor Green
 
+# 包内产物门禁：防止 src 已修复但 dist 陈旧，或 asar 中新旧 hash 文件混用。
+$frontendVerifier = 'E:\OneDrive\文档\Trae-CN\default\.trae\skills\shengxing-build-verify\scripts\verify-frontend-artifacts.cjs'
+$asarModule = Join-Path $FRONTEND 'node_modules\@electron\asar'
+& node $frontendVerifier `
+  --asar (Join-Path $BUILD_DIR 'win-unpacked\resources\app.asar') `
+  --source-frontend $FRONTEND `
+  --require-fresh-dist `
+  --asar-module $asarModule
+if ($LASTEXITCODE -ne 0) { throw 'app.asar 前端产物验证失败，停止发布；请先重新执行 vite build' }
+Write-Host 'app.asar 产物与关键修复验证通过' -ForegroundColor Green
+
 Step 4/4 'WMI 脱离启动（避免被终端清理子进程）'
 if (-not (Test-Path $EXE)) { throw "找不到 exe: $EXE" }
 $r = Invoke-CimMethod -ClassName Win32_Process -MethodName Create -Arguments @{

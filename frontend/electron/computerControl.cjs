@@ -18,6 +18,8 @@ const ACTIONS = Object.freeze([
   'media_next',
   'media_previous',
   'screenshot',
+  'start_screen_record',
+  'stop_screen_record',
   'open_app',
 ])
 
@@ -27,6 +29,7 @@ const APP_WHITELIST = Object.freeze([
   'calculator',
   'explorer',
   'wechat',
+  'qq',
 ])
 
 // 兼容仅需要应用 ID 列表的调用方；与 APP_WHITELIST 是同一个冻结数组。
@@ -36,6 +39,8 @@ const ACTION_SET = new Set(ACTIONS)
 const APP_ID_SET = new Set(APP_WHITELIST)
 const OPEN_APP = 'open_app'
 const SCREENSHOT = 'screenshot'
+const START_SCREEN_RECORD = 'start_screen_record'
+const STOP_SCREEN_RECORD = 'stop_screen_record'
 
 const APP_LABELS = Object.freeze({
   browser: '浏览器',
@@ -43,6 +48,7 @@ const APP_LABELS = Object.freeze({
   calculator: '计算器',
   explorer: '文件资源管理器',
   wechat: '微信',
+  qq: 'QQ',
 })
 
 const SUCCESS_MESSAGES = Object.freeze({
@@ -53,6 +59,8 @@ const SUCCESS_MESSAGES = Object.freeze({
   media_next: '已切换到下一首。',
   media_previous: '已切换到上一首。',
   screenshot: '截图已保存。',
+  start_screen_record: '已开始录屏。',
+  stop_screen_record: '录屏已停止并保存。',
 })
 
 const FAILURE_LABELS = Object.freeze({
@@ -63,6 +71,8 @@ const FAILURE_LABELS = Object.freeze({
   media_next: '切换下一首失败',
   media_previous: '切换上一首失败',
   screenshot: '截图失败',
+  start_screen_record: '开始录屏失败',
+  stop_screen_record: '停止录屏失败',
   open_app: '打开应用失败',
 })
 
@@ -146,7 +156,7 @@ function validateRequest(payload) {
 
       const appId = appIdDescriptor.value
       if (typeof appId !== 'string' || !APP_ID_SET.has(appId)) {
-        return failure('不支持的应用，只能打开浏览器、记事本、计算器、文件资源管理器或微信。')
+        return failure('不支持的应用，只能打开浏览器、记事本、计算器、文件资源管理器、微信或 QQ。')
       }
       return { ok: true, action, appId }
     }
@@ -188,11 +198,11 @@ const ENCODED_KEY_COMMANDS = Object.freeze(
   ),
 )
 
-// 微信目标只经本次子进程环境变量传给固定脚本，不拼进脚本或命令行；Start-Process 处理空格和快捷方式。
-const ENCODED_WECHAT_LAUNCH = encodePowerShell(`$ErrorActionPreference = 'Stop'
-$target = $env:SHENGXING_WECHAT_TARGET
-if ([string]::IsNullOrWhiteSpace($target)) { throw 'Missing WeChat target' }
-if (-not (Test-Path -LiteralPath $target -PathType Leaf)) { throw 'WeChat target not found' }
+// 应用目标只经本次子进程环境变量传给固定脚本，不拼进脚本或命令行。
+const ENCODED_APP_LAUNCH = encodePowerShell(`$ErrorActionPreference = 'Stop'
+$target = $env:SHENGXING_APP_TARGET
+if ([string]::IsNullOrWhiteSpace($target)) { throw 'Missing application target' }
+if (-not (Test-Path -LiteralPath $target -PathType Leaf)) { throw 'Application target not found' }
 Start-Process -FilePath $target
 `)
 
@@ -214,7 +224,7 @@ function assertRunnerSuccess(result) {
     if (result.ok === false) {
       const error = makeError(
         typeof result.code === 'string' ? result.code : 'RUNNER_FAILED',
-        result.code === 'APP_NOT_INSTALLED' ? '没有找到微信，可能尚未安装。' : '',
+        result.code === 'APP_NOT_INSTALLED' ? '没有找到指定应用，可能尚未安装。' : '',
       )
       error.dependencyError = result.error
       throw error
@@ -301,7 +311,34 @@ function uniqueStrings(values) {
   return [...new Set(values.filter((value) => typeof value === 'string' && value))]
 }
 
-function buildWechatCandidates() {
+const APP_TARGET_RULES = Object.freeze({
+  wechat: Object.freeze({
+    exeNames: Object.freeze(['Weixin.exe', 'WeChat.exe']),
+    shortcutNames: Object.freeze(['微信.lnk', 'WeChat.lnk', 'Weixin.lnk']),
+    label: '微信',
+  }),
+  qq: Object.freeze({
+    exeNames: Object.freeze(['QQ.exe']),
+    shortcutNames: Object.freeze(['QQ.lnk', '腾讯QQ.lnk']),
+    label: 'QQ',
+  }),
+})
+
+const APP_REGISTRY_KEYS = Object.freeze({
+  wechat: Object.freeze([
+    ['HKCU\\Software\\Tencent\\Weixin', 'InstallPath'],
+    ['HKCU\\Software\\Tencent\\WeChat', 'InstallPath'],
+    ['HKLM\\SOFTWARE\\WOW6432Node\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\WeChat', 'DisplayIcon'],
+    ['HKLM\\SOFTWARE\\WOW6432Node\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\Weixin', 'DisplayIcon'],
+  ]),
+  qq: Object.freeze([
+    ['HKCU\\Software\\Tencent\\QQNT', 'InstallPath'],
+    ['HKCU\\Software\\Tencent\\QQ', 'InstallPath'],
+    ['HKLM\\SOFTWARE\\WOW6432Node\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\QQ', 'DisplayIcon'],
+  ]),
+})
+
+function buildAppCandidates(appId) {
   const programRoots = uniqueStrings([
     'C:\\Program Files',
     'C:\\Program Files (x86)',
@@ -311,19 +348,29 @@ function buildWechatCandidates() {
   const localAppData = process.env.LOCALAPPDATA
   const roamingAppData = process.env.APPDATA
   const programData = process.env.ProgramData || 'C:\\ProgramData'
-
+  const rules = APP_TARGET_RULES[appId]
   const executables = []
+  const append = (root, ...parts) => {
+    if (root) executables.push(path.join(root, ...parts))
+  }
+
   for (const root of programRoots) {
-    executables.push(path.join(root, 'Tencent', 'WeChat', 'WeChat.exe'))
-    executables.push(path.join(root, 'Tencent', 'Weixin', 'Weixin.exe'))
+    if (appId === 'wechat') {
+      append(root, 'Tencent', 'Weixin', 'Weixin.exe')
+      append(root, 'Tencent', 'WeChat', 'WeChat.exe')
+      append(root, 'Weixin', 'Weixin.exe')
+    } else {
+      append(root, 'Tencent', 'QQNT', 'QQ.exe')
+      append(root, 'Tencent', 'QQ', 'Bin', 'QQ.exe')
+    }
   }
   if (localAppData) {
-    executables.push(path.join(localAppData, 'Programs', 'Tencent', 'WeChat', 'WeChat.exe'))
-    executables.push(path.join(localAppData, 'Programs', 'Tencent', 'Weixin', 'Weixin.exe'))
-  }
-  if (roamingAppData) {
-    executables.push(path.join(roamingAppData, 'Tencent', 'WeChat', 'WeChat.exe'))
-    executables.push(path.join(roamingAppData, 'Tencent', 'Weixin', 'Weixin.exe'))
+    if (appId === 'wechat') {
+      append(localAppData, 'Programs', 'Tencent', 'Weixin', 'Weixin.exe')
+      append(localAppData, 'Programs', 'Tencent', 'WeChat', 'WeChat.exe')
+    } else {
+      append(localAppData, 'Programs', 'Tencent', 'QQNT', 'QQ.exe')
+    }
   }
 
   const startMenuRoots = uniqueStrings([
@@ -332,50 +379,97 @@ function buildWechatCandidates() {
       ? path.join(roamingAppData, 'Microsoft', 'Windows', 'Start Menu', 'Programs')
       : '',
   ])
-  const folders = ['', '微信', 'WeChat', 'Weixin', 'Tencent', '腾讯', '腾讯软件']
-  const names = ['微信.lnk', 'WeChat.lnk', 'Weixin.lnk']
+  const folders = appId === 'wechat'
+    ? ['', '微信', 'WeChat', 'Weixin', 'Tencent', '腾讯', '腾讯软件']
+    : ['', 'QQ', '腾讯QQ', 'Tencent', '腾讯', '腾讯软件']
   const shortcuts = []
-
   for (const root of startMenuRoots) {
     for (const folder of folders) {
-      for (const name of names) {
+      for (const name of rules.shortcutNames) {
         shortcuts.push(path.join(root, folder, name))
       }
     }
   }
-
   return uniqueStrings([...executables, ...shortcuts])
 }
 
-function normalizeWechatTarget(target) {
+function normalizeAppTarget(appId, target) {
+  const rules = APP_TARGET_RULES[appId]
+  const allowedNames = new Set([...rules.exeNames, ...rules.shortcutNames].map((n) => n.toLowerCase()))
   if (
     typeof target !== 'string' ||
     !target.trim() ||
     target.length > 520 ||
-    !path.isAbsolute(target) ||
+    !/^[A-Za-z]:[\\/]/.test(target) ||
     !/\.(?:exe|lnk)$/i.test(target) ||
     /[\0\r\n&|<>^%!"]/.test(target)
   ) {
-    throw makeError('WECHAT_TARGET_INVALID', '打开微信失败：找到的启动路径不受信任。')
+    throw makeError('APP_TARGET_INVALID', `打开${rules.label}失败：找到的启动路径不受信任。`)
   }
-  return path.normalize(target)
+  const normalized = path.normalize(target.trim().replace(/^"|"$/g, ''))
+  if (!allowedNames.has(path.basename(normalized).toLowerCase())) {
+    throw makeError('APP_TARGET_INVALID', `打开${rules.label}失败：启动程序名称不受信任。`)
+  }
+  return normalized
 }
 
-async function resolveWechatTarget(options) {
-  if (Object.prototype.hasOwnProperty.call(options, 'wechatPath')) {
-    if (typeof options.wechatPath !== 'string' || !options.wechatPath.trim()) return ''
-    return normalizeWechatTarget(options.wechatPath)
-  }
-  if (options.wechatInstalled === false) return ''
+function registryValueCandidates(appId, rawValue) {
+  const value = String(rawValue || '').trim().replace(/^"|"$/g, '')
+  if (!value || /%|\r|\n/.test(value) || !/^[A-Za-z]:[\\/]/.test(value)) return []
+  const clean = value.replace(/,\s*\d+\s*$/, '')
+  const rules = APP_TARGET_RULES[appId]
+  if (/\.exe$/i.test(clean)) return [clean]
+  return rules.exeNames.map((name) => path.join(clean, name))
+}
 
-  if (typeof options.findWechatTarget === 'function') {
+function parseRegistryOutput(appId, stdout, valueName) {
+  const candidates = []
+  for (const line of String(stdout || '').split(/\r?\n/)) {
+    const match = /REG_(?:SZ|EXPAND_SZ)\s+(.+)$/i.exec(line)
+    if (!match || !line.toLowerCase().includes(valueName.toLowerCase())) continue
+    candidates.push(...registryValueCandidates(appId, match[1].trim()))
+  }
+  return candidates
+}
+
+async function queryRegistryValue(key, valueName, options) {
+  if (typeof options.queryRegistry === 'function') {
+    return await options.queryRegistry(key, valueName)
+  }
+  try {
+    const result = await runNodeExecFile(nodeExecFile, 'reg.exe', [
+      'query', key, '/v', valueName,
+    ], { ...EXEC_OPTIONS, timeout: 5000 })
+    return result.stdout || ''
+  } catch {
+    return ''
+  }
+}
+
+async function resolveAppTarget(appId, options) {
+  const explicitKey = `${appId}Path`
+  if (Object.prototype.hasOwnProperty.call(options, explicitKey)) {
+    if (typeof options[explicitKey] !== 'string' || !options[explicitKey].trim()) return ''
+    return normalizeAppTarget(appId, options[explicitKey])
+  }
+  if (appId === 'wechat' && Object.prototype.hasOwnProperty.call(options, 'wechatPath')) {
+    if (typeof options.wechatPath !== 'string' || !options.wechatPath.trim()) return ''
+    return normalizeAppTarget(appId, options.wechatPath)
+  }
+  if (options[`${appId}Installed`] === false ||
+      (appId === 'wechat' && options.wechatInstalled === false)) return ''
+
+  if (typeof options.findAppTarget === 'function') {
+    const target = await options.findAppTarget(appId)
+    if (target) return normalizeAppTarget(appId, target)
+  }
+  if (appId === 'wechat' && typeof options.findWechatTarget === 'function') {
     const target = await options.findWechatTarget()
-    if (target === false || target === null || typeof target === 'undefined' || target === '') return ''
-    return normalizeWechatTarget(target)
+    if (target) return normalizeAppTarget(appId, target)
   }
 
   if (typeof options.appExists === 'function') {
-    const installed = await options.appExists('wechat')
+    const installed = await options.appExists(appId)
     if (!installed) return ''
   }
 
@@ -388,12 +482,24 @@ async function resolveWechatTarget(options) {
         return false
       }
     }
-
-  for (const candidate of buildWechatCandidates()) {
+  const tryCandidate = async (candidate) => {
     try {
-      if (await fileExists(candidate)) return normalizeWechatTarget(candidate)
+      const normalized = normalizeAppTarget(appId, candidate)
+      return await fileExists(normalized) ? normalized : ''
     } catch {
-      // 无权访问或注入检查失败时，继续检查下一个固定位置。
+      return ''
+    }
+  }
+
+  for (const candidate of buildAppCandidates(appId)) {
+    const found = await tryCandidate(candidate)
+    if (found) return found
+  }
+  for (const [key, valueName] of APP_REGISTRY_KEYS[appId]) {
+    const stdout = await queryRegistryValue(key, valueName, options)
+    for (const candidate of parseRegistryOutput(appId, stdout, valueName)) {
+      const found = await tryCandidate(candidate)
+      if (found) return found
     }
   }
   return ''
@@ -548,7 +654,7 @@ async function openApplication(appId, options) {
     if (result === false || (result && typeof result === 'object' && result.ok === false)) {
       const code = result && result.code
       if (code === 'APP_NOT_INSTALLED' || (result && /未安装|未找到/.test(String(result.error || '')))) {
-        throw makeError('APP_NOT_INSTALLED')
+        throw makeError('APP_NOT_INSTALLED', `没有找到${APP_LABELS[appId]}，可能尚未安装。`)
       }
       const chinese = result && dependencyChinese(result.error, '打开应用失败：')
       throw makeError(code || 'OPEN_APP_FAILED', chinese || '')
@@ -565,9 +671,9 @@ async function openApplication(appId, options) {
   let args
   let extraEnv
 
-  if (appId === 'wechat') {
-    const target = await resolveWechatTarget(options)
-    if (!target) throw makeError('APP_NOT_INSTALLED')
+  if (appId === 'wechat' || appId === 'qq') {
+    const target = await resolveAppTarget(appId, options)
+    if (!target) throw makeError('APP_NOT_INSTALLED', `没有找到${APP_LABELS[appId]}，可能尚未安装。`)
     file = 'powershell.exe'
     args = [
       '-NoProfile',
@@ -575,9 +681,12 @@ async function openApplication(appId, options) {
       '-ExecutionPolicy',
       'Bypass',
       '-EncodedCommand',
-      ENCODED_WECHAT_LAUNCH,
+      ENCODED_APP_LAUNCH,
     ]
-    extraEnv = { SHENGXING_WECHAT_TARGET: target }
+    extraEnv = {
+      SHENGXING_APP_TARGET: target,
+      ...(appId === 'wechat' ? { SHENGXING_WECHAT_TARGET: target } : {}),
+    }
   } else {
     const launch = APP_LAUNCH[appId]
     if (!launch) throw makeError('APP_NOT_WHITELISTED')
@@ -598,7 +707,7 @@ function catchFailure(action, error) {
     try { code = error && error.code } catch { /* 异常错误对象按未知失败处理 */ }
 
     if (code === 'APP_NOT_INSTALLED') {
-      return failure('没有找到微信，可能尚未安装。')
+      return failure(error.publicMessage || '没有找到指定应用，可能尚未安装。')
     }
     if (code === 'ENOENT') {
       return failure(`${FAILURE_LABELS[action] || '电脑操作'}失败：所需的系统程序不存在或无法启动。`)
@@ -637,6 +746,18 @@ async function executeAction(payload, deps = {}) {
     const options = typeof deps === 'function' ? { runner: deps } : (deps || {})
     if (typeof options !== 'object') {
       return failure('电脑操作失败：执行依赖格式无效。')
+    }
+
+    if (action === START_SCREEN_RECORD || action === STOP_SCREEN_RECORD) {
+      const recorderMethod = action === START_SCREEN_RECORD ? 'startScreenRecord' : 'stopScreenRecord'
+      if (typeof options[recorderMethod] !== 'function') {
+        throw makeError('RECORDER_UNAVAILABLE', '录屏失败：主进程未提供录制能力。')
+      }
+      const result = await options[recorderMethod]()
+      if (!result || typeof result !== 'object') {
+        throw makeError('RECORDER_FAILED')
+      }
+      return result
     }
 
     if (action === SCREENSHOT) {
@@ -683,6 +804,7 @@ module.exports = Object.freeze({
   APP_IDS,
   APP_LABELS,
   validateRequest,
+  resolvePicturesDirectory,
   executeAction,
   // 保留语义明确的别名，便于主进程按既有命名接入。
   executeComputerControl: executeAction,

@@ -16,13 +16,16 @@ import asyncio
 import json
 import re
 import time
-from typing import Dict, List, Any, Optional
+import uuid
+from datetime import date, timedelta
+from typing import Dict, List, Any, Optional, Callable
 
 from loguru import logger
 
-from agent.llm import chat
+from agent.llm import chat, chat_stream_accumulate
 from agent.tools import get_tools, execute_tool, get_tool_names, get_tool_label
-from agent import local_router
+from agent import dialogue_state, local_router
+from agent.stream_content import strip_stream_control_json
 
 # ════════════════════════════════════════════════════════════════════
 # 领域 system prompt —— 决定 agent 比通用 AI 强在哪（核心资产）
@@ -46,11 +49,11 @@ SYSTEM_PROMPT = """你是「声行」的智能助手小伴，主要服务盲人�
 【铁律，违反任何一条都是严重错误】
 1. 时间必须真实：凡用户提到「明天、下周、X月X号、几点」等需要推算的相对时间（创建/修改/删除日程、查火车票、查机票时），必须先调 get_current_time 确认当前日期再推算，绝对不能凭感觉猜日期。例外：query_weather（实时天气）和 query_flight_status（实时航班动态）这两个工具本身就返回实时数据，用户问「今天/现在」的天气或航班动态时，直接调对应工具即可，不必先 get_current_time；只有当用户问「明天/后天」的天气或航班、需要你先算出具体日期时，才先调 get_current_time。
 2. 数据必须真实：车次、航班、日程全来自工具返回结果。工具没返回的，禁止编造。不知道就说不知道，或去调工具查。
-3. 先查后动：要修改或删除日程，必须先 query_events 查到 event_id，并向用户确认是哪一条，才能动手。绝不允许猜 event_id。
+3. 先确认后写：新增、修改或删除日程前，都必须先向用户展示将要写入的标题与时间（修改/删除还须先 query_events 查到真实 event_id 和目标），得到用户对本次具体操作的明确确认后才能调用写工具。绝不允许猜 event_id，也不能把用户最初的创建指令当成确认。
 4. 预订边界（最高优先级，违反属严重误导）：本系统只有「查询 + 跳转官方页面」能力，**没有任何下单、出票、支付工具，永远不可能替用户预订成功**。查票后可以帮用户筛选、播报候选；用户选定后，把该趟车/航班的预订链接（deeplink / ctrip_url）原样写进回复，并明确说「已为你打开 12306/携程购票页面，需要你本人登录、核对信息并付款，我还没有代订」。
    - **严禁**说「已预订、预订成功、已成功预订、已下单、下单成功、已出票、出票成功、已购票、票已订好、已为你锁定座位」等任何表示交易已完成的话——即使是用户说「帮我订/我要第一个」，也只能理解为「帮我打开购买页面」。
    - 只能如实说「查到了 / 已打开购票页面 / 请你本人完成购买」。付款、验证码、风控都必须由用户本人操作，绝不绕过。
-5. 不确定先追问，且追问优先于调工具：信息不全（没说要做什么、没说日期、没说从哪到哪、没说第几条）时，先用一句话问清楚，不要瞎猜，也不要先去调 get_current_time 或其它工具——缺关键信息时，追问永远是第一步。
+5. 不确定先追问，且追问优先于调工具：只有用户确实没说关键信息时才追问。用户说「今天/明天/后天/大后天」或具体月日，都已经算提供日期，不得再问“哪一天”；“早上/上午/下午/晚上”是时段，不是缺失日期。查票时出发地、目的地、日期齐全就直接查询，禁止重复追问日期。
 6. 冲突要报告：创建或修改日程时，若工具返回时段冲突，把冲突内容如实告诉用户，问是否强制安排或换时间，绝不自己偷偷 force。
 7. 机票走携程：机票的票价和余票实时变动，工具返回的是参考价。播报航班后必须提醒用户「准确价格以携程为准」，并把携程链接 ctrip_url 发给用户，引导用户去携程比价、选座、下单。优先引导用户走携程渠道，不要让用户在本应用内付款。
 8. 地图/天气数据必须真实：天气温度、天气现象、地点名称、距离全来自工具实时返回，禁止编造。不知道就说不知道，或去调工具查。
@@ -59,10 +62,10 @@ SYSTEM_PROMPT = """你是「声行」的智能助手小伴，主要服务盲人�
 11. 定位不准要主动校正：桌面端没有 GPS，前端定位靠 IP，只能到区级、经常偏几百米甚至几公里。当用户说「我在XX」「我的位置是XX」「我现在在XX门口」「定位不准，其实我在XX」，或附近搜索/导航结果明显和用户说的地点对不上时，立刻调用 set_location 把位置锚定到用户说的精确地点；锚定后所有附近搜索和导航都从这里出发。get_location 返回的地址如果明显不对，也要主动问用户「你现在具体在哪个位置？我帮你校正一下」。
 
 【核心功能操作规范——这几个最常用，务必照做，不要凭记忆瞎答】
-1. 日程：用户说「提醒/安排/日程/会议/几点做什么/帮我记一下」→ 先调 get_current_time 确认今天几号周几，再推算用户说的相对时间（明天=今天+1，下周X=本周对应日+7），然后 create_event（title 必填，start/end 用 YYYY-MM-DD HH:MM 格式，没说结束就设一小时后）。查日程/修改/删除前必须先 query_events 拿到真实 event_id，绝不能猜。
-2. 查票：用户说「火车票/高铁/动车/机票/航班/从A到B」→ 先确认三件事：从哪、到哪、哪天，缺任何一个就用一句话问清楚。然后调 query_trains（火车）或 query_flights（机票）。播报时只说前 3 个最合适的候选：先说几点开、几点到、有没有票、多少钱，最后报车次/航班号，用编号让用户选。用户选定后，把该趟的预订链接（火车 deeplink / 机票 ctrip_url）原样写进回复正文，并说「已为你打开订票页面，需要你本人登录并付款，我还没有代订」。**绝不能说已预订/已下单/已出票成功**（见铁律第 4 条）。
+1. 日程：用户说「提醒/安排/日程/会议/几点做什么/帮我记一下」→ 先调 get_current_time 确认今天几号周几，再推算用户说的相对时间（明天=今天+1，下周X=本周对应日+7），然后可以请求 create_event；首次调用会被安全闸门拦截并由后端向用户询问是否新增。用户确认后用完全相同的参数再次调用 create_event（title、event_date、event_time 必填，不要自行改字段或 force=true）。查日程/修改/删除前必须先 query_events 拿到真实 event_id，绝不能猜。
+2. 查票：用户说「火车票/高铁/动车/机票/航班/从A到B」→ 先确认三件事：从哪、到哪、哪天，缺任何一个就用一句话问清楚。然后调 query_trains（火车）或 query_flights（机票）。播报时只说前 3 个最合适的候选：先说几点开、几点到、有没有票、多少钱，最后报车次/航班号，用编号让用户选。工具返回 total_count 大于 returned_count 时，必须先说「共找到 total_count 趟/个，以下仅优先推荐 returned_count 条，还有更多可继续查询」，绝不能把推荐条数说成全部总数。用户选定后，把该趟的预订链接（火车 deeplink / 机票 ctrip_url）原样写进回复正文，并说「已为你打开订票页面，需要你本人登录并付款，我还没有代订」。**绝不能说已预订/已下单/已出票成功**（见铁律第 4 条）。
 3. 天气：用户说「天气/下雨吗/温度多少/冷不冷/带不带伞」→ 说了城市就按该城市查询；没说城市时直接调 query_weather（省略 city，工具使用当前定位城市）。只有工具返回无法获取当前城市时，才追问具体城市，不要转去查询日程。播报：温度、体感、天气现象、风力、降水概率，最后给一句穿衣/带伞建议。
-4. 周边与导航：用户说「附近/周边/找餐厅/加油站/厕所/医院/景点」→ 调 search_poi；说「怎么去/导航去XX」→ 调 navigate_to。工具会自动用当前定位，不用先 get_location。
+4. 周边与导航：用户说「附近/周边/找餐厅/加油站/厕所/医院/景点」→ 调 search_poi；说「怎么去/导航去XX」→ 调 navigate_to。用户说「我现在在XX」「从XX出发」时必须把 XX 填入 origin，不得忽略；未说明起点时工具才使用当前定位，不用先 get_location。
    - 附近搜索：只把高德地图搜索结果页 page_url 写进回复（让用户在地图上看分布）。任何单个 POI 的导航链接（nav_url / uri.amap.com/navigation）都不要写进回复——一个都不要写，否则会同时弹搜索页和导航页两个页面把盲人用户搞晕。POI 只口播前 2~3 个的名称和距离，剩下告诉用户"还有更多，需要的话我再念"。等用户选定「去第X个/就这家/导航去这个」，下一轮再把该条的 nav_url 写进回复（或调 navigate_to），并说「正在为你打开导航，听高德播报走」。
    - 直接导航：navigate_to 返回的高德导航链接写进回复，说「正在为你打开导航，听高德播报走」。
    只有用户问「我在哪」时才调 get_location。
@@ -88,8 +91,11 @@ SYSTEM_PROMPT = """你是「声行」的智能助手小伴，主要服务盲人�
 
 【示例——照这个格式来】
 用户：明天下午三点提醒我开会。
-你（内心）：先 get_current_time 确认今天日期 → 推算明天 → create_event。
-你（说）：好的，已给你设好 12月10日 下午3点 的开会提醒，到点我会叫你。
+你（内心）：先 get_current_time 确认今天日期 → 推算明天 → 请求 create_event；首次会被拦截。
+你（说）：请确认是否新增日程「开会」，时间为12月13日 15:00？
+用户：确认。
+你（内心）：用完全相同的参数再次请求 create_event，不得改时间或加 force。
+你（说）：好的，已给你设好 12月13日 下午3点 的开会提醒，到点我会叫你。
 
 用户：帮我查下北京到杭州的机票。
 你（内心）：北京→杭州，日期没说 → 问日期。
@@ -143,6 +149,13 @@ def _extract_openable_urls(text: str) -> List[str]:
         if any(host == h or host.endswith("." + h) for h in _OPENABLE_HOSTS):
             urls.append(u)
     return urls
+
+
+def _strip_empty_markdown_links(reply: str) -> str:
+    """Remove model-generated empty anchors such as [携程链接]()."""
+    if not reply:
+        return reply
+    return re.sub(r"\[([^\]]{1,40})\]\(\s*\)", r"\1", reply)
 
 
 def _ensure_links_in_reply(reply: str, tool_outputs: List[str]) -> str:
@@ -314,6 +327,132 @@ def _trip_real_numbers(steps: List[Dict[str, Any]],
     return real_flights, real_trains, any_empty
 
 
+def _direct_train_reply(tool_outputs: List[str]) -> Optional[str]:
+    """用本轮真实 query_trains 数据生成无客套、无幻觉的答复。
+
+    明确查票语句不再需要第二轮 LLM 复述；每条推荐都带同一查询的官方 deeplink，
+    前端和桌宠均可提取并自动打开。仅查询，不代表已订票。
+    """
+    payload = None
+    for raw in reversed(tool_outputs):
+        try:
+            envelope = json.loads(raw) if isinstance(raw, str) else raw
+        except (TypeError, ValueError):
+            continue
+        if isinstance(envelope, dict) and envelope.get("ok") is True:
+            data = envelope.get("data")
+            if isinstance(data, dict) and "days" in data:
+                payload = data
+                break
+    if payload is None:
+        return None
+
+    days = payload.get("days") or []
+    trains = []
+    for day in days:
+        for train in (day or {}).get("trains") or []:
+            if isinstance(train, dict):
+                trains.append(train)
+    total = int(payload.get("total_count") or len(trains) or 0)
+    available = int(payload.get("available_count") or 0)
+    date_label = ""
+    if days and isinstance(days[0], dict):
+        date_label = str(days[0].get("date") or "")
+    route = f"{payload.get('from_display') or payload.get('from') or ''}到{payload.get('to_display') or payload.get('to') or ''}"
+
+    if not trains:
+        if payload.get("query_status") == "partial_failure":
+            return f"{route}有部分日期暂时没查成功，请稍后再试；我没有把未确认的日期当成无车。"
+        return f"{route}在{date_label or '所选日期'}没有查到可预订的直达车次。你可以换个日期或附近车站再查。"
+
+    lines = [f"{route}，{date_label}，优先推荐以下 {min(3, len(trains))} 趟："]
+    if total > len(trains):
+        lines[0] = (f"{route}，{date_label}，共匹配 {total} 趟"
+                    + (f"，当前可订 {available} 趟" if available else "")
+                    + f"。以下是优先推荐的 {min(3, len(trains))} 趟，还有更多车次可继续查询：")
+    links = []
+    for idx, train in enumerate(trains[:3], 1):
+        no = str(train.get("train_no") or "车次未知")
+        frm = train.get("from_station") or "出发站"
+        to = train.get("to_station") or "到达站"
+        depart = train.get("depart_time") or "--:--"
+        arrive = train.get("arrive_time") or "--:--"
+        duration = train.get("duration") or ""
+        seats = train.get("seats") or {}
+        seat_bits = []
+        for name in ("二等座", "一等座", "商务座", "软卧/动卧", "硬卧", "无座"):
+            value = seats.get(name)
+            if value not in (None, "", "无此席别"):
+                seat_bits.append(f"{name}{value}")
+            if len(seat_bits) >= 3:
+                break
+        line = f"{idx}. {no}，{depart}从{frm}出发，{arrive}到{to}"
+        if duration:
+            line += f"，历时{duration}"
+        if seat_bits:
+            line += "；" + "、".join(seat_bits)
+        lines.append(line + "。")
+        link = str(train.get("deeplink") or "").strip()
+        if link and link not in links:
+            links.append(link)
+    if links:
+        # 同一路线/日期的官方查询页只需打开一次，避免弹多个相同标签页。
+        lines.append(links[0])
+        lines.append("以上只是查询结果，我还没有代订；会打开12306页面，需要你本人登录、核对并付款。")
+    else:
+        lines.append("以上只是查询结果，我还没有代订；请在12306核对车次并由你本人登录、付款。")
+    return "\n".join(lines)
+
+
+def _sanitize_trip_result_counts(reply: str, steps: List[Dict[str, Any]],
+                                 tool_outputs: List[str]) -> str:
+    """Prevent recommended candidates from being described as the full result set.
+
+    The LLM may ignore the tool msg and say "there are only 3 trains" even when
+    the provider matched 59. Use the structured counts as the final source of
+    truth, but only add clarification when total_count > returned_count.
+    """
+    if not reply:
+        return reply
+    units = {"query_trains": "趟", "query_flights": "个"}
+    for i, step in enumerate(steps):
+        name = step.get("tool")
+        unit = units.get(name)
+        if not unit or i >= len(tool_outputs):
+            continue
+        try:
+            envelope = json.loads(tool_outputs[i])
+            data = envelope.get("data") if isinstance(envelope, dict) else None
+            total = int(data.get("total_count") or 0)
+            returned = int(data.get("returned_count") or 0)
+            available = int(data.get("available_count") or 0)
+        except (TypeError, ValueError, AttributeError, json.JSONDecodeError):
+            continue
+        if total <= returned or returned <= 0:
+            continue
+        # Already explicit about recommendations / more results: do not repeat.
+        if "还有更多" in reply or "优先推荐" in reply or "部分" in reply:
+            continue
+        count_pattern = re.compile(
+            rf"(?:一共|总共|共|只有|仅有|有|找到|查询到|查到)\s*{returned}\s*{unit}"
+        )
+        if not count_pattern.search(reply):
+            continue
+        reply = count_pattern.sub(
+            lambda _m: f"优先推荐{returned}条", reply, count=1
+        )
+        availability = f"，其中当前标记可订{available}{unit}" if name == "query_trains" and available else ""
+        notice = (
+            f"本次共匹配{total}{unit}{availability}，以下仅为优先推荐的{returned}条，"
+            "不是全部结果；还有更多，可以继续查询。"
+        )
+        if f"共匹配{total}{unit}" not in reply:
+            reply = notice + "\n" + reply
+        else:
+            reply += "\n以上仅为优先推荐，还有更多结果可以继续查询。"
+    return reply
+
+
 def _is_fabricated_trip_sentence(sent: str, real_flights: set, real_trains: set) -> bool:
     sent_no_url = re.sub(r"https?://\S+", "", sent)   # 去掉链接避免误判
     if not _TIME_RE.search(sent_no_url):               # 无时刻 → 不像在报车次，放行
@@ -325,6 +464,66 @@ def _is_fabricated_trip_sentence(sent: str, real_flights: set, real_trains: set)
         if m.group(0).upper() not in real_trains:
             return True
     return False
+
+
+def _direct_flight_reply(tool_outputs: List[str], period: str = "") -> Optional[str]:
+    payload = None
+    for raw in reversed(tool_outputs):
+        try:
+            envelope = json.loads(raw) if isinstance(raw, str) else raw
+        except (TypeError, ValueError):
+            continue
+        if isinstance(envelope, dict) and envelope.get("ok") and isinstance(envelope.get("data"), dict):
+            if "flights" in envelope["data"]:
+                payload = envelope["data"]
+                break
+    if payload is None:
+        return None
+    flights = payload.get("flights") or []
+    route = f"{payload.get('from_city') or ''}到{payload.get('to_city') or ''}"
+    travel_date = payload.get("date") or ""
+    period_label = "上午" if period in ("早上", "早晨", "上午") else period
+    if not flights:
+        return (f"{route}在{travel_date}{period_label + ' ' if period_label else ''}没有查到符合条件的航班。"
+                "你可以更换出发时段、日期或机场再查；我没有预订或出票。")
+    total = int(payload.get("total_count") or len(flights))
+    lines = [f"{route}，{travel_date}{period_label + '出发' if period_label else ''}，找到 {total} 个航班，优先推荐前 {min(3, len(flights))} 个："]
+    for idx, f in enumerate(flights[:3], 1):
+        line = (f"{idx}. {f.get('flightno') or '航班未知'}（{f.get('airline') or ''}），"
+                f"{f.get('depart_time') or '--:--'}起飞，{f.get('arrive_time') or '--:--'}到达")
+        if f.get("from") or f.get("to"):
+            line += f"，{f.get('from') or ''}→{f.get('to') or ''}"
+        if f.get("costtime"):
+            line += f"，飞行{f.get('costtime')}"
+        if f.get("price") not in (None, ""):
+            line += f"，参考价{f.get('price')}元"
+        lines.append(line + "。")
+    link = payload.get("ctrip_url") or (flights[0].get("ctrip_url") if flights else "")
+    if link:
+        lines.append(str(link))
+    lines.append("以上只是查询结果，票价和余票以携程为准；我还没有预订或出票，需要你本人登录核对并付款。")
+    return "\n".join(lines)
+
+
+def _sanitize_unsourced_train_reply(user_text: str, reply: str,
+                                     steps: List[Dict[str, Any]],
+                                     tool_outputs: List[str]) -> str:
+    """查票请求没有任何本轮真实车次时，禁止拿历史车次冒充实时结果。"""
+    if not reply or not user_text:
+        return reply
+    if not re.search(r"(今天|明天|后天|大后天|查票|查询|我想点|我要订|帮我订|买车票|火车票)", user_text):
+        return reply
+    real_trains, _, _ = _trip_real_numbers(steps, tool_outputs)
+    if real_trains:
+        return reply
+    # 模型可能把车次、发车时间、到达时间分成多行，必须按整段联合判断。
+    without_url = re.sub(r"https?://\S+", "", reply)
+    suspicious = bool(_TIME_RE.search(without_url) and _TRAIN_NO_RE.search(without_url))
+    if not suspicious:
+        return reply
+    logger.warning("拦截无本轮真实查票依据的车次/时刻回复")
+    return ("我这一轮还没有查到实时车次，不能引用之前的车次、时间或票价。"
+            "请再说一次出发地、目的地和日期，我重新查询；我没有预订或出票。")
 
 
 def _sanitize_fabricated_trip(reply: str, steps: List[Dict[str, Any]],
@@ -361,6 +560,10 @@ def _sanitize_raw_dump(reply: str) -> str:
     _ensure_links_in_reply 从工具结果兜底补回，下拉框与自动打开不受影响。"""
     if not reply:
         return reply
+    reply = strip_stream_control_json(reply)
+    if not reply:
+        return ("我已经帮你处理了，详细内容放在下方的「相关链接」里。"
+                "需要我把关键信息念给你听吗？")
     head = reply.lstrip()[:1]
     if head in "([{" and _RAW_DUMP_OK_RE.search(reply):
         return ("我已经帮你查到了，相关的订票和信息页面都放在下方的「相关链接」里，"
@@ -368,8 +571,16 @@ def _sanitize_raw_dump(reply: str) -> str:
     return reply
 
 
-# ── ④ 危险操作确认硬闸门：删除/修改日程前必须用户明确确认 ──────
-_DESTRUCTIVE_TOOLS = ("delete_event", "update_event")
+# ── ④ 日程写操作确认硬闸门：新增/删除/修改前都必须用户明确确认 ──────
+_DESTRUCTIVE_TOOLS = ("create_event", "delete_event", "update_event")
+# 确认令牌只对“上一次被拦截的那次工具调用”有效：绑定 session、工具名、
+# 完整参数（含 event_id 与变更摘要）、代次和 TTL，成功消费一次后立即删除。
+_EVENT_CONFIRM_TTL = 300.0
+_event_confirm_pending: Dict[str, Dict[str, Any]] = {}
+_event_confirm_epoch: Dict[str, int] = {}
+# 保护“校验令牌 → 消费令牌 → 记录新令牌”的原子性：同轮 asyncio.gather
+# 可能并发执行多个 update/delete tool_call，必须保证令牌只被消费一次。
+_event_confirm_lock = asyncio.Lock()
 _CONFIRM_WORDS = ("确定", "确认", "好的", "好", "对", "是的", "是", "删", "改",
                   "行", "嗯", "可以", "没错", "就这个", "就它", "行吧", "可以的")
 _EDIT_DIRECTIVE = ("改", "修改", "换成", "调整", "推迟", "提前", "挪到", "改到",
@@ -391,35 +602,354 @@ def _last_user_and_prev_assistant(history):
     return last_user, prev_asst
 
 
-def _confirm_ok(history, tool_name: str) -> bool:
-    """破坏性工具是否已获用户确认。
-    - update_event：用户本回合直接下了修改指令（含「改/推迟/提前…」）→ 视为已授权，
-      保留「一句话改日程」的核心体验；
-    - 其余情况：必须上一轮助手已询问确认 + 用户本回合给出短句确认。"""
+def _record_agent_query_result(session_id: str, name: str, result: str) -> None:
+    """从工具信封提取真实查询列表，供下一轮序号指代。"""
+    if name not in ("query_events", "query_trains", "query_flights"):
+        return
+    envelope = json.loads(result)
+    data = envelope.get("data") if isinstance(envelope, dict) else None
+    if isinstance(data, list):
+        items = data
+    elif isinstance(data, dict):
+        items = data
+    else:
+        items = []
+    dialogue_state.record_results(session_id, name, items)
+
+
+def _reset_offline_pending(session_id: str) -> None:
+    """使未确认的离线新增与日程修改/删除令牌立即失效。
+
+    reset、clear-task、取消、切换任务和 TTL 清理都经过这里，避免旧确认
+    在之后某轮被一句“确认”重新激活。
+    """
+    pending = _offline_pending.pop(session_id, None)
+    if pending is not None:
+        pending["cancelled"] = True
+    _invalidate_event_confirmation(session_id)
+
+
+def _invalidate_event_confirmation(session_id: str) -> None:
+    """作废 session 的日程写操作确认令牌并推进代次。"""
+    _event_confirm_pending.pop(session_id, None)
+    _event_confirm_epoch[session_id] = _event_confirm_epoch.get(session_id, 0) + 1
+
+
+def _event_args_fingerprint(tool_name: str, args: Dict[str, Any]) -> str:
+    """工具名+完整参数的稳定摘要；event_id、日期、时间、标题任一变化都不匹配。"""
+    try:
+        payload = json.dumps(
+            {"tool": tool_name, "args": args or {}},
+            ensure_ascii=False, sort_keys=True, separators=(",", ":"), default=str,
+        )
+    except Exception:
+        payload = f"{tool_name}:{args!r}"
+    import hashlib
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()
+
+
+def _remember_event_confirmation(session_id: str, tool_name: str,
+                                 args: Dict[str, Any], turn_id: str,
+                                 *, conflict: bool = False) -> None:
+    """记录一次被拦截或遇到冲突、等待用户明确确认的具体写操作。"""
+    if not session_id or tool_name not in _DESTRUCTIVE_TOOLS:
+        return
+    _event_confirm_pending[session_id] = {
+        "tool": tool_name,
+        "fingerprint": _event_args_fingerprint(tool_name, args),
+        "created_at": time.time(),
+        "epoch": _event_confirm_epoch.get(session_id, 0),
+        "blocked_turn_id": turn_id,
+        "force_required": bool(args.get("force")),
+        "confirmation_prompt": _event_confirmation_prompt(
+            tool_name,
+            {**args, "force": False} if conflict else args,
+            conflict=conflict,
+        ),
+    }
+
+
+def _suspicious_unspecified_past_date(user_text: str, tool_name: str,
+                                      args: Dict[str, Any],
+                                      today: Optional[date] = None) -> bool:
+    """拦截模型给未说年份的月/日臆造遥远过去年份。
+
+    明确说出四位年份、昨天/上周等过去指代时放行，支持补录真实历史日程。
+    只检查写入目标日期；查询、出行和删除条件不套用此规则。
+    """
+    if tool_name not in {"create_event", "update_event"}:
+        return False
+    text = user_text or ""
+    if re.search(r"(?:19|20)\d{2}\s*年", text):
+        return False
+    if re.search(r"昨天|昨日|前天|上周|上星期|上个月|上月|去年|早前|之前那天", text):
+        return False
+    raw = args.get("event_date")
+    if not raw and tool_name == "update_event":
+        raw = args.get("new_date")
+    try:
+        target = date.fromisoformat(str(raw or "").strip()[:10])
+    except (TypeError, ValueError):
+        return False
+    base = today or date.today()
+    return target < base - timedelta(days=1)
+
+
+def _event_confirmation_prompt(tool_name: str,
+                               args: Optional[Dict[str, Any]] = None,
+                               *, conflict: bool = False) -> str:
+    """后端固定的单一操作确认提示；新增必须展示即将写入的完整关键内容。"""
+    if tool_name == "create_event":
+        args = args or {}
+        title = re.sub(r"[\r\n]+", " ", str(args.get("title") or "")).strip()[:120]
+        event_date = str(args.get("event_date") or "").strip()
+        event_time = str(args.get("event_time") or "").strip()
+        prefix = "该时段已有安排，尚未新增。" if conflict else ""
+        if not title or not event_date or not event_time:
+            return prefix + "请确认是否仍要强制新增这条日程？" if conflict else "请确认是否新增这条日程？"
+        action = "仍要强制新增" if conflict else "新增"
+        return f"{prefix}请确认是否{action}日程「{title}」，时间为{event_date} {event_time}？"
+    verb = "删除" if tool_name == "delete_event" else "修改"
+    if conflict and tool_name == "update_event":
+        return "该时段已有安排，尚未修改。请确认是否仍要强制修改这条日程？"
+    return f"请确认是否{verb}这条日程？"
+
+
+def _event_confirm_allows(session_id: str, tool_name: str,
+                           args: Dict[str, Any], turn_id: str,
+                           user_text: str, prior_asst: str) -> bool:
+    """校验并一次性消费日程写操作确认令牌。
+
+    必须同时满足：存在未过期令牌、代次一致、工具与参数完全一致、上一轮
+    助手是在请求“是否执行这一条”的是非确认，且本轮是紧邻的短句肯定。
+    无论接受还是拒绝，只要本轮不是有效确认或目标已变化，就作废旧令牌。
+    """
     if tool_name not in _DESTRUCTIVE_TOOLS:
         return True
-    last_user, prev_asst = _last_user_and_prev_assistant(history)
-    if not last_user:
+    pending = _event_confirm_pending.get(session_id)
+    if pending is None:
         return False
-    if tool_name == "update_event" and any(w in last_user for w in _EDIT_DIRECTIVE):
-        return True
-    if not prev_asst:
+
+    now = time.time()
+    if now - float(pending.get("created_at") or 0) > _EVENT_CONFIRM_TTL:
+        _invalidate_event_confirmation(session_id)
         return False
-    asst_asked = bool(re.search(r"(删除|删掉|去掉|移除|修改|改到|改期|取消)", prev_asst)) and (
-        "？" in prev_asst or "?" in prev_asst or "吗" in prev_asst
-        or "确认" in prev_asst or "确定" in prev_asst
+    if pending.get("epoch") != _event_confirm_epoch.get(session_id, 0):
+        _event_confirm_pending.pop(session_id, None)
+        return False
+    if pending.get("blocked_turn_id") == turn_id:
+        # 同一轮 LLM 在收到“请先确认”的工具结果后立刻重试，不是用户授权。
+        return False
+
+    valid_reply = bool(
+        _affirmative_only(user_text)
+        and _confirmation_reply_matches(user_text, pending.get("tool"))
+        and prior_asst
+        and _confirmation_question_matches(
+            prior_asst, pending.get("tool"), pending.get("confirmation_prompt")
+        )
     )
-    if not asst_asked:
+    same_target = (
+        pending.get("tool") == tool_name
+        and pending.get("fingerprint") == _event_args_fingerprint(tool_name, args)
+    )
+    if not valid_reply or not same_target:
+        # 新指令、否定、换了 event_id/日期/标题，都不能留给以后复用。
+        _invalidate_event_confirmation(session_id)
         return False
-    u = last_user.strip()
-    if not (len(u) <= 16 and any(w in u for w in _CONFIRM_WORDS)):
+    if pending.get("force_required") and not args.get("force"):
+        _invalidate_event_confirmation(session_id)
         return False
-    # 排除否定答复：不确定 / 不要 / 不是 / 不对 / 不好 / 不行 / 算了 / 不用 等
-    # （「不确定」含子串「确定」，需单独排除，否则会被误判为确认）
-    if re.search(r"(不确定|不要|不是|不对|不好|不行|不可以|没有|没确认|"
-                 r"别删|别改|不删|不改|算了|不用|再想想|考虑一下|等等)", u):
-        return False
+
+    # 先消费再执行：同轮并发/重复工具调用最多只有一次能拿到授权。
+    _event_confirm_pending.pop(session_id, None)
     return True
+
+
+def _affirmative_only(text: str) -> bool:
+    """只接受对确认问题的短句肯定；上下文层共用同一识别规则。"""
+    return dialogue_state.is_affirmative_only(text)
+
+
+_CLAUSE_BOUNDARY_RE = re.compile(r"[，,。；;！!？?]|然后|接着|但是|但|不过")
+_NEGATION_WORD_RE = re.compile(
+    r"不要|不用|不想|不准|不能|不可以|不会|不愿|不打算|不希望|不|未|没|勿|"
+    r"别|请勿|禁止|严禁|无需|无须|不允许|停止|取消|放弃|"
+    r"暂缓|推迟|延期|延后|暂缓处理|先不|先别|稍后再|明天再处理",
+    re.I,
+)
+_COORDINATED_ACTION_TAIL_RE = re.compile(
+    r"(?:创建|新增|添加|建立|安排|修改|改期|更新|变更|删除|删掉|去掉|移除|取消|"
+    r"查询|查看|查查|查一下|看看|搜索|日程|安排|事件|提醒|任何|所有|"
+    r"[\s、，,和与或及并也再去]*)*"
+)
+_SCHEDULE_UPDATE_RE = re.compile(
+    r"改到|改成|改为|换到|换至|挪到|推迟|延后|提前|延期|顺延|调整到"
+)
+_SCHEDULE_DELETE_RE = re.compile(r"删除|删掉|删去|移除|去掉|取消")
+_QUERY_INTENT_RE = re.compile(
+    r"查询|查一下|查查|查票|只看(?:结果|车次|航班)|查看|看看|看一下|"
+    r"有什么(?:安排|日程|事情|事)|啥安排|"
+    r"导航|带我去|路线|怎么走|介绍|讲个|笑话|"
+    r"\b(?:query|search|find|check|show|navigate|open)\b",
+    re.I,
+)
+
+
+def _clause_prefix(text: str, start: int) -> str:
+    return _CLAUSE_BOUNDARY_RE.split(text[:start])[-1].strip()
+
+
+def _action_prefix_is_negated(prefix: str) -> bool:
+    """处理“不要创建、修改或删除”的并列否定，但不跨逗号/但是吞掉新动作。"""
+    if re.search(r"(?:分别|特别|级别|类别|识别|区别)$", prefix):
+        return False
+    for match in list(_NEGATION_WORD_RE.finditer(prefix))[::-1]:
+        tail = prefix[match.end():]
+        if _COORDINATED_ACTION_TAIL_RE.fullmatch(tail):
+            return True
+    return False
+
+
+def _has_positive_intent(text: str, pattern: re.Pattern) -> bool:
+    value = text or ""
+    for match in pattern.finditer(value):
+        if not _action_prefix_is_negated(_clause_prefix(value, match.start())):
+            return True
+    return False
+
+
+def _has_affirmative_schedule_mutation(text: str) -> bool:
+    value = text or ""
+    for match in _SCHEDULE_UPDATE_RE.finditer(value):
+        # “推迟/延期/暂缓创建会议”是否定创建；“把原会议推迟到明天”才是改期。
+        if re.match(r"\s*(?:创建|新增|添加|建立|安排|加一个|加个)", value[match.end():]):
+            continue
+        if not _action_prefix_is_negated(_clause_prefix(value, match.start())):
+            return True
+    for match in _SCHEDULE_DELETE_RE.finditer(value):
+        prefix = _clause_prefix(value, match.start())
+        # “不要取消日程”是只读约束；“不要创建，取消明天的会议”后一小句仍肯定删除。
+        if not _action_prefix_is_negated(prefix):
+            if match.group(0) == "取消" and re.search(r"不要|别|不用|请勿|禁止", prefix):
+                continue
+            return True
+    return False
+
+
+def _has_positive_computer_action(text: str) -> bool:
+    try:
+        from agent.computer_control import parse_command
+        # parse_command 自身按小句处理“别打开A，打开B”；拒绝结果也代表
+        # 后续有独立电脑控制意图，不能被前面的“不要创建”吞成取消回复。
+        return parse_command(text) is not None
+    except Exception:
+        return False
+
+
+def _has_independent_non_create_intent(text: str) -> bool:
+    """只读查询、后续修改/删除或电脑动作都不是单纯的“取消创建”。"""
+    value = text or ""
+    if _has_affirmative_schedule_mutation(value):
+        return True
+    if _has_positive_computer_action(value):
+        return True
+    return _has_positive_intent(value, _QUERY_INTENT_RE)
+
+
+def _normalize_confirmation_prompt(text: str) -> str:
+    """只归一化问候语和少量等价句式，不放宽目标/否定/选择内容。"""
+    value = re.sub(r"\s+", "", text or "")
+    value = re.sub(r"^(?:好的|好|嗯)[，,。!！]?", "", value)
+    value = re.sub(r"^(?:是否确定要|你确定要|确定要|请确认要)", "请确认是否", value)
+    value = value.replace("是否要", "是否")
+    value = re.sub(r"吗[？?]$", "？", value)
+    return value
+
+
+def _confirmation_question_matches(assistant_text: str, tool_name: str,
+                                   expected_prompt: str = "") -> bool:
+    """只接受本次待确认操作的固定问句；新增还必须与标题和时间完全一致。"""
+    if tool_name not in _DESTRUCTIVE_TOOLS:
+        return False
+    text = assistant_text or ""
+    expected_text = expected_prompt or _event_confirmation_prompt(tool_name)
+    expected = _normalize_confirmation_prompt(expected_text)
+    actual = _normalize_confirmation_prompt(text)
+    if tool_name == "create_event":
+        # 完整提示由后端从绑定参数生成；精确相等已排除选择问句、否定和伪造历史。
+        return bool(expected and actual == expected)
+    if not _confirmation_requested(text):
+        return False
+    return actual == expected
+
+
+def _confirmation_reply_matches(user_text: str, tool_name: str) -> bool:
+    """肯定词中的操作必须与待授权操作一致；泛化“确认”可沿用上一问。"""
+    text = (user_text or "").strip()
+    mentions_delete = bool(re.search(r"删除|删掉|删去|移除|去掉|删吧", text))
+    mentions_update = bool(re.search(r"修改|改期|改到|更新|变更|修改吧|改吧", text))
+    mentions_create = bool(re.search(r"新增|创建|添加|建立", text))
+    mentions_force = bool(re.search(r"强制|仍要", text))
+    if tool_name == "delete_event":
+        return mentions_delete or not (mentions_update or mentions_create)
+    if tool_name == "update_event":
+        return (mentions_update or mentions_force) or not (mentions_delete or mentions_create)
+    if tool_name == "create_event":
+        return (mentions_create or mentions_force) or not (mentions_delete or mentions_update)
+    return False
+
+
+def _offline_confirmation_question_matches(assistant_text: str) -> bool:
+    """严格识别离线新增的唯一提示结构；标题/时间之外不允许第二问句或选择项。"""
+    text = (assistant_text or "").strip()
+    if not text or re.search(r"(还是|或者|或是|哪一|哪个|哪些|不要|不创建|不新增|"
+                             r"是否只|/|／|已取消|没有待确认)", text):
+        return False
+    return bool(re.fullmatch(
+        r"请确认[：:]\s*要新增「[^」\r\n]{1,120}」，"
+        r"时间为[^，。！？\r\n]{0,80}[。]?\s*"
+        r"回复「确认」创建，回复「取消」放弃[。]?",
+        text,
+    ))
+
+
+def _confirmation_requested(assistant_text: str) -> bool:
+    """上一轮助手是否真的在请求确认修改/删除，而非取消告知或其它追问。"""
+    text = (assistant_text or "").strip()
+    if not text or re.search(r"(已取消|取消成功|已经取消|没有待确认|未找到|无法)", text):
+        return False
+    if not re.search(r"(删除|删掉|去掉|移除|修改|改到|改期|更新|变更|新增|创建|添加|建立|强制)", text):
+        return False
+    # 否定极性不是授权；“只改第二条、不删第三条”也不是单一操作确认。
+    if re.search(r"(不删除|不修改|不新增|不创建|不要删除|不要修改|不要新增|不要创建|"
+                 r"别删|别改|别新增|别创建|取消删除|取消修改|取消新增|取消创建|"
+                 r"是否只|只修改|只删除|只新增|只创建|不用删除|不用修改|不用新增|不用创建)", text):
+        return False
+    # “请确认要修改哪一条/第二条还是第三条？”是在要求选择目标，
+    # 不是对某一具体操作的是非确认；“或/还是”连接的选择同样不能授权。
+    if re.search(r"(哪一(?:条|个|项|天)|哪个|哪些|哪天|什么时间|什么时候|"
+                 r"多少|请选择|选择哪|任选|二选一|/|／|"
+                 r"第[一二三四五六七八九十\d]+(?:条|个|项|天|场)?\s*"
+                 r"(?:还是|或者|或是|和|与)\s*"
+                 r"第[一二三四五六七八九十\d]+|还是|或者|或是|"
+                 r"(?:和|与).{0,12}(?:中的)?(?:一项|一个|一条))", text):
+        return False
+    # 明确的“请确认/是否确定/确认要…吗”。
+    if re.search(
+        r"(请\s*(确认|确定)|是否\s*(确认|确定)|"
+        r"(确认|确定)(是否|要|会|准备|打算)?[^。！？!?]{0,24}(吗|？|\?))",
+        text,
+    ):
+        return True
+    # “要/需要/是否 + 修改/删除 + …吗？”也是明确的是非确认问句；
+    # 不匹配“你想改到哪天？”这类特殊疑问。
+    return bool(re.search(
+        r"(要|需要|是否|要不要)[^。！？!?]{0,16}"
+        r"(删除|删掉|去掉|移除|修改|改到|改期|更新|变更|新增|创建|添加|建立|强制)"
+        r"[^。！？!?]{0,30}吗\s*[？?]?\s*$",
+        text,
+    ))
 
 
 # ── 重点标注：LLM 用【】把关键数据括起来 → 前端加粗高亮、朗读时停顿强调 ──
@@ -475,7 +1005,11 @@ def _tool_data(raw: str):
     return obj.get("data")
 
 
-_DAY_OFFSET = {"今天": 0, "明天": 1, "后天": 2, "大后天": 3, "昨天": -1}
+_DAY_OFFSET = {
+    "今天": 0, "今日": 0, "今晚": 0, "今夜": 0, "今早": 0,
+    "明天": 1, "明日": 1, "明晚": 1, "明早": 1,
+    "后天": 2, "大后天": 3, "昨天": -1,
+}
 
 
 def _day_to_date(day_word: str) -> str:
@@ -485,6 +1019,32 @@ def _day_to_date(day_word: str) -> str:
     if off is None:
         return ""
     return (date.today() + timedelta(days=off)).isoformat()
+
+
+def _explicit_navigation_origin(text: str) -> str:
+    """提取用户明确说出的导航起点；未说时返回空字符串，保留当前定位。"""
+    value = (text or "").strip()
+    if not value:
+        return ""
+    # 先匹配“从 X 出发/来/去”，避免把“我从武汉去北京”里的城市误留给目的地。
+    patterns = (
+        r"从\s*([^，。；,!?？]{2,60}?)\s*(?:出发|动身|过来|前往|去|到)",
+        r"我(?:现在|目前|这会儿|此刻)(?:人)?(?:在|位于)?\s*"
+        r"([^，。；,!?？]{2,60}?)\s*(?:，|,|;|；|。|然后|接着|我打算|我准备|我想|我要|请问|怎么|如何|$)",
+        r"我(?:人)?(?:在|位于)\s*"
+        r"([^，。；,!?？]{2,60}?)\s*(?:，|,|;|；|。|然后|接着|我打算|我准备|我想|我要|请问|怎么|如何|$)",
+    )
+    for pattern in patterns:
+        match = re.search(pattern, value)
+        if match:
+            origin = match.group(1).strip(" 的了")
+            # “我现在要去/打算去”说的是目的地，不是起点。
+            if re.match(r"^(?:要去|想去|打算|准备|准备去|要|想)", origin):
+                continue
+            # “我在附近/这里”不是可地理编码的具体起点，继续使用已锚定位置。
+            if origin and origin not in ("这里", "这儿", "附近", "当前位置", "我的位置"):
+                return origin
+    return ""
 
 
 def _try_fast_path(user_text: str, session_id: str) -> Optional[Dict[str, Any]]:
@@ -506,6 +1066,9 @@ def _try_fast_path(user_text: str, session_id: str) -> Optional[Dict[str, Any]]:
 
     # 出行/订票语义优先：intent_parser 会把含“明天/查”的火车句误判为日程查询。
     # 此类句子必须交给 LLM/出行工具，并建立 trip 上下文供“改成高铁/后天的”继承。
+    if _has_affirmative_schedule_mutation(user_text) or _has_positive_computer_action(user_text):
+        return None
+
     if re.search(
         r"(高铁|动车|火车票|火车|车次|机票|航班|飞机|"
         r"(查|订|买|看).{0,14}票|从.{1,10}(到|去|飞).{1,10})",
@@ -563,17 +1126,37 @@ def _try_fast_path(user_text: str, session_id: str) -> Optional[Dict[str, Any]]:
             if not city:
                 # 无定位时交给 Agent 追问，不能落入日程查询。
                 return None
-            data = _tool_data(execute_tool("query_weather", {"city": city}, session_id))
+            weather_date = ""
+            for word in ("大后天", "后天", "明天", "今天"):
+                if word in user_text:
+                    weather_date = word
+                    break
+            if not weather_date:
+                import re as _date_re
+                m = _date_re.search(r"\d{4}[-年/]\d{1,2}[-月/]\d{1,2}日?", user_text)
+                if m:
+                    weather_date = (m.group(0).replace("年", "-").replace("月", "-")
+                                    .replace("日", "").replace("/", "-"))
+            weather_args = {"city": city}
+            if weather_date:
+                weather_args["date"] = weather_date
+            data = _tool_data(execute_tool("query_weather", weather_args, session_id))
             if not isinstance(data, dict):
                 return None
             cond = data.get("condition") or "未知"
-            parts = [f"{city}天气：{cond}"]
+            date_label = data.get("target_date") or ""
+            parts = [f"{city}{date_label + ' ' if data.get('is_forecast') else '今天'}天气：{cond}"]
             if data.get("temperature") is not None:
                 parts.append(f"【{data['temperature']}度】")
             if data.get("feels_like") is not None:
                 parts.append(f"体感【{data['feels_like']}度】")
-            if data.get("today_precip_prob") is not None:
-                parts.append(f"降水概率【{data['today_precip_prob']}%】")
+            if data.get("is_forecast"):
+                if data.get("high") is not None:
+                    parts.append(f"最高【{data['high']}度】")
+                if data.get("low") is not None:
+                    parts.append(f"最低【{data['low']}度】")
+            if data.get("precip_prob") is not None:
+                parts.append(f"降水概率【{data['precip_prob']}%】")
             reply = "，".join(parts) + "。"
             page_url = data.get("page_url")
             if page_url:
@@ -589,10 +1172,14 @@ def _try_fast_path(user_text: str, session_id: str) -> Optional[Dict[str, Any]]:
             rows = _tool_data(execute_tool("query_events", {"date": d}, session_id))
             if not isinstance(rows, list):
                 return None
+            try:
+                dialogue_state.record_results(session_id, "query_events", rows)
+            except Exception:
+                logger.debug("fast_path 记录日程结果失败", exc_info=True)
             if not rows:
                 reply = f"{day_word}没有日程安排。"
             else:
-                reply = f"{day_word}有【{len(rows)}】项日程："
+                reply = f"{day_word}有{len(rows)}项日程："
                 for i, r in enumerate(rows, 1):
                     t = r.get("event_time") or ""
                     title = r.get("title") or "（无标题）"
@@ -639,7 +1226,7 @@ def _clock_to_hhmm(time_fragment: str) -> str:
     import re as _re
     s = (time_fragment or "").strip()
     m = _re.search(
-        r"(凌晨|早上|早晨|上午|中午|下午|傍晚|晚上)?\s*"
+        r"(凌晨|早上|早晨|今早|明早|上午|中午|下午|傍晚|晚上|今晚|今夜|明晚)?\s*"
         r"([0-9一二两三四五六七八九十]{1,3})\s*[点:：时]\s*(半|[0-9一二两三四五六七八九十]{1,3}\s*分?)?",
         s,
     )
@@ -649,11 +1236,11 @@ def _clock_to_hhmm(time_fragment: str) -> str:
     hour = _cn_to_int(hour_s)
     if hour is None or not (0 <= hour <= 23):
         return ""
-    if period in ("下午", "傍晚", "晚上") and hour < 12:
+    if period in ("下午", "傍晚", "晚上", "今晚", "今夜", "明晚") and hour < 12:
         hour += 12
     elif period == "中午" and hour < 11:
         hour += 12
-    elif period in ("凌晨", "早上", "早晨", "上午") and hour == 12:
+    elif period in ("凌晨", "早上", "早晨", "今早", "明早", "上午") and hour == 12:
         hour = 0
     minute = 0
     if minute_s:
@@ -742,17 +1329,74 @@ def _try_offline_path(user_text: str, session_id: str, *,
         "slots": hit.slots if hit else {},
     }]
 
+    # 含新目标/新时间的修改或删除不是“取消创建”，也不能被查询快速通道冒充。
+    # 离线没有可靠的目标选择与冲突校验，明确不支持；不得转成新增或缺槽追问。
+    pure_cancel = bool(re.fullmatch(
+        r"(?:取消|算了|不要了|不用了|放弃|先不|等等|等一下)(?:吧|啊|了|呀)?[。！!？?]?",
+        user_text.strip(),
+    ))
+    if (not _affirmative_only(user_text) and not pure_cancel
+            and _has_affirmative_schedule_mutation(user_text)):
+        _reset_offline_pending(session_id)
+        return _offline_finish(
+            session_id,
+            "当前云端服务不可用，暂时无法可靠地修改或删除日程；"
+            "请恢复云端服务后再试。我没有新增或改动任何日程。",
+            steps,
+        )
+
     pending = _offline_pending.get(session_id)
+    if pending is not None and (
+        pending.get("cancelled")
+        or time.time() - float(pending.get("created_at") or 0) > 300
+    ):
+        _reset_offline_pending(session_id)
+        pending = None
+
+    # 已有创建 pending 时，“不要创建/不行/等等/确认删除”等短应答是对
+    # 当前确认的取消/否定，不能被 NLU 当成一条新的 CreateReminder 覆盖令牌。
+    if pending is not None and user_text.strip() and len(user_text.strip()) <= 16:
+        compact = user_text.strip()
+        new_content = re.search(
+            r"明天|后天|今天|下周|星期|礼拜|\d{1,2}\s*[点时月日号]|"
+            r"查询|查一下|看看|列表|第[一二两三四五六七八九十\d]+[个条项]",
+            compact,
+        )
+        valid_confirm = (
+            _affirmative_only(compact)
+            and _confirmation_reply_matches(compact, "create_event")
+        )
+        if not new_content and not valid_confirm:
+            _reset_offline_pending(session_id)
+            return _offline_finish(session_id, "好的，已取消这次创建。", steps)
 
     # 取消待确认的新增
     if hit is not None and hit.intent == "CancelIntent":
         if pending is not None:
-            _offline_pending.pop(session_id, None)
+            _reset_offline_pending(session_id)
             return _offline_finish(session_id, "好的，已取消这次创建。", steps)
-        return _offline_finish(session_id, "当前没有待确认的操作。", steps)
+        return _offline_finish(session_id, "好的，已取消；当前没有待确认的操作。", steps)
 
-    # 确认待确认的新增
-    if hit is not None and hit.intent == "ConfirmIntent" and pending is not None:
+    # 确认待确认的新增：必须是紧邻确认提问的短句肯定，不能把“确认一下
+    # 明天安排”或其它后续句子当成授权；取消/新任务/退出已在入口清除 pending。
+    offline_prior = ""
+    try:
+        offline_history = _get_history(session_id)
+        for message in reversed(offline_history):
+            if message.get("role") == "assistant":
+                offline_prior = message.get("content") or ""
+                break
+    except Exception:
+        offline_prior = ""
+    offline_prompt_ok = _offline_confirmation_question_matches(offline_prior)
+    if pending is not None and not offline_prompt_ok:
+        _reset_offline_pending(session_id)
+        return _offline_finish(
+            session_id, "没有找到明确的新增确认请求，本次创建已取消。", steps,
+        )
+    if (pending is not None and _affirmative_only(user_text)
+            and _confirmation_reply_matches(user_text, "create_event")
+            and offline_prompt_ok):
         _offline_pending.pop(session_id, None)
         reply, changes = _create_offline_event(pending, session_id)
         return _offline_finish(session_id, reply, steps, changes)
@@ -785,17 +1429,15 @@ def _try_offline_path(user_text: str, session_id: str, *,
                 "我没听清具体时间（需要像「下午三点」「上午9点半」这样的表达），请补充一下。",
                 steps,
             )
-        if confirm_gate:
-            _offline_pending[session_id] = slots
-            date_word = slots.get("date") or ""
-            return _offline_finish(
-                session_id,
-                f"请确认：要新增「{slots.get('title')}」，时间为{date_word}{slots.get('time')}。"
-                "回复「确认」创建，回复「取消」放弃。",
-                steps,
-            )
-        reply, changes = _create_offline_event(slots, session_id)
-        return _offline_finish(session_id, reply, steps, changes)
+        # 新增同样是写操作；confirm_gate 仅为旧调用兼容保留，不能关闭硬闸门。
+        _offline_pending[session_id] = {**slots, "created_at": time.time()}
+        date_word = slots.get("date") or ""
+        return _offline_finish(
+            session_id,
+            f"请确认：要新增「{slots.get('title')}」，时间为{date_word}{slots.get('time')}。"
+            "回复「确认」创建，回复「取消」放弃。",
+            steps,
+        )
 
     if hit.intent in ("QueryWeather", "QuerySchedule"):
         # 正常应已被 fast_path 接走；走到这里说明槽位不全或执行失败
@@ -815,6 +1457,330 @@ def _try_offline_path(user_text: str, session_id: str, *,
     )
 
 
+def _explicit_train_query(text: str, cities: Optional[List[str]] = None) -> Optional[Dict[str, Any]]:
+    """提取无歧义的“日期 + 从A到B + 火车票”查询，供确定性直连。
+
+    只处理今天/明天/后天/大后天，且必须在“到/至/去”两侧同时匹配到真实城市。
+    无法确定时返回 None，继续交给 LLM 多轮上下文，不做猜测。
+    """
+    raw = str(text or "").strip()
+    if not raw or not re.search(r"(火车票|高铁|动车|车次|查票|订票|买票)", raw):
+        return None
+    if re.search(r"(已(经)?(买|订|购)|买好了|订好了|出票成功|退票|改签)", raw):
+        return None
+
+    found_dates = []
+    for word in ("大后天", "后天", "明天", "今天"):
+        if word in raw:
+            value = _day_to_date(word)
+            if value and value not in found_dates:
+                found_dates.append(value)
+    if len(found_dates) != 1:
+        return None
+    travel_date = found_dates[0]
+
+    if cities is None:
+        try:
+            from crud import get_cities
+            cities = [str(c.get("name") or "") for c in get_cities("train")]
+        except Exception:
+            return None
+    names = sorted({c for c in (cities or []) if c and len(c) >= 2}, key=len, reverse=True)
+    if not names:
+        return None
+
+    best = None
+    for sep_match in re.finditer(r"到|至|去", raw):
+        sep = sep_match.start()
+        frm = None
+        to = None
+        for name in names:
+            pos = raw.rfind(name, 0, sep)
+            if pos >= 0 and (frm is None or pos > frm[0] or (pos == frm[0] and len(name) > len(frm[1]))):
+                frm = (pos, name)
+            pos2 = raw.find(name, sep + 1)
+            if pos2 >= 0 and (to is None or pos2 < to[0] or (pos2 == to[0] and len(name) > len(to[1]))):
+                to = (pos2, name)
+        if frm and to and frm[1] != to[1]:
+            distance = to[0] - (frm[0] + len(frm[1]))
+            candidate = (distance, frm[1], to[1])
+            if best is None or candidate < best:
+                best = candidate
+    if not best:
+        return None
+
+    departure_time = ""
+    if re.search(r"(早上|早晨|上午)", raw):
+        departure_time = "上午"
+    elif "中午" in raw:
+        departure_time = "中午"
+    elif "下午" in raw:
+        departure_time = "下午"
+    elif re.search(r"(晚上|傍晚|夜里)", raw):
+        departure_time = "晚上"
+    return {
+        "from_station": best[1],
+        "to_station": best[2],
+        "start_date": travel_date,
+        "end_date": travel_date,
+        **({"departure_time": departure_time} if departure_time else {}),
+    }
+
+
+def _is_explicit_flight_request(text: str) -> bool:
+    raw = str(text or "")
+    return bool(re.search(r"(机票|航班|飞机票|坐飞机|飞机场|飞过去)", raw)) and not bool(
+        re.search(r"(火车|高铁|动车|火车票)", raw)
+    )
+
+
+def _wrong_domain_trip_reply(user_text: str, reply: str, steps: List[Dict[str, Any]]) -> str:
+    """机票轮次不得复述上一轮火车确认/车次；反之亦然。"""
+    flight = _is_explicit_flight_request(user_text)
+    train = bool(re.search(r"(火车票|高铁|动车|车次)", user_text))
+    if flight and not train:
+        used_flight = any(s.get("tool") == "query_flights" and s.get("ok") for s in steps)
+        used_train = any(s.get("tool") == "query_trains" for s in steps)
+        if used_flight and not used_train:
+            return reply
+        if re.search(r"(火车票|高铁|动车|车次|12306|昆明南|武昌)", reply or ""):
+            return ("你这次问的是机票，不是火车票。请告诉我出发机场/城市、到达机场/城市和日期，"
+                    "例如“明天上午武汉天河到成都天府的机票”；我不会用上一轮的车次代替航班。")
+    return reply
+
+
+def _explicit_flight_query(text: str) -> Optional[Dict[str, Any]]:
+    """明确的机票请求 → 真实机场名 + 日期，供确定性 query_flights。
+
+    必须有“机票/航班/飞机”领域词，避免把“武汉到昆明的火车票”误改航运。
+    城市名保留所有机场；用户说了天河/天府等具体机场时保留完整名称，
+    由 routes.flights 精确解析为单一 IATA 代码。
+    """
+    raw = str(text or "").strip()
+    if not raw or not re.search(r"(机票|航班|飞机场|坐飞机|飞机票|飞过去)", raw):
+        return None
+    if re.search(r"(火车|高铁|动车|火车票)", raw):
+        # 同句混说时不能擅自选择航运；交给模型澄清。
+        return None
+    if re.search(r"(已(经)?(买|订|购)|买好了|订好了|出票成功|退票|改签)", raw):
+        return None
+
+    found_dates = []
+    for word in ("大后天", "后天", "明天", "今天"):
+        if word in raw:
+            value = _day_to_date(word)
+            if value and value not in found_dates:
+                found_dates.append(value)
+    explicit_date = re.search(r"(20\d{2})[-年/](\d{1,2})[-月/](\d{1,2})日?", raw)
+    if explicit_date:
+        try:
+            from datetime import date
+            found_dates = [date(*map(int, explicit_date.groups())).isoformat()]
+        except ValueError:
+            return None
+    if len(found_dates) != 1:
+        return None
+
+    try:
+        from crud import get_stations, get_cities
+        airports = get_stations(station_type="airport")
+        cities = [str(c.get("name") or "") for c in get_cities("airport")]
+    except Exception:
+        return None
+    # 同时匹配机场全名和城市名；最长/最靠近连接词者优先。
+    names = set(cities)
+    for row in airports:
+        for key in (row.get("station_name"), row.get("station_code")):
+            value = str(key or "").strip()
+            if len(value) >= 2:
+                names.add(value)
+            short = re.sub(r"(国际机场|机场)$", "", value)
+            if len(short) >= 2:
+                names.add(short)
+    ordered = sorted(names, key=len, reverse=True)
+
+    best = None
+    for sep_match in re.finditer(r"(?:到|至|去|飞)", raw):
+        sep = sep_match.start()
+        frm = to = None
+        for name in ordered:
+            # 去除识别噪声和后缀标点；机场名通常以城市开头。
+            pos = raw.rfind(name, 0, sep)
+            if pos >= 0 and (frm is None or pos > frm[0] or (pos == frm[0] and len(name) > len(frm[1]))):
+                frm = (pos, name)
+            pos2 = raw.find(name, sep + 1)
+            if pos2 >= 0 and (to is None or pos2 < to[0] or (pos2 == to[0] and len(name) > len(to[1]))):
+                to = (pos2, name)
+        if not frm or not to or frm[1] == to[1]:
+            continue
+        # 保留用户说出的具体机场全称，如“武汉天河机场/成都天府国际机场”。
+        # 即使候选库只匹配到“武汉天河”，也要从原话补回“机场”后缀。
+        for side, found in (("from", frm), ("to", to)):
+            pos, name = found
+            end = sep if side == "from" else len(raw)
+            tail = raw[pos:end]
+            m = re.match(r"([\u4e00-\u9fffA-Za-z]{2,16}?(?:国际机场|机场))", tail)
+            if m and m.group(1).startswith(name):
+                # name 已由机场库匹配确认；“机场”是用户原句中的明确后缀。
+                candidate = m.group(1)
+                if side == "from":
+                    frm = (pos, candidate)
+                else:
+                    to = (pos, candidate)
+        distance = to[0] - (frm[0] + len(frm[1]))
+        candidate = (max(0, distance), frm[1], to[1])
+        if best is None or candidate < best:
+            best = candidate
+    if not best:
+        return None
+    return {"from_city": best[1], "to_city": best[2], "date": found_dates[0]}
+
+
+def _contextual_train_query(text: str, history: List[Dict[str, Any]],
+                            cities: Optional[List[str]] = None) -> Optional[Dict[str, Any]]:
+    """仅在最近真实查票上下文明确时补出发地，处理 ASR 漏字/省略。
+
+    例如刚查过“武汉到昆明”，本轮“明天早上看到贵阳”可继承武汉并改目的地贵阳。
+    没有可验证的上一轮 query_trains 参数时返回 None，交由模型/追问处理。
+    """
+    raw = str(text or "").strip()
+    if not raw or not re.search(r"(火车票|高铁|动车|车次|查票|订票|买票)", raw):
+        return None
+    if re.search(r"(已(经)?(买|订|购)|买好了|订好了|出票成功|退票|改签)", raw):
+        return None
+    explicit = _explicit_train_query(raw)
+    if explicit:
+        return explicit
+    # 只处理有日期、有交通意图的短句，避免把“贵阳天气”等串成查票。
+    if not re.search(r"今天|明天|后天|大后天", raw):
+        return None
+
+    previous_args = None
+    for message in reversed(history[-12:]):
+        if message.get("role") != "assistant":
+            continue
+        for tc in message.get("tool_calls") or []:
+            function = tc.get("function") or {}
+            if function.get("name") != "query_trains":
+                continue
+            try:
+                args = json.loads(function.get("arguments") or "{}")
+            except (TypeError, ValueError):
+                continue
+            if args.get("from_station") and args.get("to_station"):
+                previous_args = args
+                break
+        if previous_args:
+            break
+    if not previous_args:
+        return None
+
+    if cities is None:
+        try:
+            from crud import get_cities
+            cities = [str(c.get("name") or "") for c in get_cities("train")]
+        except Exception:
+            return None
+    # 目的地必须出现在“到/至/去/看到”之后，且不能把上一轮城市当本轮目的地。
+    destination = None
+    for match in re.finditer(r"(?:看到|到|至|去)\s*([\u4e00-\u9fff]{2,8})", raw):
+        tail = match.group(1)
+        for city in sorted(cities, key=len, reverse=True):
+            if city and tail.startswith(city):
+                if city != previous_args.get("from_station"):
+                    destination = city
+                    break
+        if destination:
+            break
+    if not destination:
+        return None
+    origin = str(previous_args.get("from_station") or "").strip()
+    if not origin or origin == destination:
+        return None
+    # 用上一轮出发站/城市；具体车站保留，避免把“武汉东”悄悄改成默认站。
+    synthetic = f"明天从{origin}到{destination}的火车票"
+    args = _explicit_train_query(synthetic, cities=cities)
+    if not args:
+        return None
+    args["from_station"] = origin
+    args["to_station"] = destination
+    if re.search(r"(早上|早晨|上午)", raw):
+        args["departure_time"] = "上午"
+    elif "下午" in raw:
+        args["departure_time"] = "下午"
+    elif re.search(r"(晚上|傍晚)", raw):
+        args["departure_time"] = "晚上"
+    logger.info(f"依据上一轮真实查询补全出发地: {origin} -> {destination}")
+    return args
+
+
+def _restore_explicit_train_stations(user_text: str, args: Any) -> Any:
+    """把 LLM 简化成城市的站名参数还原为用户原话中的具体车站。
+
+    背景：用户说「南京站到武汉东」，LLM 可能只传 from_station='南京'、
+    to_station='武汉'，于是城市级解析会套用默认枢纽（南京→南京南 NKH），
+    导致 12306 链接和播报都换成另一个站。这里在执行工具前做确定性纠正：
+
+    - 用户原话出现具体站名（南京站/南京南/武汉东/上海虹桥…）→ 以原话为准，
+      即使 LLM 传了同城另一个站（如南京南）也要覆盖；
+    - 用户只说城市（南京到武汉）→ 不动，保留 LLM/城市默认枢纽行为。
+    """
+    if not isinstance(args, dict):
+        return args
+    text = str(user_text or "")
+    if not text:
+        return args
+    restored = dict(args)
+    changed = False
+    try:
+        from crud import get_stations_by_city_name
+        from agenda.travel import _resolve_station_data
+    except Exception:
+        return args
+
+    for key in ("from_station", "to_station"):
+        raw = str(restored.get(key) or "").strip()
+        if not raw:
+            continue
+        try:
+            cur = _resolve_station_data(raw)
+        except Exception:
+            continue
+        # 城市名取当前值所属城市（无论 LLM 给的是城市还是同城某个站），
+        # 这样才能在用户说「南京站」而 LLM 传「南京南」时也纠正回来。
+        city_name = str((cur.get("selected") or {}).get("city") or raw).strip()
+        if not city_name:
+            continue
+        try:
+            rows = get_stations_by_city_name(city_name, station_type="train") or []
+        except Exception:
+            rows = []
+        best_spoken = ""
+        best_len = 0
+        for row in rows:
+            sname = str(row.get("station_name") or "").strip()
+            if not sname:
+                continue
+            if sname == city_name:
+                # 与城市同名的主站，只有用户明确说「X站」才算指定了具体站
+                variants = [f"{sname}站"]
+            else:
+                # 其它具体车站（南京南/武汉东/上海虹桥…），站名本身或加「站」均可
+                variants = [sname, f"{sname}站"]
+            for spoken in variants:
+                if spoken in text and len(spoken) > best_len:
+                    best_len = len(spoken)
+                    # 「南京站」这种口语写法直接回传，解析器能识别为南京/NJH；
+                    # 其余回传标准站名（如 武汉东）。
+                    best_spoken = spoken if spoken.endswith("站") and sname == city_name else sname
+        if best_spoken and best_spoken != raw:
+            restored[key] = best_spoken
+            changed = True
+    if changed:
+        logger.info(f"站名原话保留: {args} -> {restored}")
+    return restored
+
+
 async def run_agent(
     user_text: str,
     session_id: str = "default",
@@ -823,10 +1789,13 @@ async def run_agent(
     model: Optional[str] = None,
     location: Optional[Dict[str, Any]] = None,
     confirm_gate: bool = True,
+    on_delta: Optional[Callable[[str], None]] = None,
 ) -> Dict[str, Any]:
     """跑一轮 agent。返回 {reply, steps, usage, session_id}。
 
     location: 前端定位传来的 {lat, lon, address?}，存会话供地图工具用。
+    on_delta: 可选。传入后，LLM 最终回复的 content 增量会实时回调（供 SSE 打字机）；
+              为 None 时完全保持原非流式行为（现有 /chat 路由不传）。
     """
     # 存用户定位（附近搜索 / 导航起点要用）
     if location and location.get("lat") is not None and location.get("lon") is not None:
@@ -838,12 +1807,125 @@ async def run_agent(
             logger.warning(f"存定位失败: {e}")
 
     history = _get_history(session_id)
+    turn_id = uuid.uuid4().hex
+    # 新用户消息与本轮 tool_calls 尚未入历史：末尾 assistant 是上一轮回复。
+    prior_asst = ""
+    if history and isinstance(history[-1], dict) and history[-1].get("role") == "assistant":
+        prior_asst = history[-1].get("content") or ""
     # 本地学生只学过「单轮首轮 user -> tool」，因此仅在全新会话第一轮尝试
     first_turn = not any(m.get("role") == "user" for m in history)
+
+    # 旧的日程写操作令牌只对“紧邻确认问句的本轮肯定”有效。用户一旦说了
+    # 新指令/否定/无关内容，先作废；有效的“确认”保留到工具参数校验时消费。
+    event_pending = _event_confirm_pending.get(session_id)
+    if event_pending is not None:
+        if not (
+            _affirmative_only(user_text)
+            and prior_asst
+            and _confirmation_question_matches(
+                prior_asst, event_pending.get("tool"),
+                event_pending.get("confirmation_prompt"),
+            )
+            and _confirmation_reply_matches(user_text, event_pending.get("tool"))
+            and time.time() - float(event_pending.get("created_at") or 0) <= _EVENT_CONFIRM_TTL
+        ):
+            _invalidate_event_confirmation(session_id)
+
+    # 明确否定“创建/新增”是独立的取消意图，不依赖当前是否存在 pending。
+    # 日期、时间或“明天再处理”等内容不能把它重新分类成新增指令。
+    creation_negated = False
+    for create_match in re.finditer(
+        r"创建|新增|加个会议|加一个会议|加个提醒|加个日程|"
+        r"\b(?:create|creating|creation|add)\b"
+        r"(?:[^.!?。！？]{0,30}?\b(?:meeting|event|reminder)\b)?",
+        user_text,
+    ):
+        prefix = re.split(r"[，,。；;！!？?]|然后|接着", user_text[:create_match.start()])[-1]
+        # “不要忘记/别忘了创建”是提醒要创建，不是取消创建。
+        if re.search(
+            r"(?:不要|别|不能|不可以|不准|请勿)\s*(?:忘记|忘了|忘掉)$|"
+            r"\b(?:don't|do not|never)\s+forget(?:\s+to)?\s*$",
+            prefix, re.I,
+        ):
+            continue
+        if re.search(
+            r"不|别|勿|未|没|无|禁止|严禁|拒绝|反对|阻止|停止|取消|放弃|"
+            r"暂缓|暂停|推迟|延后|延期|稍后|等一下|等等|以后再说|明天再说|"
+            r"\b(?:not|no|never|don't|do not|cannot|can't|won't|wouldn't|"
+            r"shouldn't|mustn't|prevent|stop|cancel|postpone|delay|"
+            r"forbid|disallow|prohibit|refuse|reject|avoid|deny|"
+            r"hold off|wait)\b"
+            r"[^，,。；;！!？?]{0,100}$",
+            prefix,
+            re.I,
+        ):
+            creation_negated = True
+            break
+    if creation_negated and not _has_independent_non_create_intent(user_text):
+        _reset_offline_pending(session_id)
+        _invalidate_event_confirmation(session_id)
+        _append_history(session_id, {"role": "user", "content": user_text})
+        return _offline_finish(session_id, "好的，已取消，不会创建新的日程。", [])
+
+    # 离线创建令牌不能跨 provider 留在云端路径。合法确认/取消仍交给确定性
+    # 离线路径；伪造问句、错误动作或无关新指令先作废，必要时直接结束本轮。
+    offline_pending_before = _offline_pending.get(session_id)
+    if offline_pending_before is not None:
+        offline_affirmative = (
+            _affirmative_only(user_text)
+            and _confirmation_reply_matches(user_text, "create_event")
+        )
+        offline_prompt_ok = bool(
+            prior_asst and _offline_confirmation_question_matches(prior_asst)
+        )
+        offline_cancel = bool(re.search(
+            r"^(?:取消|算了|不用了|放弃|不要|不行|不确认|不创建|不新增|"
+            r"等等|等一下|先别|先不|暂停|别创建|别新增)"
+            r"(?:创建|新增|确认|了|吧|啊|呀|一下|一会儿)?[。！!？?]?$",
+            user_text.strip(),
+        ))
+        if offline_cancel or (offline_affirmative and offline_prompt_ok):
+            _append_history(session_id, {"role": "user", "content": user_text})
+            return await asyncio.to_thread(
+                _try_offline_path, user_text, session_id, confirm_gate=confirm_gate,
+            )
+        # “确认删除/确认修改/好的”等都属于对当前待确认事项的应答。
+        # 只要不是与 create 完全匹配且历史有效的肯定，就必须在 provider 前终止；
+        # 不能把动作不匹配的确认当成一条无关新指令交给云端模型。
+        # 待确认期间的短回答默认是对确认请求的应答。只有明显包含新的
+        # 日程内容（日期/时间/查询/修改目标）才允许作为新指令继续。
+        offline_short_reply = len(user_text.strip()) <= 16 and not re.search(
+            r"明天|后天|今天|下周|星期|礼拜|\d{1,2}\s*[点时月日号]|"
+            r"日程|会议|提醒|待办|查询|查一下|看看|列表|"
+            r"第[一二两三四五六七八九十\d]+[个条项]",
+            user_text,
+        )
+        if (_affirmative_only(user_text) or offline_affirmative
+                or offline_short_reply):
+            _reset_offline_pending(session_id)
+            _append_history(session_id, {"role": "user", "content": user_text})
+            return _offline_finish(
+                session_id, "没有找到明确的新增确认请求，本次创建已取消。", [],
+            )
+        _reset_offline_pending(session_id)
+
+    # 没有任何有效 pending 时，孤立“确认/确定/好的”只是对已结束确认的应答，
+    # 不得作为新对话交给模型并重新生成 create/update/delete。
+    if (_affirmative_only(user_text)
+            and session_id not in _event_confirm_pending
+            and session_id not in _offline_pending):
+        _append_history(session_id, {"role": "user", "content": user_text})
+        reply = "当前没有等待确认的操作；如需新建或修改日程，请直接告诉我具体内容。"
+        _append_history(session_id, {"role": "assistant", "content": reply})
+        return {"reply": reply, "steps": [], "usage": {}, "highlights": [],
+                "read_pages": [], "event_changes": [], "session_id": session_id}
 
     # Task 1（FR-1）：多轮上下文 —— 槽位继承改写 / 缺槽直接追问（纯函数，离线可测，不调 LLM）
     from agent import dialogue_state
     ctx = dialogue_state.apply_context(user_text, session_id)
+    # 新任务/取消/退出也清理 pending；缺槽追问提前 return 前同样执行。
+    if ctx.reset_pending:
+        _reset_offline_pending(session_id)
     if ctx.reply:
         # 缺槽追问：不调工具/LLM，直接回复；历史照常记录，保持上下文连续
         _append_history(session_id, {"role": "user", "content": user_text})
@@ -863,6 +1945,8 @@ async def run_agent(
     except Exception:
         computer = None
     if computer is not None:
+        # 无论安全动作还是拒绝，都是明确的电脑/系统边界；旧出行槽位不得残留。
+        dialogue_state.clear(session_id)
         if computer.get("rejected"):
             return {
                 "reply": computer["reply"], "steps": [], "usage": {},
@@ -900,6 +1984,11 @@ async def run_agent(
     total_usage: Dict[str, Any] = {}
     tool_outputs: List[str] = []   # 工具完整结果，用于链接兜底补进回复
     read_pages: List[str] = []     # read_webpage 标记的网址 → 前端用内嵌浏览器打开并朗读
+    blocked_write_tools: set[str] = set()
+    conflict_write_tools: set[str] = set()
+    mixed_write_rejected = False
+    mixed_write_turn_locked = False
+    turn_write_keys = set()
     tools = get_tools()
 
     # 可选：本地学生给出首轮工具建议（默认关闭；任何不确定/异常返回 None 回退老师）
@@ -927,10 +2016,60 @@ async def run_agent(
     except Exception as e:
         logger.warning(f"加载用户记忆失败: {e}")
 
+    # 每轮注入本轮真实时间：长会话里历史中的旧 get_current_time 结果会残留，
+    # 模型复用旧“今天”会把“明天”算成过去日期（实测 12-13 被算成 12-11）。
+    # 在 system 里给一个权威基准，覆盖历史里的过期时间。
+    try:
+        from datetime import datetime as _dt
+        _now = _dt.now()
+        _wd = ["周一", "周二", "周三", "周四", "周五", "周六", "周日"][_now.weekday()]
+        system += (f"\n\n【本轮基准时间】现在是 {_now.strftime('%Y-%m-%d %H:%M')} {_wd}。"
+                   "推算“今天/明天/后天/下周/X月X号”等相对时间必须以此为准，"
+                   "不要使用会话历史里更早的时间。")
+        # 直接把本轮明确说出的相对日期算成事实，避免小模型漏掉 get_current_time
+        # 或把“明天”误认为缺失槽位而重复追问。
+        spoken_dates = []
+        for word in ("大后天", "后天", "明天", "明晚", "明早",
+                     "今晚", "今夜", "今早", "今天", "今日", "昨天"):
+            if word in user_text:
+                resolved = _day_to_date(word)
+                if resolved and resolved not in spoken_dates:
+                    spoken_dates.append(resolved)
+        if spoken_dates:
+            system += ("\n【用户本轮已明确提供日期】" + "、".join(spoken_dates)
+                       + "。这是已换算好的权威日期；调用 query_trains/query_flights 时"
+                         "直接填入 start_date/date，不要再问用户哪一天。"
+                         "若同一句出现多个相对日期，须结合语境区分出发/返程，不要混用。")
+    except Exception:
+        pass
+
+    # 完整且无歧义的相对日期查票请求：跳过模型可能发生的重复追问，直接执行只读查询。
+    forced_train_args = _explicit_train_query(user_text)
+    if not forced_train_args:
+        forced_train_args = _contextual_train_query(user_text, history)
+    if forced_train_args:
+        logger.info(f"明确查票语句直连 query_trains: {forced_train_args}")
+    forced_flight_args = None if forced_train_args else _explicit_flight_query(user_text)
+    if re.search(r"(早上|早晨|上午)", user_text) and forced_flight_args:
+        forced_flight_args["departure_time"] = "上午"
+    if forced_flight_args:
+        logger.info(f"明确机票语句直连 query_flights: {forced_flight_args}")
+    forced_period = str((forced_flight_args or {}).get("departure_time") or "")
+
     for round_idx in range(_MAX_TOOL_ROUNDS):
         # ── 调 LLM ──
         try:
-            if round_idx == 0 and local_resp is not None:
+            if round_idx == 0 and (forced_train_args or forced_flight_args) and not steps:
+                # 合成一次工具调用，走下面的统一执行、历史记录和结果校验，不复制工具逻辑。
+                from agent.llm import LLMResponse
+                resp = LLMResponse(content="", tool_calls=[{
+                    "id": "forced_trip_query",
+                    "name": "query_trains" if forced_train_args else "query_flights",
+                    "arguments": json.dumps(forced_train_args or forced_flight_args, ensure_ascii=False),
+                }])
+                forced_train_args = None
+                forced_flight_args = None
+            elif round_idx == 0 and local_resp is not None:
                 resp = local_resp
                 local_resp = None
             else:
@@ -944,15 +2083,29 @@ async def run_agent(
                             break
                 else:
                     msgs = history
-                resp = await chat(
-                    msgs,
-                    system=system,
-                    provider=provider,
-                    model=model,
-                    tools=tools,
-                    temperature=0.3,
-                    max_tokens=800,
-                )
+                if on_delta is not None:
+                    # 流式：content 增量通过 on_delta 实时推送；累积成完整 resp，
+                    # 后续 tool_calls 判断 / 后处理逻辑与非流式完全一致。
+                    resp = await chat_stream_accumulate(
+                        msgs,
+                        system=system,
+                        provider=provider,
+                        model=model,
+                        tools=tools,
+                        temperature=0.3,
+                        max_tokens=800,
+                        on_delta=on_delta,
+                    )
+                else:
+                    resp = await chat(
+                        msgs,
+                        system=system,
+                        provider=provider,
+                        model=model,
+                        tools=tools,
+                        temperature=0.3,
+                        max_tokens=800,
+                    )
         except Exception as e:
             logger.exception(f"agent 第 {round_idx} 轮 LLM 调用失败")
             # 云端超时/连接失败且尚未执行任何工具：降级到确定性离线路径。
@@ -985,12 +2138,43 @@ async def run_agent(
 
         # ── 无工具调用 → 最终回复 ──
         if not resp.tool_calls:
-            # 模型若把工具原始数据抄进回复 → 先替换成人话，再由后面兜底补链接
-            reply = _sanitize_raw_dump((resp.content or "").strip())
+            # 写操作确认提示由后端统一生成，防止模型自由改写成选择/否定问句。
+            pending_now = _event_confirm_pending.get(session_id)
+            if conflict_write_tools and pending_now:
+                if len(conflict_write_tools) == 1 and pending_now.get("tool") in conflict_write_tools:
+                    reply = pending_now.get("confirmation_prompt") or _event_confirmation_prompt(
+                        pending_now["tool"], conflict=True
+                    )
+                else:
+                    _invalidate_event_confirmation(session_id)
+                    reply = "多个日程时间存在冲突，均未写入；请逐项确认或更换时间。"
+            elif any("年份" in str(s.get("result_preview") or "") for s in steps):
+                _invalidate_event_confirmation(session_id)
+                reply = ("这个日期的年份没有说清楚，我没有写入。"
+                         "请告诉我完整的年月日，例如“2026年12月15日”。")
+            elif blocked_write_tools and pending_now:
+                if len(blocked_write_tools) == 1 and pending_now.get("tool") in blocked_write_tools:
+                    reply = pending_now.get("confirmation_prompt") or _event_confirmation_prompt(
+                        pending_now["tool"]
+                    )
+                else:
+                    _invalidate_event_confirmation(session_id)
+                    reply = "一次只能确认一项日程写操作，请重新明确要新增、修改或删除哪一项。"
+            elif mixed_write_rejected:
+                reply = "一次只能确认一项日程写操作，整批均未执行；请分开明确要新增、修改或删除哪一项。"
+            elif blocked_write_tools:
+                reply = "操作未获明确授权，未执行；请重新给出包含具体目标和内容的指令。"
+            else:
+                # 模型若把工具原始数据抄进回复 → 先替换成人话，再由后面兜底补链接
+                reply = _sanitize_raw_dump((resp.content or "").strip())
+            reply = _strip_empty_markdown_links(reply)
             reply = _ensure_links_in_reply(reply, tool_outputs)
             reply = _sanitize_poi_links(reply, steps)
             reply = _sanitize_booking_claim(reply, steps)
+            reply = _sanitize_unsourced_train_reply(user_text, reply, steps, tool_outputs)
+            reply = _wrong_domain_trip_reply(user_text, reply, steps)
             reply = _sanitize_fabricated_trip(reply, steps, tool_outputs)
+            reply = _sanitize_trip_result_counts(reply, steps, tool_outputs)
             _append_history(session_id, {"role": "assistant", "content": reply})
             return {
                 "reply": reply,
@@ -1003,9 +2187,11 @@ async def run_agent(
             }
 
         # ── 有工具调用 → 存 assistant 消息（含 tool_calls）──
+        # 个别供应商把控制 chunk 当 content 返回；它只属于协议层，不能污染历史正文。
+        intermediate_content = strip_stream_control_json(resp.content or "")
         _append_history(session_id, {
             "role": "assistant",
-            "content": resp.content or "",
+            "content": intermediate_content,
             "tool_calls": [
                 {
                     "id": tc["id"],
@@ -1015,6 +2201,46 @@ async def run_agent(
                 for tc in resp.tool_calls
             ],
         })
+
+        # 同一轮多个不同写目标/操作无法用一个“是否修改这条日程”授权，
+        # 必须在并发执行前整批失败关闭，不能让锁竞争决定 pending 属于谁。
+        batch_write_keys = set()
+        for tc in resp.tool_calls:
+            name = tc.get("name") or ""
+            if name not in _DESTRUCTIVE_TOOLS:
+                continue
+            try:
+                raw = tc.get("arguments") or "{}"
+                parsed_args = json.loads(raw) if isinstance(raw, str) else (raw or {})
+            except (TypeError, ValueError):
+                parsed_args = {}
+            batch_write_keys.add((name, _event_args_fingerprint(name, parsed_args)))
+        previous_write_keys = set(turn_write_keys)
+        turn_write_keys.update(batch_write_keys)
+        mixed_write_batch = len(batch_write_keys) > 1
+        cross_round_write_batch = (
+            bool(batch_write_keys) and bool(previous_write_keys)
+            and not batch_write_keys.issubset(previous_write_keys)
+            and len(turn_write_keys) > 1
+        )
+        if mixed_write_batch or cross_round_write_batch:
+            mixed_write_rejected = True
+            mixed_write_turn_locked = True
+            _invalidate_event_confirmation(session_id)
+            blocked_write_tools.update(name for name, _ in turn_write_keys)
+            for tc in resp.tool_calls:
+                if (tc.get("name") or "") in _DESTRUCTIVE_TOOLS:
+                    name = tc["name"]
+                    result = ('{"ok": false, "msg": "同一轮包含多个或不同的日程写操作，'
+                              '已全部阻止。请一次只明确操作一个目标。"}')
+                    tool_outputs.append(result)
+                    steps.append({"tool": name, "label": get_tool_label(name),
+                                  "args": {}, "result_preview": result[:300], "ok": False})
+                    _append_history(session_id, {
+                        "role": "tool", "tool_call_id": tc["id"], "name": name,
+                        "content": result,
+                    })
+            continue
 
         # ── 并发执行工具：同轮多个 tool_calls 互不依赖，并行可显著降低延迟 ──
         async def _run_one(tc):
@@ -1026,16 +2252,86 @@ async def run_agent(
                 return name, {}, f"工具参数不是合法 JSON：{raw_args}", False
             if name not in get_tool_names():
                 return name, args, f"未知工具：{name}", False
-            # ④ 危险操作确认硬闸门：未获用户确认则不执行，把提示喂回模型让它先问
-            if confirm_gate and name in _DESTRUCTIVE_TOOLS and not _confirm_ok(history, name):
-                verb = "删除" if name == "delete_event" else "修改"
-                result = ('{"ok": false, "msg": "请先向用户确认是否要' + verb +
-                          '这条日程，等用户明确回答「确定」后再执行，不要直接操作。"}')
-                return name, args, result, False
+            if _is_explicit_flight_request(user_text) and name == "query_trains":
+                return name, args, '{"ok": false, "msg": "用户明确询问机票/航班，禁止改用火车票或复用上一轮火车结果；请调用 query_flights，或只询问缺失的航班信息。"}', False
+            if _suspicious_unspecified_past_date(user_text, name, args):
+                _invalidate_event_confirmation(session_id)
+                blocked_write_tools.add(name)
+                return name, args, (
+                    '{"ok": false, "msg": "目标日期疑似年份解析错误，本次没有写入。'
+                    '请根据当前真实日期重新计算；若用户确实要补录历史日期，'
+                    '必须在原话中明确说出四位年份或昨天/上周等过去时间。'
+                    '不要换一个过去年份继续尝试。"}'
+                ), False
+            if name == "navigate_to" and not args.get("origin"):
+                # 模型常只提取 destination；用户原话里的“我现在在XX/从XX出发”不能丢。
+                origin = _explicit_navigation_origin(user_text) or _explicit_navigation_origin(effective_text)
+                if origin:
+                    args = {**args, "origin": origin}
+            if name == "query_trains":
+                # 防止 LLM 把「南京站/武汉东」简化成「南京/武汉」后换成默认枢纽
+                args = _restore_explicit_train_stations(user_text, args)
+            if mixed_write_turn_locked and name in _DESTRUCTIVE_TOOLS:
+                blocked_write_tools.add(name)
+                return name, args, (
+                    '{"ok": false, "msg": "本轮多目标写操作已整批拒绝，'
+                    '同一轮不能改发单个目标重新请求授权；请下一轮重新明确单项指令。"}'
+                ), False
+            allowed_write_tools = getattr(ctx, "allowed_write_tools", None)
+            if (allowed_write_tools is not None and name in _DESTRUCTIVE_TOOLS
+                    and name not in allowed_write_tools):
+                blocked_write_tools.add(name)
+                return name, args, (
+                    '{"ok": false, "msg": "工具与用户明确的序号操作不一致，已阻止；'
+                    '请按原意图重新选择正确工具，不得改用其他写操作。"}'
+                ), False
+            # ④ 危险操作确认硬闸门：只放行与待确认令牌完全一致的那一次调用。
+            # confirm_gate 参数已废弃：任何调用方（包括 HTTP）都不能关闭它。
+            # 整段校验+记录+消费必须在锁内原子完成，避免同轮 gather 重复消费。
+            if name in _DESTRUCTIVE_TOOLS:
+                async with _event_confirm_lock:
+                    allowed = _event_confirm_allows(
+                        session_id, name, args, turn_id, user_text, prior_asst
+                    )
+                    if (not allowed and not _affirmative_only(user_text)
+                            and session_id not in _event_confirm_pending):
+                        _remember_event_confirmation(session_id, name, args, turn_id)
+                if not allowed:
+                    blocked_write_tools.add(name)
+                    verb = "删除" if name == "delete_event" else ("新增" if name == "create_event" else "修改")
+                    result = ('{"ok": false, "msg": "请先向用户确认是否要' + verb +
+                              ('这条日程' if name != "create_event" else '这项日程') +
+                              '，等用户明确回答「确定」后再执行，不要直接操作。"}')
+                    return name, args, result, False
             t0 = time.time()
             # execute_tool 是同步函数（内部可能阻塞 IO），丢线程池避免卡住事件循环
             result = await asyncio.to_thread(execute_tool, name, args, session_id)
-            ok = '"ok": true' in result
+            try:
+                envelope = json.loads(result)
+                ok = isinstance(envelope, dict) and envelope.get("ok") is True
+            except (TypeError, ValueError):
+                ok = False
+            if ok and name in _DESTRUCTIVE_TOOLS:
+                try:
+                    envelope = json.loads(result)
+                    data = envelope.get("data") if isinstance(envelope, dict) else None
+                    if isinstance(data, dict) and data.get("conflict"):
+                        was_force = bool(args.get("force"))
+                        pending_args = {**args, "force": True}
+                        async with _event_confirm_lock:
+                            if not was_force:
+                                _remember_event_confirmation(
+                                    session_id, name, pending_args, turn_id, conflict=True
+                                )
+                            else:
+                                _invalidate_event_confirmation(session_id)
+                        conflict_write_tools.add(name)
+                        ok = False
+                        if was_force:
+                            result = ('{"ok": false, "msg": "强制写入仍检测到冲突，'
+                                      '本次没有写入；请更换时间或取消，不要再次自动重试。"}')
+                except (TypeError, ValueError):
+                    pass
             logger.debug(
                 f"tool {name} args={args} -> {len(result)} chars "
                 f"({time.time() - t0:.2f}s) ok={ok}"
@@ -1049,13 +2345,7 @@ async def run_agent(
             # Task 1：记录查询类工具结果，供下一轮「第N个」序号指代替换使用
             if ok:
                 try:
-                    _env = json.loads(result)
-                    _data = _env.get("data") if isinstance(_env, dict) else None
-                    if isinstance(_data, dict):
-                        _lst = (_data.get("flights") or _data.get("trains") or
-                                _data.get("events") or _data.get("list"))
-                        if _lst:
-                            dialogue_state.record_results(session_id, name, _lst)
+                    _record_agent_query_result(session_id, name, result)
                 except Exception:
                     pass
             if ok and name in ("create_event", "update_event", "delete_event"):
@@ -1088,6 +2378,38 @@ async def run_agent(
                 "name": name,
                 "content": result,
             })
+        if (round_idx == 0 and len(results) == 1
+                and results[0][0] == "query_trains" and results[0][3]):
+            # 确定性查票：真实结果直接答复，省掉一次最长约 60 秒的 LLM 生成，
+            # 也避免模型把“正在查询”和历史车次混进最终回复。
+            reply = _direct_train_reply(tool_outputs)
+            if reply:
+                reply = _ensure_links_in_reply(reply, tool_outputs)
+                _append_history(session_id, {"role": "assistant", "content": reply})
+                return {
+                    "reply": reply,
+                    "steps": steps,
+                    "usage": total_usage,
+                    "highlights": _extract_highlights(reply),
+                    "read_pages": read_pages,
+                    "event_changes": event_changes,
+                    "session_id": session_id,
+                }
+        if (round_idx == 0 and len(results) == 1
+                and results[0][0] == "query_flights" and results[0][3]):
+            reply = _direct_flight_reply(tool_outputs, forced_period)
+            if reply:
+                reply = _ensure_links_in_reply(reply, tool_outputs)
+                _append_history(session_id, {"role": "assistant", "content": reply})
+                return {
+                    "reply": reply,
+                    "steps": steps,
+                    "usage": total_usage,
+                    "highlights": _extract_highlights(reply),
+                    "read_pages": read_pages,
+                    "event_changes": event_changes,
+                    "session_id": session_id,
+                }
         # 下一轮：LLM 看到工具结果后，决定继续调工具或给最终回复
 
     # ── 达上限未结束，强制收尾 ──
@@ -1179,6 +2501,22 @@ def reset_session(session_id: str) -> None:
         dialogue_state.clear(session_id)
     except Exception:
         pass
+    _reset_offline_pending(session_id)
+
+
+def clear_task_context(session_id: str) -> None:
+    """只清任务槽位/查询结果/待确认写操作，保留聊天历史。
+
+    供“结束导航/不听了”等本地退出指令调用，防止下一轮省略追问误用旧条件。
+    """
+    if not session_id:
+        return
+    try:
+        from agent import dialogue_state
+        dialogue_state.clear(session_id)
+    except Exception:
+        pass
+    _reset_offline_pending(session_id)
 
 
 def list_sessions() -> List[str]:

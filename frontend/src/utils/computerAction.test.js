@@ -8,11 +8,19 @@ describe('sanitizeComputerAction', () => {
   it('保留合法无参动作', () => {
     expect(sanitizeComputerAction({ action: 'volume_up' })).toEqual({ action: 'volume_up' })
     expect(sanitizeComputerAction({ action: 'screenshot' })).toEqual({ action: 'screenshot' })
+    expect(sanitizeComputerAction({ action: 'start_screen_record' }))
+      .toEqual({ action: 'start_screen_record' })
+    expect(sanitizeComputerAction({ action: 'stop_screen_record' }))
+      .toEqual({ action: 'stop_screen_record' })
   })
 
   it('保留合法 open_app 的 appId', () => {
     expect(sanitizeComputerAction({ action: 'open_app', appId: 'notepad' }))
       .toEqual({ action: 'open_app', appId: 'notepad' })
+    expect(sanitizeComputerAction({ action: 'open_app', appId: 'wechat' }))
+      .toEqual({ action: 'open_app', appId: 'wechat' })
+    expect(sanitizeComputerAction({ action: 'open_app', appId: 'qq' }))
+      .toEqual({ action: 'open_app', appId: 'qq' })
   })
 
   it('拒绝任意命令、路径、URL 与未知动作', () => {

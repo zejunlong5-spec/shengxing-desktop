@@ -7,7 +7,12 @@ _sanitize_fabricated_trip 是确定性防线：仅当本轮存在 0 结果查询
 有真实数据、或无时刻（用户追问/回声）、或仅链接（URL 已剥离）均不误伤。
 """
 import json
-from agent.agent import _sanitize_fabricated_trip
+from agent.agent import (
+    _sanitize_unsourced_train_reply,
+    _sanitize_fabricated_trip,
+    _sanitize_trip_result_counts,
+    _strip_empty_markdown_links,
+)
 
 
 def _out(tool, data, msg=""):
@@ -90,6 +95,30 @@ def test_flight_number_without_time_not_triggered():
     assert "CA8261" in out
 
 
+def test_train_details_without_any_this_turn_query_are_blocked():
+    history_echo = (
+        "好的，您需要查询的是明天早上从武汉到贵阳的火车票，是吗？请稍等。\n"
+        "1. 火车：D3552\n发车时间：06:48\n到达时间：14:48\n票价：248元。"
+    )
+    out = _sanitize_unsourced_train_reply(
+        "我想点明天早上看到贵阳的火车票", history_echo, [], [],
+    )
+    assert "D3552" not in out and "06:48" not in out and "248" not in out
+    assert "没有查到实时车次" in out
+
+
+def test_train_followup_with_real_this_turn_data_is_kept():
+    text = "D3552次06:48发车，这是本轮实时结果。"
+    out = _sanitize_unsourced_train_reply(
+        "明天武汉到贵阳的火车票", text,
+        [_step("query_trains")],
+        [_out("query_trains", {"days": [{"trains": [{
+            "train_no": "D3552", "depart_time": "06:48",
+        }]}]})],
+    )
+    assert out == text
+
+
 def test_no_booking_tool_in_steps_not_triggered():
     text = "CA8261 07:50 起飞，是个不错的航班。"
     out = _sanitize_fabricated_trip(
@@ -100,3 +129,56 @@ def test_no_booking_tool_in_steps_not_triggered():
 def test_empty_reply_is_safe():
     assert _sanitize_fabricated_trip(
         "", [_step("query_flights")], [_out("query_flights", FLIGHTS_EMPTY)]) == ""
+
+
+def test_train_recommendations_are_not_called_total_count():
+    data = {
+        **TRAINS_EMPTY,
+        "total_count": 59,
+        "available_count": 59,
+        "returned_count": 3,
+    }
+    reply = "2026年12月13日武汉到北京的火车有3趟，分别是：Z88次、D36次。"
+    out = _sanitize_trip_result_counts(
+        reply, [_step("query_trains")], [_out("query_trains", data)]
+    )
+    assert "共匹配59趟" in out
+    assert "可订59趟" in out
+    assert "优先推荐的3条" in out
+    assert "还有更多" in out
+    assert "火车优先推荐3条" in out
+
+
+def test_flight_recommendations_are_not_called_total_count():
+    data = {"flights": FLIGHTS_REAL["flights"], "total_count": 12, "returned_count": 2}
+    reply = "为您找到2个航班，CA8261 和 GJ8129。"
+    out = _sanitize_trip_result_counts(
+        reply, [_step("query_flights")], [_out("query_flights", data)]
+    )
+    assert "共匹配12个" in out
+    assert "优先推荐的2条" in out
+    assert "找到2个航班" not in out
+
+
+def test_explicit_recommendation_reply_is_unchanged():
+    data = {"total_count": 59, "available_count": 31, "returned_count": 3}
+    reply = "本次共匹配59趟，以下仅优先推荐3条，还有更多可以继续查询。"
+    assert _sanitize_trip_result_counts(
+        reply, [_step("query_trains")], [_out("query_trains", data)]
+    ) == reply
+
+
+def test_equal_total_and_returned_does_not_add_more_notice():
+    data = {"total_count": 2, "returned_count": 2}
+    reply = "为您找到2个航班。"
+    assert _sanitize_trip_result_counts(
+        reply, [_step("query_flights")], [_out("query_flights", data)]
+    ) == reply
+
+
+def test_empty_markdown_link_is_removed_but_label_kept():
+    reply = "可点击查看：[携程链接]()\n[真实链接](https://example.com)"
+    out = _strip_empty_markdown_links(reply)
+    assert "携程链接" in out
+    assert "[携程链接]()" not in out
+    assert "[真实链接](https://example.com)" in out

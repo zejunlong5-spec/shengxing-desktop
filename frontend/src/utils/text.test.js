@@ -4,9 +4,14 @@ import {
   decodePct,
   extractUrl,
   wantsToRead,
+  needsPreciseLocation,
   stripMarkers,
   markersToSpeech,
   splitSentences,
+  stripMarkdownLinkTargets,
+  stripUrls,
+  humanReadableText,
+  extractUrls,
 } from './text.js'
 
 describe('extractUrl', () => {
@@ -57,6 +62,20 @@ describe('wantsToRead', () => {
   })
 })
 
+describe('needsPreciseLocation', () => {
+  test('导航、附近和路线规划需要定位', () => {
+    for (const text of ['导航到武汉站', '附近有什么餐厅', '从我这里怎么走', '帮我规划去北京的行程']) {
+      expect(needsPreciseLocation(text), text).toBe(true)
+    }
+  })
+
+  test('日程、火车票和普通问答不等待 GPS', () => {
+    for (const text of ['查询我今天的日程', '明天武汉到北京的火车', '我确认删除', '讲个笑话', '查一下航班动态']) {
+      expect(needsPreciseLocation(text), text).toBe(false)
+    }
+  })
+})
+
 describe('LLM 重点标记', () => {
   test('气泡文本去掉【】', () => {
     expect(stripMarkers('明天【上午十点】开会')).toBe('明天上午十点开会')
@@ -65,6 +84,18 @@ describe('LLM 重点标记', () => {
 
   test('播报文本把右括号转成停顿逗号', () => {
     expect(markersToSpeech('明天【上午十点】开会')).toBe('明天上午十点，开会')
+  })
+
+  test('数量标记与量词之间不加停顿逗号', () => {
+    const raw = '明天有【1】项日程：\n1. 07:00 【起床】'
+    expect(markersToSpeech(raw)).toBe('明天有1项日程：\n1. 07:00 起床')
+    expect(markersToSpeech('找到【3】个相关地点')).toBe('找到3个相关地点')
+    expect(markersToSpeech('【G81】次列车')).toBe('G81次列车')
+  })
+
+  test('行末或原有标点前的标记不追加逗号', () => {
+    expect(markersToSpeech('明天有【1】项日程：\n1. 07:00 【起床】')).not.toContain('起床，')
+    expect(markersToSpeech('【准点】，可以候车了')).toBe('准点，可以候车了')
   })
 })
 
@@ -97,6 +128,52 @@ describe('splitSentences', () => {
 
   test('连续空白会归一化为单个空格', () => {
     expect(splitSentences('你好   世界。')).toEqual(['你好 世界。'])
+  })
+})
+
+describe('Markdown 链接正文净化', () => {
+  test('完整链接和空链接都只保留可读文字，不留下空括号', () => {
+    const full = '[12306购票链接](https://kyfw.12306.cn/otn/leftTicket/init?a=1&b=2)'
+    expect(stripMarkdownLinkTargets(full)).toBe('12306购票链接')
+    expect(stripMarkdownLinkTargets('[携程链接]()')).toBe('携程链接')
+    expect(stripUrls(stripMarkdownLinkTargets(full))).toBe('12306购票链接')
+  })
+
+  test('普通括号文本不被误删', () => {
+    expect(stripMarkdownLinkTargets('商务座（有票）和无座（无票）')).toBe('商务座（有票）和无座（无票）')
+  })
+})
+
+describe('导航长链接正文净化', () => {
+  const reply = '好的，已为你生成步行导航链接。\n' +
+    'https://uri.amap.com/navigation?to=114.29,30.57,%E6%B1%9F%E6%B1%89%E8%B7%AF' +
+    '&mode=walk&from=114.39,30.49,%E6%AD%A6%E6%B1%89%E5%B7%A5%E7%A8%8B%E5%A4%A7%E5%AD%A6%28%E5%8D%97%E9%97%A8%29' +
+    '&from_coordinate=gaode'
+
+  test('百分号编码括号不会让 )&from_coordinate=gaode 残留', () => {
+    const visible = humanReadableText(reply)
+    expect(visible).toBe('好的，已为你生成步行导航链接。\n')
+    expect(visible).not.toContain('from_coordinate')
+    expect(visible).not.toContain(')&')
+  })
+
+  test('链接卡片仍保留完整原始 URL 供打开', () => {
+    const urls = extractUrls(reply)
+    expect(urls).toHaveLength(1)
+    expect(urls[0]).toContain('%28%E5%8D%97%E9%97%A8%29')
+    expect(urls[0].endsWith('&from_coordinate=gaode')).toBe(true)
+  })
+
+  test('未编码的一层括号和 Markdown 链接也不会留下参数尾巴', () => {
+    const raw = '导航 https://uri.amap.com/navigation?from=武汉(南门)&from_coordinate=gaode（无需复制）'
+    expect(humanReadableText(raw)).toBe('导航 （无需复制）')
+    const markdown = '[导航](https://uri.amap.com/navigation?from=武汉(南门)&from_coordinate=gaode)'
+    expect(humanReadableText(markdown)).toBe('导航')
+    expect(extractUrls('（https://example.com/a）')).toEqual(['https://example.com/a'])
+  })
+
+  test('普通正文中的百分号编码地名仍会解码', () => {
+    expect(humanReadableText('从武汉%2CWHN出发')).toBe('从武汉,WHN出发')
   })
 })
 

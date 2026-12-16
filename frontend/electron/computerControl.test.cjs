@@ -21,13 +21,14 @@ const {
 const PNG_1X1 =
   'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII='
 
-test('白名单包含 8 个固定动作与 5 个应用', () => {
+test('白名单包含 10 个固定动作与 6 个应用', () => {
   assert.deepEqual([...ACTIONS].sort(), [
     'media_next', 'media_play_pause', 'media_previous', 'open_app',
-    'screenshot', 'volume_down', 'volume_mute', 'volume_up',
+    'screenshot', 'start_screen_record', 'stop_screen_record',
+    'volume_down', 'volume_mute', 'volume_up',
   ].sort())
   assert.deepEqual([...APP_WHITELIST].sort(), [
-    'browser', 'notepad', 'calculator', 'explorer', 'wechat',
+    'browser', 'notepad', 'calculator', 'explorer', 'wechat', 'qq',
   ].sort())
 })
 
@@ -60,6 +61,9 @@ test('validateRequest 拒绝越权/伪造字段', () => {
     { action: 'open_app', appId: '' },
     { action: 'volume_up', appId: 'notepad' },
     { action: 'screenshot', path: 'C:\\temp\\x.png' },
+    { action: 'start_screen_record', path: 'C:\\temp\\x.webm' },
+    { action: 'stop_screen_record', duration: 10 },
+    { action: 'open_app', appId: 'qq', args: ['/c'] },
   ]
   for (const payload of bad) {
     const r = validateRequest(payload)
@@ -140,6 +144,70 @@ test('open_app 走白名单，未安装返回中文提示', async () => {
   )
   assert.equal(missing.ok, false)
   assert.match(missing.error, /微信/)
+})
+
+test('微信/QQ从固定候选或注册表安装目录解析，拒绝伪装程序', async () => {
+  const launched = []
+  const registry = async (key) => {
+    if (key === 'HKCU\\Software\\Tencent\\Weixin') {
+      return '\r\n    InstallPath    REG_SZ    E:\\weixin\r\n'
+    }
+    if (key.includes('Uninstall\\QQ')) {
+      return '    DisplayIcon    REG_SZ    C:\\Program Files\\Tencent\\QQNT\\QQ.exe,0\r\n'
+    }
+    return ''
+  }
+  const fileExists = async (candidate) => /^E:\\weixin\\Weixin\.exe$|QQNT\\QQ\.exe$/i.test(candidate)
+  const runner = async (file, args, options) => {
+    launched.push(options.env.SHENGXING_APP_TARGET)
+  }
+
+  const wechat = await executeAction(
+    { action: 'open_app', appId: 'wechat' },
+    { runner, fileExists, queryRegistry: registry },
+  )
+  const qq = await executeAction(
+    { action: 'open_app', appId: 'qq' },
+    { runner, fileExists, queryRegistry: registry },
+  )
+  assert.equal(wechat.ok, true, wechat.error)
+  assert.equal(qq.ok, true, qq.error)
+  assert.match(launched[0], /^E:\\weixin\\Weixin\.exe$/i)
+  assert.match(launched[1], /QQNT\\QQ\.exe$/i)
+
+  const disguised = await executeAction(
+    { action: 'open_app', appId: 'qq' },
+    { qqPath: 'C:\\Windows\\System32\\cmd.exe', runner },
+  )
+  assert.equal(disguised.ok, false)
+  assert.equal(launched.length, 2)
+
+  const missingQq = await executeAction(
+    { action: 'open_app', appId: 'qq' },
+    { qqInstalled: false },
+  )
+  assert.equal(missingQq.ok, false)
+  assert.match(missingQq.error, /QQ/)
+})
+
+test('录屏动作只调用固定 recorder 依赖并透传保存结果', async () => {
+  const calls = []
+  const started = await executeAction(
+    { action: 'start_screen_record' },
+    { startScreenRecord: async () => { calls.push('start'); return { ok: true, message: '开始' } } },
+  )
+  const stopped = await executeAction(
+    { action: 'stop_screen_record' },
+    { stopScreenRecord: async () => { calls.push('stop'); return { ok: true, path: 'C:\\Pictures\\a.webm' } } },
+  )
+  assert.equal(started.ok, true)
+  assert.equal(stopped.ok, true)
+  assert.equal(stopped.path, 'C:\\Pictures\\a.webm')
+  assert.deepEqual(calls, ['start', 'stop'])
+
+  const unavailable = await executeAction({ action: 'start_screen_record' }, {})
+  assert.equal(unavailable.ok, false)
+  assert.match(unavailable.error, /录屏/)
 })
 
 test('screenshot 校验 PNG 并写入专用目录', async () => {

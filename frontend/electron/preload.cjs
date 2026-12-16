@@ -2,6 +2,9 @@
 const { contextBridge, ipcRenderer } = require('electron')
 
 contextBridge.exposeInMainWorld('electron', {
+  /** 对话前按需恢复本地后端；状态只读，不接受命令或路径。 */
+  ensureBackendReady: () => ipcRenderer.invoke('backend:ensure-ready'),
+  backendStatus: () => ipcRenderer.invoke('backend:status'),
   /** 在应用内打开携程航班列表子窗口（航线 + 日期预填） */
   openCtripWindow: (payload) => ipcRenderer.invoke('open-ctrip-window', payload),
   /** 在应用内打开航司官网并填写出发/到达/日期；不会自动提交或接触订单信息 */
@@ -42,10 +45,14 @@ contextBridge.exposeInMainWorld('electron', {
   petMove: (dx, dy) => ipcRenderer.send('pet:move', dx, dy),
 
   // ── 桌宠增强：气泡 / 桌面语音流程 / 右键菜单 ─────────────────
-  /** 主窗口 → 桌宠：聊天朗读时把文本推给桌宠显示气泡 */
-  petShowBubble: (text) => ipcRenderer.send('pet:show-bubble', text),
+  /** 主窗口 → 桌宠：聊天朗读时把文本推给桌宠显示气泡；token 标识本次朗读 */
+  petShowBubble: (text, token) => ipcRenderer.send('pet:show-bubble', text, token),
+  /** 主窗口 → 桌宠：本次朗读真正结束/停止，可收起对应气泡 */
+  petHideBubble: (token) => ipcRenderer.send('pet:hide-bubble', token),
   /** 桌宠窗口监听：收到要显示的气泡文本 */
-  onPetBubble: (cb) => ipcRenderer.on('pet:bubble', (_e, text) => cb(text)),
+  onPetBubble: (cb) => ipcRenderer.on('pet:bubble', (_e, text, token) => cb(text, token)),
+  /** 桌宠窗口监听：收到朗读结束通知；token 不匹配时不得关闭新气泡 */
+  onPetHideBubble: (cb) => ipcRenderer.on('pet:bubble-hide', (_e, token) => cb(token)),
   /** 主窗口 → 桌宠：语音唤醒了，让桌宠开始录音办事（不打开聊天页） */
   petStartVoice: () => ipcRenderer.send('pet:start-voice'),
   /** 桌宠窗口监听：收到开始语音流程指令 */
@@ -66,6 +73,8 @@ contextBridge.exposeInMainWorld('electron', {
   petHide: () => ipcRenderer.send('pet:hide'),
   /** 桌宠窗口监听：被快捷键/托盘召唤重新显示时，打个招呼（挥挥手） */
   onPetShown: (cb) => ipcRenderer.on('pet:shown', () => cb()),
+  /** 桌宠隐藏时清理悬停/拖动状态，避免下次显示后旧状态阻止鼠标恢复 */
+  onPetInteractionReset: (cb) => ipcRenderer.on('pet:interaction-reset', () => cb()),
   /** 桌宠 → 主进程：右键菜单已显示，开始监视「点窗口外」以自动关闭 */
   petMenuShown: () => ipcRenderer.send('pet:menu-shown'),
   /** 桌宠 → 主进程：右键菜单已关闭，停止监视 */
@@ -83,6 +92,16 @@ contextBridge.exposeInMainWorld('electron', {
   /** 桌宠 → 主进程：结束拖动窗口 */
   petDragEnd: () => ipcRenderer.send('pet:drag-end'),
 
+  // ── 跨窗口播报仲裁：只传递请求序号和类型，不传递朗读文本 ──
+  /** 开始一段播报；context 为可跳过的页面位置介绍，answer 为主动回复/手动朗读。 */
+  speechClaim: (requestId, kind) => ipcRenderer.invoke('speech:claim', requestId, kind),
+  /** 播报结束/被取代；旧 requestId 不会清掉新播报的所有权。 */
+  speechRelease: (requestId) => ipcRenderer.send('speech:release', requestId),
+  /** 主窗口监听：桌宠开始新播报，应停止主窗口旧朗读。 */
+  onMainSpeechPreempt: (cb) => ipcRenderer.on('speech:preempt-main', (_evt, requestId) => cb(requestId)),
+  /** 桌宠监听：主窗口开始新播报，应停止桌宠旧朗读及后续分句。 */
+  onPetSpeechPreempt: (cb) => ipcRenderer.on('speech:preempt-pet', (_evt, requestId) => cb(requestId)),
+
   // ── 唤醒（已移到桌宠窗口）：状态同步给主窗口显示 / 主窗口控制暂停恢复 ──
   /** 桌宠 → 主窗口：唤醒状态变化 */
   petWakeState: (state) => ipcRenderer.send('pet:wake-state', state),
@@ -96,6 +115,8 @@ contextBridge.exposeInMainWorld('electron', {
   petWakeResume: () => ipcRenderer.send('pet:wake-resume'),
   /** 桌宠监听：恢复唤醒 */
   onPetWakeResume: (cb) => ipcRenderer.on('pet:wake-resume', () => cb()),
+  /** 仅隔离 UAT/开发显式开启测试探针；正式环境不暴露 window.__petTest。 */
+  petTestApiEnabled: () => process.env.VOICE_CALENDAR_TEST_API === '1',
   /** 测试：启动时设 VOICE_CALENDAR_SELFTEST=1 → 桌宠自动跑项3/项2 自检（结果进 crash.log） */
   petSelfTestEnabled: () => !!process.env.VOICE_CALENDAR_SELFTEST,
   /** 测试：主进程通知桌宠跑自检（VOICE_CALENDAR_SELFTEST=1 时由主进程经 IPC 下发，绕开沙箱 env） */

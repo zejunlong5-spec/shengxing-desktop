@@ -8,8 +8,10 @@
 """
 
 import os
+import queue
 import re
 import threading
+from contextlib import contextmanager
 from typing import Optional
 
 import numpy as np
@@ -24,6 +26,9 @@ from config import (
     WHISPER_INITIAL_PROMPT,
     WHISPER_LANGUAGE,
     WHISPER_MODEL_PATH,
+    WHISPER_POOL_ACQUIRE_TIMEOUT,
+    WHISPER_POOL_SIZE,
+    WHISPER_CPU_THREADS,
 )
 # 注意：whisper 不接 webrtc_clean_pcm 预处理——WebRTC 降噪会轻微削波，
 # 反而拖累对前端敏感的 whisper；whisper 自带稳健特征提取，直接喂原始 PCM。
@@ -36,7 +41,11 @@ from config import (
 _DEFAULT_HOTWORDS = (
     "北京 上海 广州 深圳 杭州 武汉 成都 重庆 西安 南京 天津 苏州 "
     "提醒 日程 会议 闹钟 明天 今天 后天 早上 下午 晚上 上午 中午 "
-    "火车 高铁 机票 航班 订票 导航 天气"
+    "火车 高铁 机票 航班 订票 导航 天气 "
+    # 只放实体/领域词，不放“打开QQ/开始录屏”等完整动作短语。
+    # 2026-12-14 实测完整命令热词与用户声音相互强化，输出循环为
+    # “打开QQ 录屏 开始录屏……”；动作词由语言模型与确定性解析负责。
+    "微信 QQ 录屏 屏幕录制 我说完了"
 )
 # 解码前缀提示：只给领域风格与标点引导，不给具体可执行指令。
 # 之前的「提醒我明天上午十点去北京开会。今天北京天气怎么样？」是条完整指令，
@@ -47,6 +56,15 @@ _DEFAULT_INITIAL_PROMPT = "中文语音指令，涉及日程、提醒、天气�
 
 _MODEL = None
 _LOAD_LOCK = threading.Lock()
+
+# 多槽位模型池：槽位懒加载，空闲队列保证同一实例同时只服务一个请求。
+_POOL_SIZE = WHISPER_POOL_SIZE
+_POOL_LOCKS = [threading.Lock() for _ in range(_POOL_SIZE)]
+_POOL_MODELS = [None] * _POOL_SIZE
+_POOL_FREE_SLOTS: "queue.Queue[int]" = queue.Queue()
+for _i in range(_POOL_SIZE):
+    _POOL_FREE_SLOTS.put(_i)
+_POOL_LOCAL = threading.local()
 
 # ── 幻觉/静音防线（均可用环境变量关闭或调阈值）─────────────────────
 # Silero VAD：长音频未检出人声时直接返回，避免把十几秒环境噪声送进模型。
@@ -63,6 +81,14 @@ _VAD_MIN_AUDIO_S = float(os.getenv("WHISPER_VAD_MIN_AUDIO_S", "0.8"))
 _NSP_REJECT = float(os.getenv("WHISPER_NSP_REJECT", "0.6"))
 _NSP_SUSPECT = float(os.getenv("WHISPER_NSP_SUSPECT", "0.35"))
 _ALP_LOW = float(os.getenv("WHISPER_ALP_LOW", "-0.9"))
+# 视频片尾常见的「点赞、订阅、转发、打赏」模板有时 avg_logprob 很高，
+# 不能只靠低 logprob 拦截。必须同时满足 nsp 可疑和足够多的媒体引导动作；
+# 单个正常提醒（如“给主播打赏”“提醒我点赞并转发”）不在此列。
+_MEDIA_CTA_WORDS = ("点赞", "订阅", "转发", "分享", "打赏", "投币", "收藏")
+_MEDIA_CTA_MARKERS = ("不吝", "支持", "栏目", "频道", "观看", "谢谢观看")
+_MEDIA_CTA_COMMAND_RE = re.compile(
+    r"提醒|帮我|给我|记得|明天|今天|后天|日程|会议|安排|天气|打开|关闭|导航"
+)
 # 听不清时模型会复述/改写 initial_prompt。仅在「模型对语音不自信」（nsp 可疑）
 # 且输出与 prompt 共享连续 ≥ 该长度的片段时才拒绝，避免误伤真实指令
 # （如用户真的说到 prompt 里的领域词，nsp 低时不拦）。
@@ -171,23 +197,106 @@ def _trim_by_vad(audio: np.ndarray):
     return trimmed, speech_s, True, timestamps
 
 
+_WAKE_WORD_VARIANTS = (
+    "小伴儿", "小小伴", "小爱同学", "你好小伴", "小范范",
+    "小伴", "小半", "小版", "小范", "小贩", "小艾", "小爱",
+)
+_CONFIRM_WORDS = {
+    "对", "对对", "是", "是的", "嗯", "嗯嗯", "好", "好好", "好的",
+    "行", "行行", "可以", "没错", "正确", "确认", "不", "不是",
+    "没有", "不对", "错了", "否",
+}
+_CLAUSE_SPLIT_RE = re.compile(r"[，。！？、,.!?~～…﹑;；\n]+")
+
+
+def _is_repeated_wake_or_short(text: str) -> bool:
+    """拦截只有唤醒词，或同一短句被标点隔开重复的识别结果。
+
+    实测噪声会生成「小范﹑小范…」「没机会哦，没机会哦」。这些文本即使
+    avg_logprob 较高也不是可执行指令；正常指令中出现唤醒词+内容时不匹配。
+    """
+    norm = _PUNCT_RE.sub("", text or "")
+    if not norm:
+        return False
+    for word in _WAKE_WORD_VARIANTS:
+        if norm == word:
+            return True
+        if norm.startswith(word) and len(norm) > len(word):
+            rest = norm[len(word):]
+            if len(rest) % len(word) == 0 and rest == word * (len(rest) // len(word)):
+                return True
+    raw = (text or "").strip()
+    if len(raw) > 80:
+        return False
+    parts = [
+        re.sub(r"[\s\"'“”‘’]+", "", p).lower()
+        for p in _CLAUSE_SPLIT_RE.split(raw)
+        if re.sub(r"[\s\"'“”‘’]+", "", p)
+    ]
+    if not (2 <= len(parts) <= 8):
+        return False
+    if any(not (2 <= len(p) <= 16) for p in parts):
+        return False
+    if all(p in _CONFIRM_WORDS for p in parts):
+        return False
+    return all(p == parts[0] for p in parts)
+
+
+def _is_degenerate_repetition(text: str, min_run_chars: int = 24) -> bool:
+    """拦截弱音频上 Whisper 的病态循环重复。
+
+    真实样本包括「本来就是 本来就是 …」「早上 早上 …」
+    「日程、提醒 日程、提醒 …」。这类输出即使 no_speech_prob 低、
+    avg_logprob 高也不能进入意图解析，否则会被当成超长日程标题。
+    正常叠词（谢谢、慢慢、一点点）远达不到连续重复字数门槛。
+    """
+    compact = _PUNCT_RE.sub("", text or "").lower()
+    n = len(compact)
+    if n < min_run_chars:
+        return False
+    for i in range(n):
+        for period in range(1, 13):
+            if i + period * 2 > n:
+                break
+            unit = compact[i:i + period]
+            count = 1
+            j = i + period
+            while j + period <= n and compact[j:j + period] == unit:
+                count += 1
+                j += period
+            if count * period >= min_run_chars:
+                return True
+    return False
+
+
 def _is_hallucination(text: str, no_speech_prob: float, avg_logprob: float) -> bool:
     """判定单个分段是否为噪声幻觉/空指令。
 
     - nsp 高：模型自己都认为这不是语音；
     - nsp 可疑且解码置信度低：双重证据才拒绝，避免误伤小声/口音；
-    - 无有效字符（标点、语气符号）：没有可执行内容。
+    - 无有效字符（标点、语气符号）：没有可执行内容；
+    - 纯唤醒词/重复短句：没有可执行意图，高置信度也丢弃。
     """
     if not text:
         return True
     if not _PUNCT_RE.sub("", text):
         return True
+    if _is_repeated_wake_or_short(text) or _is_degenerate_repetition(text):
+        return True
     nsp = float(no_speech_prob or 0.0)
     alp = float(avg_logprob if avg_logprob is not None else 0.0)
     if nsp >= _NSP_REJECT:
         return True
-    if nsp >= _NSP_SUSPECT and alp <= _ALP_LOW:
-        return True
+    if nsp >= _NSP_SUSPECT:
+        cta_hits = sum(word in text for word in _MEDIA_CTA_WORDS)
+        looks_like_command = bool(_MEDIA_CTA_COMMAND_RE.search(text))
+        has_media_marker = any(marker in text for marker in _MEDIA_CTA_MARKERS)
+        # 实测样本：“请不吝点赞、订阅、转发、打赏支持明镜与点点栏目。”
+        # nsp=0.486、alp=-0.347，高置信度也仍是视频片尾幻觉。
+        if not looks_like_command and (cta_hits >= 3 or (cta_hits >= 2 and has_media_marker)):
+            return True
+        if alp <= _ALP_LOW:
+            return True
     return False
 
 
@@ -243,23 +352,87 @@ def _resolve_model_ref() -> str:
     return "small"
 
 
+def _create_model():
+    from faster_whisper import WhisperModel
+
+    model_ref = _resolve_model_ref()
+    kwargs = {"device": WHISPER_DEVICE, "compute_type": WHISPER_COMPUTE_TYPE}
+    if WHISPER_CPU_THREADS > 0:
+        kwargs["cpu_threads"] = WHISPER_CPU_THREADS
+    logger.info(
+        f"加载 faster-whisper 模型: {model_ref} "
+        f"({WHISPER_DEVICE}/{WHISPER_COMPUTE_TYPE}, cpu_threads={WHISPER_CPU_THREADS or 'default'})"
+    )
+    model = WhisperModel(model_ref, **kwargs)
+    logger.info("faster-whisper 模型加载完成")
+    return model
+
+
 def _get_model():
-    """懒加载 faster-whisper 模型（进程内单例，首次识别时加载）。"""
+    """获取模型：池化时取当前线程绑定的槽位，否则加载进程内单例。
+
+    保持无参签名，兼容预热调用与测试中的 monkeypatch 注入。
+    """
     global _MODEL
+    if _POOL_SIZE > 1:
+        slot = getattr(_POOL_LOCAL, "slot", 0)
+        return _get_pool_model(slot)
     if _MODEL is None:
         with _LOAD_LOCK:
             if _MODEL is None:
-                from faster_whisper import WhisperModel
-                model_ref = _resolve_model_ref()
-                logger.info(
-                    f"加载 faster-whisper 模型: {model_ref} "
-                    f"({WHISPER_DEVICE}/{WHISPER_COMPUTE_TYPE})"
-                )
-                _MODEL = WhisperModel(
-                    model_ref, device=WHISPER_DEVICE, compute_type=WHISPER_COMPUTE_TYPE
-                )
-                logger.info("faster-whisper 模型加载完成")
+                _MODEL = _create_model()
     return _MODEL
+
+
+def _get_pool_model(slot: int):
+    if _POOL_MODELS[slot] is None:
+        with _POOL_LOCKS[slot]:
+            if _POOL_MODELS[slot] is None:
+                logger.info(f"加载 whisper 模型池槽位 {slot + 1}/{_POOL_SIZE}")
+                _POOL_MODELS[slot] = _create_model()
+    return _POOL_MODELS[slot]
+
+
+@contextmanager
+def _borrow_model():
+    """独占一个模型槽位；池耗尽超时则抛错，由上层回退 vosk。"""
+    if _POOL_SIZE <= 1:
+        yield _get_model()
+        return
+
+    try:
+        slot = _POOL_FREE_SLOTS.get(timeout=WHISPER_POOL_ACQUIRE_TIMEOUT)
+    except queue.Empty as exc:
+        raise TimeoutError(
+            f"whisper 模型池忙：{WHISPER_POOL_SIZE} 个槽位等待超过 "
+            f"{WHISPER_POOL_ACQUIRE_TIMEOUT:.0f}s"
+        ) from exc
+    try:
+        # 线程本地绑定槽位，并以无参 _get_model() 保持测试 monkeypatch 入口。
+        previous = getattr(_POOL_LOCAL, "slot", None)
+        _POOL_LOCAL.slot = slot
+        try:
+            yield _get_model()
+        finally:
+            if previous is None:
+                try:
+                    del _POOL_LOCAL.slot
+                except AttributeError:
+                    pass
+            else:
+                _POOL_LOCAL.slot = previous
+    finally:
+        _POOL_FREE_SLOTS.put(slot)
+
+
+def get_model_pool_status() -> dict:
+    """供排障/状态接口查看池大小和已加载槽位数。"""
+    return {
+        "size": _POOL_SIZE,
+        "loaded": sum(1 for m in _POOL_MODELS if m is not None) if _POOL_SIZE > 1 else (1 if _MODEL is not None else 0),
+        "cpu_threads": WHISPER_CPU_THREADS,
+        "acquire_timeout_sec": WHISPER_POOL_ACQUIRE_TIMEOUT,
+    }
 
 
 def _to_simplified(text: str) -> str:
@@ -317,6 +490,9 @@ def _decode_once(model, audio: np.ndarray, *, hotwords: str, initial_prompt: str
 def _result_from_kept(kept, info, *, speech_s: float) -> AsrResult:
     text = "".join(s.text for s in kept).strip()
     text = _to_simplified(text)
+    if _is_repeated_wake_or_short(text) or _is_degenerate_repetition(text):
+        logger.info(f"ASR(whisper) 合并结果无有效指令，丢弃: {text!r}")
+        return AsrResult(text="", confidence=0.0, raw_text=text)
     avg_logprob = sum(float(s.avg_logprob) for s in kept) / len(kept)
     confidence = float(np.clip(np.exp(avg_logprob), 0.0, 1.0))
     lang_prob = float(getattr(info, "language_probability", 0.0) or 0.0)
@@ -349,33 +525,33 @@ def recognize_audio(audio_bytes: bytes) -> AsrResult:
             f"audio={original_s:.1f}s -> {audio.size / _SAMPLE_RATE:.1f}s"
         )
 
-    model = _get_model()
     # 热词偏置 + 前缀提示：减少专名误听（小伴→小半、北京→武汉）。
     # 留空（WHISPER_HOTWORDS=""）时用内置领域词表，避免每次都传重复内容。
     hotwords = WHISPER_HOTWORDS.strip() or _DEFAULT_HOTWORDS
     initial_prompt = WHISPER_INITIAL_PROMPT.strip() or _DEFAULT_INITIAL_PROMPT
-    kept, info = _decode_once(
-        model, audio, hotwords=hotwords, initial_prompt=initial_prompt,
-        vad_detected=vad_detected,
-    )
+    with _borrow_model() as model:
+        kept, info = _decode_once(
+            model, audio, hotwords=hotwords, initial_prompt=initial_prompt,
+            vad_detected=vad_detected,
+        )
 
-    # 首轮全被拦截时，VAD 裁掉的原始头尾可能正好包含短句的关键字。
-    # 例如真人「打开微信」在裁剪音频上变成订阅频道幻觉，原音频却能正确识别。
-    # 只补做一次原音频解码，不降低 nsp/alp 阈值，也不接受提示词复述。
-    trimmed_s = max(0.0, original_s - audio.size / _SAMPLE_RATE)
-    if (not kept and _RAW_RESCUE_ENABLED and vad_detected is True
-            and original_s <= _RAW_RESCUE_MAX_AUDIO_S
-            and trimmed_s >= _RAW_RESCUE_MIN_TRIMMED_S):
-        logger.info(
-            f"ASR(whisper) 原音频复核: trimmed={trimmed_s:.1f}s "
-            f"speech={speech_s:.1f}s"
-        )
-        raw_kept, raw_info = _decode_once(
-            model, original_audio, hotwords=hotwords,
-            initial_prompt=initial_prompt, vad_detected=False,
-        )
-        if raw_kept:
-            kept, info = raw_kept, raw_info
+        # 首轮全被拦截时，VAD 裁掉的原始头尾可能正好包含短句的关键字。
+        # 例如真人「打开微信」在裁剪音频上变成订阅频道幻觉，原音频却能正确识别。
+        # 只补做一次原音频解码，不降低 nsp/alp 阈值，也不接受提示词复述。
+        trimmed_s = max(0.0, original_s - audio.size / _SAMPLE_RATE)
+        if (not kept and _RAW_RESCUE_ENABLED and vad_detected is True
+                and original_s <= _RAW_RESCUE_MAX_AUDIO_S
+                and trimmed_s >= _RAW_RESCUE_MIN_TRIMMED_S):
+            logger.info(
+                f"ASR(whisper) 原音频复核: trimmed={trimmed_s:.1f}s "
+                f"speech={speech_s:.1f}s"
+            )
+            raw_kept, raw_info = _decode_once(
+                model, original_audio, hotwords=hotwords,
+                initial_prompt=initial_prompt, vad_detected=False,
+            )
+            if raw_kept:
+                kept, info = raw_kept, raw_info
 
     if not kept:
         return _empty_result("all_segments_rejected", stats, speech_s)

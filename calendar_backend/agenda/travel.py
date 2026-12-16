@@ -41,14 +41,14 @@ STATION_MAP: Dict[str, tuple] = {
     "福州": ("福州", "FZS"),
     "南昌": ("南昌西", "NXG"),
     # 具体车站（精确匹配优先）
-    "南京站": ("南京", "NJN"),
+    "南京站": ("南京", "NJH"),
     "南京南站": ("南京南", "NKH"),
     "北京西站": ("北京西", "BXP"),
     "北京站": ("北京", "BJP"),
     "上海站": ("上海", "SHH"),
     "广州站": ("广州", "GZQ"),
     "杭州站": ("杭州", "HZH"),
-    "苏州站": ("苏州", "SUH"),
+    "苏州站": ("苏州", "SZH"),
 }
 CITY_NAMES = list(STATION_MAP.keys())
 
@@ -67,10 +67,20 @@ def detect_trips(events: List[Dict[str, Any]], home_city: str) -> Dict[str, List
     一个事件只归一个城市（命中即 break），避免重复。
     """
     trips: Dict[str, List[Dict[str, Any]]] = {}
+    cities = CITY_NAMES
+    try:
+        from crud import get_cities
+        cities = [c.get("name") for c in get_cities("train") if c.get("name")]
+        # 保留内置 key 中的具体站名匹配能力，同时加入全国城市。
+        cities = list(dict.fromkeys(cities + CITY_NAMES))
+    except Exception:
+        pass
+    # 长名称优先，避免“武汉”抢先匹配“武汉东”等具体地点。
+    cities = sorted(cities, key=len, reverse=True)
     for e in events:
         text = f"{e.get('title', '')} {e.get('description', '')} {e.get('category', '')}"
-        for city in CITY_NAMES:
-            if city == home_city:
+        for city in cities:
+            if not city or city == home_city or city.endswith("站"):
                 continue
             if city in text:
                 trips.setdefault(city, []).append(e)
@@ -95,29 +105,77 @@ def leftticket_url(from_name: str, from_code: str,
             f"&fs={fs}&ts={ts}&date={date}&flag=N,N,Y")
 
 
-def _station_of(city: str) -> tuple:
-    """返回 (站名, 电报码)；优先内置默认站，其次查 DB，未知城市返回占位。"""
-    # 1) 内置默认（STATION_MAP 中的主要站，保证向后兼容）
-    if city in STATION_MAP:
-        return STATION_MAP[city]
+def _resolve_station_data(name: str) -> Dict[str, Any]:
+    """统一解析城市/具体车站/电报码；主要城市保留内置枢纽默认站。"""
+    from crud import get_station_by_code, resolve_station_query, _station_city
 
-    # 2) 查数据库（覆盖更多城市 + 具体站名）
+    raw = str(name or "").strip()
+    if len(raw) == 3 and raw.isascii() and raw.isalpha():
+        from crud import _STATION_CODE_ALIASES
+        code = _STATION_CODE_ALIASES.get(raw.upper(), raw.upper())
+        row = get_station_by_code(code)
+        if row and row.get("station_type") != "train":
+            row = None
+        if row:
+            row = dict(row)
+            row["city"] = _station_city(row)
+            return {"status": "station", "query": raw, "selected": row, "candidates": [row]}
+
+    result = resolve_station_query(name, station_type="train")
+    if result.get("status") == "city":
+        city = (result.get("selected") or {}).get("city") or name
+        mapped = STATION_MAP.get(name) or STATION_MAP.get(city)
+        if mapped and mapped[1]:
+            selected = dict(result.get("selected") or {})
+            selected.update({"station_name": mapped[0], "station_code": mapped[1], "city": city})
+            result["selected"] = selected
+        return result
+    if result.get("status") == "not_found" and name in STATION_MAP:
+        sname, code = STATION_MAP[name]
+        return {
+            "status": "station", "query": name,
+            "selected": {"station_name": sname, "station_code": code, "city": name},
+            "candidates": [],
+        }
+    return result
+
+
+def _station_of(city: str) -> tuple:
+    """返回 (站名, 电报码)；城市用默认枢纽，具体站名不会被城市覆盖。"""
     try:
-        from crud import get_station_by_name, get_stations_by_city
-        # 精确匹配站名（含 "XX站" 后缀）
-        for n in (city, city + "站", city + "南站", city + "北站"):
-            row = get_station_by_name(n)
-            if row and row.get("station_code"):
-                return (row["station_name"], row["station_code"])
-        # 按城市取优先级最高的火车站
-        rows = get_stations_by_city(city, station_type="train")
-        if rows:
-            r = rows[0]
-            return (r["station_name"], r["station_code"])
+        result = _resolve_station_data(city)
+        selected = result.get("selected") or {}
+        if selected.get("station_code"):
+            return (selected.get("station_name") or city, selected["station_code"])
     except Exception:
         pass
-
+    if city in STATION_MAP:
+        return STATION_MAP[city]
     return (f"{city}（请在 12306 选择车站）", "")
+
+
+def _city_link_station(city: str) -> tuple:
+    """城市级“订票计划”展示/跳转用车站。
+
+    与 _station_of 的数据查询语义不同：12306 对大城市按城市聚合，查询用默认
+    枢纽码也能返回全城车次；但订票计划是给用户看的搜索条件，若把“北京”写成
+    “北京南 VNP”，用户点进去会发现出发/到达站被悄悄换掉。因此优先选站名正好
+    等于城市名的主站（北京→北京 BJP）；若该城市没有同名车站，则如实使用默认
+    枢纽的真实站名，保证名称与电报码一致。
+    """
+    try:
+        result = _resolve_station_data(city)
+        if result.get("status") == "city":
+            selected = result.get("selected") or {}
+            city_name = selected.get("city") or city
+            for row in result.get("candidates") or []:
+                if row.get("station_code") and (row.get("station_name") or "") == city_name:
+                    return (city_name, row["station_code"])
+            if selected.get("station_code"):
+                return (selected.get("station_name") or city, selected["station_code"])
+    except Exception:
+        pass
+    return _station_of(city)
 
 
 # ── Day5 §12.2：站 → 城 反查（供手动 trip 推算出发城，喂天气）──────────────
@@ -167,49 +225,28 @@ def resolve_station(name: str) -> Tuple[str, str, str]:
     if not name:
         return ("", "", "")
 
-    # 1. 精确 key 匹配（城市名 或 带"站"后缀的具体站名）
-    if name in STATION_MAP:
-        sta, code = STATION_MAP[name]
-        # key 以"站"结尾 → 具体站名，推导城市名
-        #   例："北京西站"→"北京"、"南京南站"→"南京"、"上海站"→"上海"
-        if name.endswith("站"):
-            base = name[:-1]  # 去"站"
-            # 去方位后缀（南/北/东/西）
-            for d in ("南", "北", "东", "西"):
-                if base.endswith(d) and len(base) > len(d):
-                    city = base[:-len(d)]
-                    break
-            else:
-                city = base
-        else:
-            city = name
-        return (sta, city, code)
-
-    # 2. name 匹配 STATION_MAP 的 value（站名出现在 value 中）
-    for city_key, (sta, code) in STATION_MAP.items():
-        if sta == name:
-            city = city_key if not city_key.endswith("站") else city_key[:-1]
-            return (name, city, code)
-
-    # 3. DB 兜底（_station_of 覆盖 STATION_MAP 之外的站）
-    sta, code = _station_of(name)
+    result = _resolve_station_data(name)
+    selected = result.get("selected") or {}
+    code = selected.get("station_code") or ""
     if code:
-        city = station_to_city(sta) or name
+        sta = selected.get("station_name") or name
+        city = selected.get("city") or station_to_city(sta) or name
         return (sta, city, code)
 
-    # 4. 完全未知
+    # 歧义/未知保留原文，由查票入口返回候选或明确错误，不猜测。
     return (name, name, "")
 
 
 # ── Day5 §12.4：路线枚举（直达 + 中转）──────────────────────────────────
 def enumerate_routes(from_city: str, to_city: str, date: str,
-                     source=None) -> List[Dict[str, Any]]:
+                     source=None, from_station: str = "", to_station: str = "") -> List[Dict[str, Any]]:
     """
     枚举 from_city → to_city 在指定日期的路线（直达 + 中转）。
 
     参数：
-        from_city : 出发城市名
+        from_city : 出发城市名（天气/归类）
         to_city   : 目的城市名
+        from_station / to_station : 可选的具体站名，查票时优先于城市默认站
         date      : 出发日期 "YYYY-MM-DD"
         source    : TrainQuerySource（预留，当前未使用）
 
@@ -229,8 +266,8 @@ def enumerate_routes(from_city: str, to_city: str, date: str,
           ...
         ]
     """
-    from_station, from_code = _station_of(from_city)
-    to_station, to_code = _station_of(to_city)
+    from_station, from_code = _station_of(from_station or from_city)
+    to_station, to_code = _station_of(to_station or to_city)
 
     routes: List[Dict[str, Any]] = []
 
@@ -238,8 +275,8 @@ def enumerate_routes(from_city: str, to_city: str, date: str,
     try:
         from agenda.train_query import query_trains
         result = query_trains(
-            from_station=from_city,
-            to_station=to_city,
+            from_station=from_code or from_station or from_city,
+            to_station=to_code or to_station or to_city,
             start_date=date,
             end_date=date,
         )
@@ -278,7 +315,7 @@ def enumerate_routes(from_city: str, to_city: str, date: str,
                 continue
             try:
                 from agenda.train_query import query_trains as qt
-                leg1 = qt(from_station=from_city, to_station=hub,
+                leg1 = qt(from_station=from_code or from_station or from_city, to_station=hub,
                           start_date=date, end_date=date)
                 leg1_trains: List[Dict[str, Any]] = []
                 for day in leg1.get("days", []):
@@ -295,7 +332,7 @@ def enumerate_routes(from_city: str, to_city: str, date: str,
                 if not leg1_trains:
                     continue
 
-                leg2 = qt(from_station=hub, to_station=to_city,
+                leg2 = qt(from_station=hub, to_station=to_code or to_station or to_city,
                           start_date=date, end_date=date)
                 leg2_trains: List[Dict[str, Any]] = []
                 for day in leg2.get("days", []):
@@ -359,14 +396,14 @@ def enumerate_routes(from_city: str, to_city: str, date: str,
 
 def build_booking_plan(events: List[Dict[str, Any]], home_city: str,
                        *, transit_buffer: int = TRANSIT_BUFFER_MIN) -> Dict[str, Any]:
-    home_station = _station_of(home_city)
+    home_station = _city_link_station(home_city)
     trips = detect_trips(events, home_city)
 
     plan: List[Dict[str, Any]] = []
     for city, evs in trips.items():
         evs_sorted = sorted(evs, key=lambda e: (e["event_date"], e["event_time"]))
         first, last = evs_sorted[0], evs_sorted[-1]
-        dest_station = _station_of(city)
+        dest_station = _city_link_station(city)
 
         # 去程：必须在 first 事件前 buffer 分钟抵达目的站
         arrive_by = _dt(first["event_date"], first["event_time"]) - timedelta(minutes=transit_buffer)

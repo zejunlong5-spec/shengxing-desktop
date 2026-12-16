@@ -64,18 +64,18 @@ def count_sessions() -> int:
 
 
 def list_sessions() -> List[Dict[str, Any]]:
-    """全部会话，按最近消息倒序（无消息的按更新时间倒序）。"""
-    try:
-        with get_db() as conn:
-            rows = conn.execute(
-                """SELECT id, title, created_at, updated_at, last_message_at
-                   FROM chat_sessions
-                   ORDER BY last_message_at DESC NULLS LAST, updated_at DESC"""
-            ).fetchall()
-            return [dict(r) for r in rows]
-    except Exception as e:
-        logger.warning(f"chat_store list_sessions 失败: {e}")
-        return []
+    """全部会话，按最近消息倒序（无消息的按更新时间倒序）。
+
+    存储异常必须向上抛出：空列表会让前端误认为所有会话已被删除，
+    并可能清空当前可见历史。路由将其转换为明确的错误响应。
+    """
+    with get_db() as conn:
+        rows = conn.execute(
+            """SELECT id, title, created_at, updated_at, last_message_at
+               FROM chat_sessions
+               ORDER BY last_message_at DESC NULLS LAST, updated_at DESC"""
+        ).fetchall()
+        return [dict(r) for r in rows]
 
 
 def get_session(session_id: str) -> Optional[Dict[str, Any]]:
@@ -112,21 +112,20 @@ def _trim_old_sessions(conn) -> None:
 
 
 def create_session(session_id: Optional[str] = None, title: Optional[str] = None) -> str:
-    """新建会话，返回 id。session_id 不传则生成。超上限先删最旧。"""
+    """新建会话，返回 id。session_id 不传则生成。超上限先删最旧。
+
+    失败必须上抛；返回一个未落库的 SID 会让调用方误以为创建成功。
+    """
     sid = session_id or _gen_id()
-    try:
-        with get_db() as conn:
-            _trim_old_sessions(conn)
-            now = _now()
-            conn.execute(
-                "INSERT OR IGNORE INTO chat_sessions (id, title, created_at, updated_at) "
-                "VALUES (?, ?, ?, ?)",
-                (sid, (title or "新对话")[:TITLE_MAX] or "新对话", now, now),
-            )
-        return sid
-    except Exception as e:
-        logger.warning(f"create_session 失败: {e}")
-        return sid
+    with get_db() as conn:
+        _trim_old_sessions(conn)
+        now = _now()
+        conn.execute(
+            "INSERT OR IGNORE INTO chat_sessions (id, title, created_at, updated_at) "
+            "VALUES (?, ?, ?, ?)",
+            (sid, (title or "新对话")[:TITLE_MAX] or "新对话", now, now),
+        )
+    return sid
 
 
 def ensure_session(session_id: str, title_hint: Optional[str] = None) -> None:
@@ -139,14 +138,12 @@ def ensure_session(session_id: str, title_hint: Optional[str] = None) -> None:
 def delete_session(session_id: str) -> bool:
     if not session_id:
         return False
-    try:
-        with get_db() as conn:
-            conn.execute("DELETE FROM chat_messages WHERE session_id = ?", (session_id,))
-            cur = conn.execute("DELETE FROM chat_sessions WHERE id = ?", (session_id,))
-            return cur.rowcount > 0
-    except Exception as e:
-        logger.warning(f"delete_session 失败: {e}")
-        return False
+    # 数据库异常必须上抛：路由不能把“未删除”返回成成功，
+    # 否则前端会移除仍存在的会话和本地可见历史。
+    with get_db() as conn:
+        conn.execute("DELETE FROM chat_messages WHERE session_id = ?", (session_id,))
+        cur = conn.execute("DELETE FROM chat_sessions WHERE id = ?", (session_id,))
+        return cur.rowcount > 0
 
 
 def rename_session(session_id: str, title: str) -> bool:
@@ -252,27 +249,31 @@ def get_messages(session_id: str) -> List[Dict[str, Any]]:
     """
     if not session_id:
         return []
-    try:
-        with get_db() as conn:
-            rows = conn.execute(
-                "SELECT id, session_id, role, content, meta, created_at "
-                "FROM chat_messages WHERE session_id = ? ORDER BY id ASC",
-                (session_id,),
-            ).fetchall()
-            out: List[Dict[str, Any]] = []
-            for r in rows:
-                if r["role"] not in ("user", "assistant"):
+    # 存储异常不能伪装成“空历史”，否则前端会清空仍可见的消息。
+    with get_db() as conn:
+        rows = conn.execute(
+            "SELECT id, session_id, role, content, meta, created_at "
+            "FROM chat_messages WHERE session_id = ? ORDER BY id ASC",
+            (session_id,),
+        ).fetchall()
+        out: List[Dict[str, Any]] = []
+        for r in rows:
+            if r["role"] not in ("user", "assistant"):
+                continue
+            if r["role"] == "assistant":
+                if not (r["content"] or "").strip():
                     continue
-                if r["role"] == "assistant" and not (r["content"] or "").strip():
+                # 带 tool_calls 的是模型上下文里的中间消息，不是给用户的最终答复。
+                # 即使模型把控制 chunk 误写进 content，也不能作为独立气泡展示；
+                # 原始行和 meta 仍保留，load_history 可继续用于多轮工具上下文。
+                meta = _parse_meta(r["meta"])
+                if meta.get("tool_calls"):
                     continue
-                d = {"id": r["id"], "role": r["role"], "text": r["content"],
-                     "created_at": r["created_at"]}
-                d.update(_parse_meta(r["meta"]))
-                out.append(d)
-            return out
-    except Exception as e:
-        logger.warning(f"get_messages 失败: {e}")
-        return []
+            d = {"id": r["id"], "role": r["role"], "text": r["content"],
+                 "created_at": r["created_at"]}
+            d.update(_parse_meta(r["meta"]))
+            out.append(d)
+        return out
 
 
 def load_history(session_id: str, limit: int = 40) -> List[Dict[str, Any]]:

@@ -50,6 +50,21 @@ def test_get_db_rolls_back_on_error():
     assert n == 0, "异常后数据未回滚"
 
 
+def test_memory_crud_scope_and_forget():
+    from agent.memory import remember, recall, list_memory, forget, format_for_prompt
+    assert remember("preference", "验收座位", "靠窗") is True
+    assert remember("route", "验收座位", "不应误删其他分类") is True
+    assert recall(category="preference", key="验收座位")[0]["value"] == "靠窗"
+    assert "验收座位：靠窗" in format_for_prompt()
+
+    assert forget("preference", "验收座位") == 1
+    assert recall(category="preference", key="验收座位") == []
+    assert recall(category="route", key="验收座位")[0]["value"] == "不应误删其他分类"
+    assert forget("preference", "验收座位") == 0
+    assert forget("route", "验收座位") == 1
+    assert list_memory() == []
+
+
 def test_foreign_key_cascade_deletes_messages():
     """PRAGMA foreign_keys=ON 必须每连接生效：删会话级联删消息。"""
     with get_db() as conn:

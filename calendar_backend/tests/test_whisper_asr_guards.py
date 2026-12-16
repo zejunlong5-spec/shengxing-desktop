@@ -99,6 +99,21 @@ def test_is_hallucination_thresholds():
     assert wa._is_hallucination("", no_speech_prob=0.0, avg_logprob=-0.1) is True
 
 
+def test_media_cta_hallucination_requires_context_evidence():
+    cta = "请不吝点赞、订阅、转发、打赏支持明镜与点点栏目。"
+    # 2026-12-13 真实 UAT 录音：nsp=0.4858、alp=-0.3472，旧规则漏放。
+    assert wa._is_hallucination(cta, no_speech_prob=0.4858, avg_logprob=-0.3472) is True
+    # 模型自信时不凭文本内容误杀，真实用户可能合法说出这段话。
+    assert wa._is_hallucination(cta, no_speech_prob=0.1, avg_logprob=-0.3) is False
+    # 正常的单点或双点媒体操作，尤其带明确指令词时，不加入黑名单。
+    assert wa._is_hallucination("提醒我给主播打赏", no_speech_prob=0.48, avg_logprob=-0.3) is False
+    assert wa._is_hallucination("提醒我点赞并转发", no_speech_prob=0.48, avg_logprob=-0.3) is False
+    assert wa._is_hallucination("帮我订阅这个频道", no_speech_prob=0.48, avg_logprob=-0.3) is False
+    # 缺少媒体标记时，至少三个不同动作才拒绝。
+    assert wa._is_hallucination("点赞订阅转发", no_speech_prob=0.48, avg_logprob=-0.3) is True
+    assert wa._is_hallucination("点赞订阅", no_speech_prob=0.48, avg_logprob=-0.3) is False
+
+
 def test_long_no_speech_returns_empty_without_model(monkeypatch, fake_vad):
     audio = _tone(3.0, amplitude=0.001)
     fake_vad(timestamps=[])
@@ -144,6 +159,101 @@ def test_clear_speech_kept_and_confidence_from_kept(monkeypatch, fake_vad):
     # 限制噪声死循环：单温度；2s 音频的动态上限为 2*10+12=32
     assert model.calls[0]["temperature"] == 0.0
     assert model.calls[0]["max_new_tokens"] == 32
+
+
+def test_wake_word_repetition_rejected_even_with_high_confidence(monkeypatch, fake_vad):
+    audio = _tone(5.5)
+    fake_vad(timestamps=[{"start": 0, "end": len(audio)}])
+    model = _FakeModel([
+        _Seg("小范﹑小范﹑小范﹑小范﹑小范﹑小范", nsp=0.05, alp=-0.2),
+    ])
+    monkeypatch.setattr(wa, "_get_model", lambda: model)
+
+    result = wa.recognize_audio(_wav_bytes(audio))
+
+    assert result.text == ""
+    assert result.confidence == 0.0
+
+
+def test_default_hotwords_do_not_seed_full_executable_commands():
+    # 完整动作短语会在模糊音频中被循环解码；实体词仍保留 QQ/录屏识别偏置。
+    assert "QQ" in wa._DEFAULT_HOTWORDS
+    assert "录屏" in wa._DEFAULT_HOTWORDS
+    assert "打开QQ" not in wa._DEFAULT_HOTWORDS
+    assert "打开微信" not in wa._DEFAULT_HOTWORDS
+    assert "开始录屏" not in wa._DEFAULT_HOTWORDS
+    assert "停止录屏" not in wa._DEFAULT_HOTWORDS
+
+
+def test_repeated_short_clauses_and_normal_command_boundary():
+    assert wa._is_repeated_wake_or_short("没机会哦，没机会哦。")
+    assert wa._is_repeated_wake_or_short("小伴，小伴，小伴")
+    assert not wa._is_repeated_wake_or_short("小伴帮我查明天武汉到北京的高铁")
+    assert not wa._is_repeated_wake_or_short("提醒我明天开会，顺便查一下天气")
+    assert not wa._is_repeated_wake_or_short("是的，是的")
+
+
+def test_degenerate_repetition_rejected_as_hallucination():
+    # 2026-12-16 真实弱音频：高置信度病态重复，原防线未拦截，被解析成超长日程标题。
+    assert wa._is_degenerate_repetition(
+        "本来就是 " * 30
+    )
+    assert wa._is_degenerate_repetition("早上 " * 25)
+    assert wa._is_degenerate_repetition("日程、提醒 " * 15)
+    assert wa._is_hallucination(
+        "本来就是 本来就是 本来就是 本来就是 本来就是 本来就是 本来就是 本来就是",
+        no_speech_prob=0.1, avg_logprob=-0.2,
+    )
+    # 正常长句/叠词不能误伤。
+    assert not wa._is_degenerate_repetition("明天下午三点提醒我开会，然后查一下后天去北京的火车")
+    assert not wa._is_degenerate_repetition("谢谢，好的好的，一点点慢慢说就行")
+    assert not wa._is_repeated_wake_or_short("明天下午三点提醒我开会，然后查一下后天去北京的火车")
+
+
+def test_asr_service_final_outlet_covers_non_whisper_backends(monkeypatch):
+    import asr_service
+    from cloud_asr import AsrResult
+
+    monkeypatch.setattr(asr_service, "_PRIMARY", lambda _bytes: AsrResult(
+        text="小范﹑小范﹑小范", confidence=0.81, raw_text="小范﹑小范﹑小范"))
+    result = asr_service.recognize_audio(b"fake")
+    assert result.text == ""
+    assert result.confidence == 0.0
+
+    monkeypatch.setattr(asr_service, "_PRIMARY", lambda _bytes: AsrResult(
+        text="今天有什么安排", confidence=0.9, raw_text="今天有什么安排"))
+    assert asr_service.recognize_audio(b"fake").text == "今天有什么安排"
+
+
+def test_cloud_asr_routing_success_failure_and_empty(monkeypatch):
+    import asr_service
+    from cloud_asr import AsrResult
+
+    calls = []
+
+    def local(_bytes):
+        calls.append("local")
+        return AsrResult(text="本地结果", confidence=0.6, raw_text="本地结果")
+
+    monkeypatch.setattr(asr_service, "_PRIMARY", local)
+    monkeypatch.setattr(asr_service, "_FALLBACK", None)
+
+    monkeypatch.setattr(asr_service, "_CLOUD", lambda _b: AsrResult(
+        text="帮我打开文件资源管理器", confidence=0.9, raw_text=""))
+    assert asr_service.recognize_audio(b"x").text == "帮我打开文件资源管理器"
+    assert calls == []
+
+    def broken(_b):
+        raise RuntimeError("network down")
+
+    monkeypatch.setattr(asr_service, "_CLOUD", broken)
+    assert asr_service.recognize_audio(b"x").text == "本地结果"
+    assert calls == ["local"]
+
+    monkeypatch.setattr(asr_service, "_CLOUD", lambda _b: AsrResult(
+        text="", confidence=0.0, raw_text=""))
+    assert asr_service.recognize_audio(b"x").text == "本地结果"
+    assert calls == ["local", "local"]
 
 
 def test_dynamic_decode_token_limit():

@@ -20,7 +20,7 @@
             <div class="header-controls">
               <div class="live-state" :class="{ error: Boolean(error), loading }">
                 <span class="live-dot"></span>
-                <span>{{ loading && !hasLoaded ? '首次同步中' : error ? '连接异常' : loading ? '正在刷新' : '数据实时有效' }}</span>
+                <span>{{ loading && !hasLoaded ? '首次同步中' : error ? '连接异常' : loading ? '正在刷新' : '已获取本机数据' }}</span>
               </div>
               <div class="update-time">
                 <span>数据时间</span>
@@ -91,10 +91,10 @@
                 <header class="panel-header">
                   <div>
                     <span class="panel-kicker">趋势监测</span>
-                    <h3>近 7 天语音请求</h3>
+                    <h3>近 7 天成功记录的语音请求</h3>
                   </div>
                   <div class="panel-stats">
-                    <span>区间总量 <strong>{{ formatInteger(trend.total) }}</strong> 次</span>
+                    <span>成功记录总量 <strong>{{ formatInteger(trend.total) }}</strong> 次</span>
                     <span>单日峰值 <strong>{{ formatInteger(trend.max) }}</strong> 次</span>
                   </div>
                 </header>
@@ -225,7 +225,7 @@
                       <i :class="stats.system.asr_configured ? 'online' : 'offline'"></i>
                       {{ asrBackendLabel(stats.system.asr_backend) }}
                     </strong>
-                    <small>{{ stats.system.asr_configured ? '识别能力已就绪' : '未检测到可用配置' }}</small>
+                    <small>{{ stats.system.asr_configured ? '检测到模型/配置，未做麦克风探活' : '未检测到可用模型或配置' }}</small>
                   </div>
                   <div class="system-item">
                     <span>大模型解析</span>
@@ -233,12 +233,12 @@
                       <i :class="stats.system.llm_configured ? 'online' : 'offline'"></i>
                       {{ stats.system.llm_configured ? '已配置' : '未配置' }}
                     </strong>
-                    <small>{{ stats.system.llm_configured ? 'LLM 主路径可用' : '可使用规则路径兜底' }}</small>
+                    <small>{{ stats.system.llm_configured ? '仅检测到凭据，未验证实际调用' : '未检测到凭据，可尝试规则路径' }}</small>
                   </div>
                   <div class="system-item">
                     <span>本地数据库</span>
                     <strong>{{ formatDatabaseSize(stats.system.db_size_kb) }}</strong>
-                    <small>{{ formatInteger(stats.system.stations) }} 条车站数据</small>
+                    <small>{{ formatInteger(stats.system.stations) }} 条车站/机场基础节点</small>
                   </div>
                 </div>
               </article>
@@ -246,7 +246,7 @@
           </main>
 
           <footer class="stats-footer">
-            <span>数据来源：本机 <code>/api/stats/overview</code>，所有指标均来自真实统计</span>
+            <span>本机已记录样本；成功率/耗时/趋势非 ASR 准确率或端到端任务成功率 · <code>/api/stats/overview</code></span>
             <span class="footer-shortcut"><kbd>Esc</kbd> 退出全屏</span>
           </footer>
         </div>
@@ -321,7 +321,7 @@ const kpis = computed(() => [
     label: '总日程',
     value: formatInteger(stats.value.events.total),
     unit: '项',
-    note: `本周 ${formatInteger(stats.value.events.this_week)} · 本月 ${formatInteger(stats.value.events.this_month)}`,
+    note: `本周一以来 ${formatInteger(stats.value.events.this_week)}（未排除更远日期）· 本月 ${formatInteger(stats.value.events.this_month)}`,
   },
   {
     label: '今日日程',
@@ -336,16 +336,16 @@ const kpis = computed(() => [
     note: `成功 ${formatInteger(stats.value.voice.success)} 次`,
   },
   {
-    label: '识别成功率',
+    label: '请求处理成功率',
     value: formatPercent(stats.value.voice.success_rate),
     unit: '',
-    note: `平均置信度 ${formatConfidence(stats.value.voice.avg_confidence)}`,
+    note: `已记录请求口径，非 ASR 汉字准确率；成功记录平均置信度 ${formatConfidence(stats.value.voice.avg_confidence)}`,
   },
   {
-    label: '平均耗时',
+    label: '成功请求平均耗时',
     value: formatLatency(stats.value.voice.avg_latency_ms),
     unit: '',
-    note: '成功语音请求的平均处理耗时',
+    note: '仅统计 success=1 的已记录请求，非全部聊天或端到端任务耗时',
   },
   {
     label: '车站数据',

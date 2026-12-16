@@ -9,22 +9,62 @@ files:
   - dist/**/*
   - electron/**/*
   - "!**/node_modules/*/{test,__tests__,tests,powered-test,example,examples}/**"
+  - "!electron/**/*.test.cjs"
   - "!**/*.{iml,o,hprof,orig,pyc,pyo,rbc,swp,csproj,sln,xproj}"
 extraMetadata:
   main: electron/main.cjs
 asar: true
+afterPack: "E:/OneDrive/文档/Trae-CN/default/.trae/skills/shengxing-build-verify/scripts/verify-after-pack.cjs"
+asarUnpack:
+  - "**/*.node"
 # 把后端 calendar_backend 拷到 resources/calendar_backend，打包版才能找到 python 解释器与后端代码
 extraResources:
+  # koffi 原生模块显式放到它运行时搜索的 resources/koffi/win32_x64/，
+  # 避免 electron-builder 漏收 @koromix 可选平台包导致菜单外部点击监视失效。
+  - from: node_modules/@koromix/koffi-win32-x64/win32_x64/koffi.node
+    to: koffi/win32_x64/koffi.node
   # watchdog 必须是真实文件：它由 ELECTRON_RUN_AS_NODE 独立进程执行，不能放在 app.asar 内
   - from: electron/watchdog.cjs
     to: watchdog.cjs
+  - from: D:/timeplay/build/package-python-runtime
+    to: calendar_backend/python-runtime
+    filter:
+      - "**/*"
+      - "!**/__pycache__/**"
+      - "!**/*.pyc"
+      - "!**/pip/**"
+      - "!**/pip-*.dist-info/**"
+      - "!**/setuptools/**"
+      - "!**/setuptools-*.dist-info/**"
+      - "!**/tests/**"
+      - "!**/test/**"
+      - "!**/__pycache__/**"
   - from: ../calendar_backend
     to: calendar_backend
     filter:
       - "**/*"
       - "!**/.venv_broken_backup/**"
+      - "!**/.venv/**"
+      - "!**/training/**"
+      - "!**/tests/**"
+      - "!**/.pytest_cache/**"
       - "!**/__pycache__/**"
       - "!**/*.pyc"
+      - "!**/*.log"
+      - "!**/*.bak"
+      - "!**/saves/**"
+      - "!**/*.db"
+      - "!**/*.db-*"
+      - "!**/*.sqlite"
+      - "!**/*.sqlite3"
+      - "!**/*.sqlite-*"
+      - "!**/.env*"
+      - "!**/audio/**"
+      - "!**/test_audio/**"
+      - "!**/captures/**"
+      - "!**/models/faster-whisper-medium/**"
+      - "!**/models/**/*.zip"
+      - "!**/net_test.txt"
 win:
   target:
     - target: dir

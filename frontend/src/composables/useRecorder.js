@@ -1,5 +1,5 @@
 import { useCalendarStore } from '@/stores/calendar'
-import { recognizeVoice } from '@/api'
+import { recognizeVoice, recognizeAsr } from '@/api'
 import { ElMessage } from 'element-plus'
 import { getUserMediaWithPreferredMic } from '@/utils/micDevice'
 
@@ -70,6 +70,12 @@ export function useRecorder(options = {}) {
 
   // 外部回调：VAD 自动停止时，识别结果通过这里交给调用方（手动停止仍走 stopRecording 的 Promise）
   const _onResult = typeof options.onResult === 'function' ? options.onResult : null
+  // 主聊天只需要文本；日程页仍使用 recognizeVoice 的结构化 NLP 结果。
+  const _recognize = typeof options.recognize === 'function' ? options.recognize : recognizeVoice
+  const _recognizeEarly = typeof options.recognizeEarly === 'function' ? options.recognizeEarly : null
+  const _isEarlyStopText = typeof options.isEarlyStopText === 'function' ? options.isEarlyStopText : null
+  const _isFinishPhrase = typeof options.isFinishPhrase === 'function' ? options.isFinishPhrase : null
+  const _onFinishPhrase = typeof options.onFinishPhrase === 'function' ? options.onFinishPhrase : null
 
   let mediaRecorder = null
   let chunks = []
@@ -88,6 +94,11 @@ export function useRecorder(options = {}) {
   let _generation = 0         // 使被取消/被新一轮录音取代的旧异步回调失效
   let _starting = null        // getUserMedia 进行中的启动 Promise，防止重复点击抢麦
   let _stopping = false       // 已请求停止；onstop 可能尚未触发，重复点击仍返回 _completion
+  let _pcmProcessor = null
+  let _pcmSilentGain = null
+  let _pcmRing = []
+  let _partialTimer = null
+  let _partialInFlight = false
   const MAX_DURATION = 15_000 // 15 秒，与 Day1 voice_validator 60s 上限留余量
   const SPEECH_THRESHOLD = 18 // 判定开口说话的音量峰值（开口检测要灵敏，用瞬时峰值）
   const SILENCE_DURATION = 1500 // 静音持续多久自动停止（毫秒）
@@ -170,9 +181,84 @@ export function useRecorder(options = {}) {
   }
   function _stopVolumeMonitor() {
     if (_monitorRAF) { cancelAnimationFrame(_monitorRAF); _monitorRAF = null }
+    if (_partialTimer) { clearInterval(_partialTimer); _partialTimer = null }
+    try { _pcmProcessor?.disconnect() } catch {}
+    try { _pcmSilentGain?.disconnect() } catch {}
+    _pcmProcessor = null
+    _pcmSilentGain = null
+    _pcmRing = []
     if (_monitorCtx) {
       try { _monitorCtx.close() } catch {}
       _monitorCtx = null
+    }
+  }
+
+  function _startFinishPhraseMonitor(stream, generation) {
+    if (!_recognizeEarly || !_isFinishPhrase || !_monitorCtx) return
+    try {
+      const source = _monitorCtx.createMediaStreamSource(stream)
+      const processor = _monitorCtx.createScriptProcessor(4096, 1, 1)
+      const silent = _monitorCtx.createGain()
+      silent.gain.value = 0
+      const inputRate = _monitorCtx.sampleRate || 48000
+      const targetRate = 16000
+      _pcmProcessor = processor
+      _pcmSilentGain = silent
+      _pcmRing = []
+      processor.onaudioprocess = (event) => {
+        const input = event.inputBuffer.getChannelData(0)
+        const ratio = inputRate / targetRate
+        const length = Math.floor(input.length / ratio)
+        for (let i = 0; i < length; i++) {
+          const sample = Math.max(-1, Math.min(1, input[Math.floor(i * ratio)] || 0))
+          _pcmRing.push(sample < 0 ? sample * 32768 : sample * 32767)
+        }
+        const max = targetRate * 6
+        if (_pcmRing.length > max) _pcmRing.splice(0, _pcmRing.length - max)
+      }
+      // 零增益 sink 只驱动音频处理，不会把麦克风播放到扬声器。
+      source.connect(processor)
+      processor.connect(silent)
+      silent.connect(_monitorCtx.destination)
+
+      const buildWav = (samples) => {
+        const buffer = new ArrayBuffer(44 + samples.length * 2)
+        const view = new DataView(buffer)
+        const write = (offset, text) => {
+          for (let i = 0; i < text.length; i++) view.setUint8(offset + i, text.charCodeAt(i))
+        }
+        write(0, 'RIFF'); view.setUint32(4, 36 + samples.length * 2, true)
+        write(8, 'WAVE'); write(12, 'fmt '); view.setUint32(16, 16, true)
+        view.setUint16(20, 1, true); view.setUint16(22, 1, true)
+        view.setUint32(24, targetRate, true); view.setUint32(28, targetRate * 2, true)
+        view.setUint16(32, 2, true); view.setUint16(34, 16, true)
+        write(36, 'data'); view.setUint32(40, samples.length * 2, true)
+        samples.forEach((sample, index) => view.setInt16(44 + index * 2, sample, true))
+        return new Blob([buffer], { type: 'audio/wav' })
+      }
+
+      const poll = async () => {
+        if (_partialInFlight || _stopping || generation !== _generation) return
+        if (store.voiceState !== 'recording' || _pcmRing.length < targetRate) return
+        _partialInFlight = true
+        try {
+          const samples = _pcmRing.slice(-targetRate * 4)
+          const response = await _recognizeEarly(buildWav(samples))
+          const text = response?.data?.text || ''
+          if (generation !== _generation || _stopping || store.voiceState !== 'recording') return
+          if (_isFinishPhrase(text)) {
+            _onFinishPhrase?.(text)
+            _autoStop()
+          }
+        } catch {
+          // 本地结束短语只是加速通道；失败时仍由 VAD/15 秒上限和 Whisper 收尾。
+        } finally {
+          _partialInFlight = false
+        }
+      }
+      _partialTimer = setInterval(poll, 1000)
+    } catch {
+      // 不支持 ScriptProcessor 时保留原有 VAD 录音，不影响正常说话。
     }
   }
 
@@ -232,6 +318,7 @@ export function useRecorder(options = {}) {
       _silenceStart = null
       _manualStop = false
       _startVolumeMonitor(stream)
+      _startFinishPhraseMonitor(stream, generation)
       let recorder
       try {
         recorder = new MediaRecorder(stream, { mimeType: getSupportedMimeType() })
@@ -269,30 +356,52 @@ export function useRecorder(options = {}) {
         const manual = _manualStop
         const complete = _resolveCompletion
         const finish = (result) => {
-          _completion = null
-          _resolveCompletion = null
-          _stopping = false
+          // cancel 后可能已经开始新一轮；旧 onstop/ASR 只能结算自己的 Promise，
+          // 不能把新一轮的 _completion 清掉或解除其 stopping 状态。
+          if (generation === _generation) {
+            _completion = null
+            _resolveCompletion = null
+            _stopping = false
+          }
           complete?.(result)
           return result
         }
         ;(async () => {
           // 过滤过短录音（< 0.3 秒，与 Day1 voice_validator 一致）
           if (rawBlob.size < 1000) {
-            store.setVoiceState('idle')
+            if (generation === _generation) {
+              store.setVoiceState('idle')
+              if (!manual) _onResult?.(null)
+            }
             return finish(null)
           }
           // 静音检测：全程音量过低，多半是麦克风没采到声（被占用/系统静音/权限）
           if (_maxVolume < 8) {
-            ElMessage.warning('没检测到声音，请检查麦克风是否被占用或系统静音')
-            store.setVoiceState('idle')
+            if (generation === _generation) {
+              ElMessage.warning('没检测到声音，请检查麦克风是否被占用或系统静音')
+              store.setVoiceState('idle')
+              if (!manual) _onResult?.(null)
+            }
             return finish(null)
           }
 
-          store.setVoiceState('processing')
+          if (generation === _generation) store.setVoiceState('processing')
           try {
             // webm → WAV 转换（免 ffmpeg）
             const wavBlob = await convertToWav(rawBlob)
-            const res = await recognizeVoice(wavBlob)
+            if (_recognizeEarly && _isEarlyStopText && _isEarlyStopText()) {
+              try {
+                const early = await _recognizeEarly(wavBlob)
+                const earlyText = early?.data?.text || ''
+                if (generation === _generation && _isEarlyStopText(earlyText)) {
+                  const result = { text: earlyText, confidence: 0.8, early_stop: true }
+                  if (!manual && _onResult) _onResult(result)
+                  return finish(result)
+                }
+              } catch { /* 快速通道失败时继续完整识别，不能让录音状态悬空 */ }
+              if (generation !== _generation) return null
+            }
+            const res = await _recognize(wavBlob)
             const result = res.data
             if (generation !== _generation) return null
             // 自动停句只回调一次；按钮/手动停止由 stopRecording 的 Promise 消费。
@@ -303,6 +412,7 @@ export function useRecorder(options = {}) {
               console.error('语音识别失败', err)
               ElMessage.error('语音识别出错，请重试')
               store.setVoiceState('idle')
+              if (!manual) _onResult?.(null)
             }
             return finish(null)
           }
@@ -381,9 +491,13 @@ export function useRecorder(options = {}) {
     _generation += 1
     clearTimeout(maxDurationTimer)
     maxDurationTimer = null
+    // 立即结算正在等待的 stopRecording()，否则组件会一直停在 voiceBusy；
+    // 之后旧 ASR 的 finish() 仍持有自己的 resolve，但不会再操作全局状态。
+    const complete = _resolveCompletion
     _completion = null
     _resolveCompletion = null
     _stopping = false
+    complete?.(null)
     _vadState = 'stopped'
     _silenceStart = null
     _stopVolumeMonitor()

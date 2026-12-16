@@ -31,6 +31,7 @@ from routes.stats    import router as stats_router      # 参赛成果统计
 from routes.agent    import router as agent_router      # 智能助手（LLM agent）
 from routes.llm      import router as llm_router        # LLM 供应商状态/切换
 from routes.vision   import router as vision_router     # 屏幕读取（截图→视觉模型→朗读文本）
+from routes.news     import router as news_router       # 每日时事热点（联网搜索+摘要）
 from routes.sse      import broadcast, bind_loop
 from config import CORS_ORIGINS, REMINDER_SCAN_INTERVAL
 
@@ -49,6 +50,17 @@ def _refresh_stations_safe():
         time.sleep(_REFRESH_INTERVAL_HOURS * 3600)
 
 
+def _warmup_asr_safe():
+    """后台预加载 Whisper，避免用户第一句话承担数十秒的模型冷启动。"""
+    try:
+        from whisper_asr import _get_model
+        _get_model()
+        logger.info("ASR Whisper 预热完成")
+    except Exception as e:
+        # 预热失败不能阻止后端启动；真正识别时仍会按原逻辑重试/降级。
+        logger.warning(f"ASR Whisper 预热失败（不影响服务启动）: {e}")
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     # ── 启动 ────────────────────────────────────────────────────
@@ -56,6 +68,7 @@ async def lifespan(app: FastAPI):
     purge_expired()                         # 清理过期事件，避免死行累积
     # Day4：初始化车站表（幂等）—— 放后台线程，避免阻塞窗口启动
     threading.Thread(target=_refresh_stations_safe, name="stations-refresh", daemon=True).start()
+    threading.Thread(target=_warmup_asr_safe, name="asr-warmup", daemon=True).start()
     bind_loop(asyncio.get_running_loop())   # Day3：让后台线程能跨线程推 SSE
     set_broadcast(broadcast)                # Day1：注入广播，解除循环依赖
     start_reminder_loop(interval=REMINDER_SCAN_INTERVAL)   # Day3：select_due 版提醒轮询
@@ -89,6 +102,7 @@ app.include_router(stats_router)                      # 参赛成果统计
 app.include_router(agent_router)                      # 智能助手（LLM agent）
 app.include_router(llm_router)                        # LLM 供应商状态/切换
 app.include_router(vision_router)                     # 屏幕读取（截图→视觉模型→朗读文本）
+app.include_router(news_router)                       # 每日时事热点
 
 
 @app.get("/api/health")

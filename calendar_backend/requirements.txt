@@ -8,10 +8,11 @@ sse-starlette==2.1.3
 # 语音识别（默认本地离线，无需云服务）
 vosk==0.3.45
 pydub==0.25.1                  # 音频预校验/转码
+imageio-ffmpeg==0.8.2          # 自带 ffmpeg，WebM/Opus → PCM（无需用户另装系统 ffmpeg）
 faster-whisper==1.2.1         # 本地高精度 ASR（默认后端，ASR_BACKEND=whisper；模型放 models/faster-whisper-small）
 pywebrtc-audio==0.2.0         # WebRTC 音频前端处理（NS/AGC，AUDIO_PREPROCESS=1 开启）
 zhconv==1.4.3                 # whisper 输出繁体→简体归一化
-# 系统依赖（需单独安装）：ffmpeg
+# ffmpeg 已由 imageio-ffmpeg 提供；也可用 FFMPEG_BINARY 指定系统 ffmpeg。
 # 可选：阿里云在线识别，需额外执行
 #   pip install alibabacloud-nls-python-sdk aliyun-python-sdk-core
 # 并在 .env 中设置 ASR_BACKEND=aliyun 及对应密钥

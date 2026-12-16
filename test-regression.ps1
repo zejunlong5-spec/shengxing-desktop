@@ -11,6 +11,16 @@ param(
 )
 $ErrorActionPreference = 'Stop'
 
+# Windows PowerShell 5 can wrap ordinary native stderr output as
+# NativeCommandError. Expected stack traces must not stop the script before
+# the real process exit code is checked.
+function Invoke-NativeRegressionCommand {
+  param([scriptblock]$Command)
+  $previous = $ErrorActionPreference
+  $ErrorActionPreference = 'Continue'
+  try { & $Command } finally { $ErrorActionPreference = $previous }
+}
+
 $root = Split-Path -Parent $MyInvocation.MyCommand.Path
 $backend = Join-Path $root 'calendar_backend'
 $frontend = Join-Path $root 'frontend'
@@ -25,7 +35,7 @@ if (-not $FrontendOnly) {
   } else {
     Push-Location $backend
     try {
-      & $python -m pytest -q
+      Invoke-NativeRegressionCommand { & $python -m pytest -q }
       if ($LASTEXITCODE -ne 0) { $failed = $true }
     } finally {
       Pop-Location
@@ -48,10 +58,10 @@ if (-not $BackendOnly) {
   } else {
     Push-Location $frontend
     try {
-      & npm.cmd test
+      Invoke-NativeRegressionCommand { & npm.cmd test }
       if ($LASTEXITCODE -ne 0) { $failed = $true }
       Write-Host "`n=== Electron main-process node:test ===" -ForegroundColor Cyan
-      & npm.cmd run test:electron
+      Invoke-NativeRegressionCommand { & npm.cmd run test:electron }
       if ($LASTEXITCODE -ne 0) { $failed = $true }
     } finally {
       Pop-Location

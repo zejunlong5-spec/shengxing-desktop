@@ -155,27 +155,69 @@ def _get_partial_model():
     return _PARTIAL_MODEL
 
 
-def recognize_partial(audio_bytes: bytes) -> str:
-    """录音中途的部分识别（轻量、低延迟）：返回当前已识别文本，供前端检测结束短语。
+# 结束短语专用语法。小模型词典按中文单字建图，不能直接写整词（会被忽略）。
+# 除标准说法外，也收入本机真实出现过的误听，仅用于“停止录音”，最终命令仍由
+# 前端严格规则清洗，不会把这些近似词从正文中随意删除。
+_STOP_GRAMMAR = [
+    "我 说 完 了", "说 完 了", "我 讲 完 了", "讲 完 了",
+    "我 输 完 了", "我 吃 完 了", "不 吃 完 了",
+    "我 是 晚 了", "我 是 完 了", "我 是 晚 样", "我 是 说 了",
+    "我 说 话 呀", "我 说 完 了 呀", "我 输 完 了 呀", "我 好 了",
+    "就 这 些", "就 这 些 吧", "没 别 的 了", "没 有 别 的 了",
+    "好 了 就 这 样", "就 这 样 吧", "就 这 样", "可 以 了 就 这 些",
+    "[unk]",
+]
 
-    走本地 Vosk 小模型（离线、零成本、低延迟），不受 ASR_BACKEND / VOSK_MODEL_PATH 影响——
-    结束短语检测必须本地实时完成，不能等云端回包，也不能依赖可能崩溃的大模型。
-    输入为前端发来的 16kHz/16bit/单声道 WAV（_to_pcm 走内置 wave 模块直提，无需 ffmpeg）。
-    """
+
+def _run_partial_recognizer(model, pcm: bytes, grammar=None) -> dict:
     from vosk import KaldiRecognizer
 
+    rec = (
+        KaldiRecognizer(model, 16000, json.dumps(grammar, ensure_ascii=False))
+        if grammar is not None else KaldiRecognizer(model, 16000)
+    )
+    rec.SetWords(True)
+    chunk_size = 8000
+    for i in range(0, len(pcm), chunk_size):
+        rec.AcceptWaveform(pcm[i: i + chunk_size])
+    return json.loads(rec.Result() or "{}")
+
+
+def recognize_partial(audio_bytes: bytes, with_stop_grammar: bool = False):
+    """录音中途的部分识别。
+
+    默认返回普通文本字符串；with_stop_grammar=True 时返回：
+      {"text": 普通识别, "stop_text": 专用语法候选, "stop_confidence": 平均置信度}
+
+    普通 Vosk 自由识别会把「我说完了」听成「今天妻子说 / 我是晚了」，
+    所以结束短语另走限定语法；它只负责停录，不替代最终 Whisper 识别。
+    """
     model = _get_partial_model()
     pcm = _to_pcm(audio_bytes)
     pcm = webrtc_clean_pcm(pcm)
     pcm = _normalize_pcm(pcm)
     if not pcm:
-        return ""
+        return {"text": "", "stop_text": "", "stop_confidence": 0.0} if with_stop_grammar else ""
 
     with _PARTIAL_RECOG_LOCK:
-        rec = KaldiRecognizer(model, 16000)
-        chunk_size = 8000
-        for i in range(0, len(pcm), chunk_size):
-            rec.AcceptWaveform(pcm[i: i + chunk_size])
-        result = json.loads(rec.Result() or "{}")
+        result = _run_partial_recognizer(model, pcm)
+        stop_result = (
+            _run_partial_recognizer(model, pcm, _STOP_GRAMMAR)
+            if with_stop_grammar else {}
+        )
 
-    return "".join((result.get("text") or "").split())
+    text = "".join((result.get("text") or "").split())
+    if not with_stop_grammar:
+        return text
+
+    stop_text = "".join((stop_result.get("text") or "").split())
+    stop_words = stop_result.get("result") or []
+    stop_conf = (
+        sum(float(w.get("conf", 0.0) or 0.0) for w in stop_words) / len(stop_words)
+        if stop_words else 0.0
+    )
+    return {
+        "text": text,
+        "stop_text": stop_text,
+        "stop_confidence": round(stop_conf, 3),
+    }

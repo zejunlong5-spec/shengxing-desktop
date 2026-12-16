@@ -34,7 +34,7 @@ def _get_json(url: str) -> Optional[Any]:
     try:
         req = urllib.request.Request(url, headers={"User-Agent": _UA})
         with urllib.request.urlopen(req, timeout=_TIMEOUT) as r:
-            return json.loads(r.read().decode("utf-8", "ignore"))
+            return json.loads(r.read().decode("utf-8-sig", "ignore"))
     except Exception as e:
         logger.warning(f"map 请求失败 {url[:90]}: {e}")
         return None
@@ -116,11 +116,20 @@ def get_city(lat: float, lon: float) -> str:
 # ── 导航 / 看地图 deeplink（无需 key）──────────────────────────────
 def navigation_url(dest_lat: float, dest_lon: float, dest_name: str = "目的地",
                    from_lat: Optional[float] = None, from_lon: Optional[float] = None,
-                   coord: str = "wgs84") -> str:
+                   coord: str = "wgs84", mode: str = "car",
+                   from_name: str = "我的位置", from_coord: Optional[str] = None) -> str:
     to = f"{dest_lon},{dest_lat},{urllib.parse.quote(dest_name or '目的地')}"
-    url = f"https://uri.amap.com/navigation?to={to}&coordinate={coord}&callnative=1&src=voice-calendar"
+    travel_mode = {"driving": "car", "drive": "car", "步行": "walk",
+                   "walking": "walk", "公交": "bus", "transit": "bus",
+                   "骑行": "ride", "riding": "ride"}.get(mode, mode or "car")
+    if travel_mode not in ("car", "walk", "bus", "ride"):
+        travel_mode = "car"
+    url = (f"https://uri.amap.com/navigation?to={to}&mode={travel_mode}"
+           f"&coordinate={coord}&callnative=1&src=voice-calendar")
     if from_lat is not None and from_lon is not None:
-        url += f"&from={from_lon},{from_lat},我的位置"
+        url += f"&from={from_lon},{from_lat},{urllib.parse.quote(from_name or '我的位置')}"
+        if from_coord in ("gaode", "wgs84"):
+            url += f"&from_coordinate={from_coord}"
     return url
 
 

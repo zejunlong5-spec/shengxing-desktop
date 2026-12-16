@@ -17,18 +17,27 @@ import hover from '../assets/pet/hover.png'
 import dragging from '../assets/pet/dragging.png'
 import { watch } from 'vue'
 import { createPinia, setActivePinia } from 'pinia'
-import { useSettingsStore } from '../stores/settings'
+import { useSettingsStore, speechVolumeScale } from '../stores/settings'
 import { parseModeCommand, MODE_VOICE_REPLY } from '../utils/modeVoiceCommand'
+import { getUserMediaWithPreferredMic } from '../utils/micDevice'
 import { useWakeWord } from '../composables/useWakeWord'
 import { usePageReader } from '../composables/usePageReader'
 import { wgs84ToGcj02 } from '../utils/geo'
 import {
-  stripUrls, decodePct, stripMarkers, markersToSpeech,
+  stripUrls, decodePct, stripMarkers, markersToSpeech, humanReadableText,
   extractUrl, wantsToRead, splitSentences,
 } from '../utils/text'
 import { applyEventChanges } from '../utils/eventChanges'
-import { matchStopPhrase, stripTrailingStopPhrase } from './stopPhrases'
+import {
+  stripTrailingStopPhrase, updateStopConfirmation,
+  isWakeWordOnly, isRepeatedShortUtterance, isExitControlText,
+  isAffirmativeConfirmation, isNegativeConfirmation,
+} from './stopPhrases'
+import { createEnergyVad } from './energyVad'
+import { createPartialActivityGuard } from './partialActivity'
+import { createPetHoverReporter } from './pointerState'
 import { createBriefingScheduler, todayKey, isBriefingCommand } from './briefingScheduler'
+import { createNewsScheduler } from './newsScheduler'
 import { runComputerAction } from '../utils/computerAction'
 import { calendarDB } from '../db'
 
@@ -49,8 +58,9 @@ const ALL_ANIM = ['anim-breathe','anim-talk','anim-sway','anim-tilt','anim-nod',
   'anim-hover','anim-drag','anim-pulse','anim-think','anim-wave','anim-ring','anim-point','anim-droop']
 
 // 打包(file://)直连本地后端；dev 走 vite 代理
-const API = (typeof location !== 'undefined' && location.protocol === 'file:')
-  ? 'http://127.0.0.1:8000/api' : '/api'
+const API = String(import.meta.env.VITE_API_BASE || '').replace(/\/+$/, '')
+  || ((typeof location !== 'undefined' && location.protocol === 'file:')
+    ? 'http://127.0.0.1:8000/api' : '/api')
 
 // 各状态对应的 CSS 微动效（speaking 由真实音频能量驱动，不用固定正弦）
 const STATE_ANIM = {
@@ -74,7 +84,11 @@ const STATE_ANIM = {
 let avatar, curImg, bubbleEl, menuEl
 let wake = null            // 唤醒监听（放桌宠，常驻桌面不依赖主窗口）
 let currentState = 'idle'
-let bubbleTimer = null, blinkTimer = null
+let bubbleTimer = null, blinkTimer = null, bubbleWatchdogTimer = null
+let bubbleSeq = 0          // 每次显示气泡递增，供延迟隐藏判断是否已被新内容替换
+let activeBubbleToken = null  // 主窗口朗读代次；只有同一次朗读结束才能收起它
+let bubbleHovering = false
+const BUBBLE_IDLE_TTL_MS = 20000
 
 // 桌面语音流程状态
 let voiceBusy = false
@@ -88,13 +102,45 @@ let lastStopPhrase = null   // 本轮录音是否被「结束短语」提前终�
 // （whisper 置信度 = exp(avg_logprob)，干净音频通常 0.7+；调低可减少误触发反问）
 const ASR_CONFIRM_THRESHOLD = 0.5
 let audioCtx = null, energyActive = false
-let rafId = null, currentAudio = null
+let rafId = null, currentAudio = null, currentSpeechGain = null
+let resolveCurrentAudioEnd = null // cleanupMedia/取消时立即结束 playWithEnergy 的等待
 let briefingGen = 0   // 简报播报代次：取消后旧 Promise 的 finally 不得清掉新一轮语音状态
+let speechGen = 0     // 所有桌宠播报的统一代次：主窗口抢占后旧分句/预取/NVDA等待全部失效
+let speechRequestSeq = 0
+let currentSpeechRequest = 0
+const petSpeechRequests = new Set()
+let speechAbort = null
+
+function currentSpeechVolume(){
+  return speechVolumeScale(settings.speechVolume)
+}
+function applyCurrentSpeechVolume(){
+  const value = currentSpeechVolume()
+  // 接入 WebAudio 后只由 GainNode 衰减，避免 audio.volume 与增益重复相乘。
+  try { if(currentAudio) currentAudio.volume = currentSpeechGain ? 1 : value } catch(_) {}
+  try { if(currentSpeechGain?.gain) currentSpeechGain.gain.value = value } catch(_) {}
+}
+if (typeof window !== 'undefined') {
+  window.addEventListener('sx-speech-volume', applyCurrentSpeechVolume)
+}
 
 // 网页阅读器：与 AgentChat 同能力，桌宠语音触发也能读网页；播报走桌宠 TTS，气泡显示文本
 const pageReader = usePageReader({
-  speak: (text, _voice, onEnd) => { speakOut(text).then(() => { onEnd && onEnd() }).catch(() => { onEnd && onEnd() }) },
-  stop: () => { cancelRequested = true; if (currentAudio) { try { currentAudio.pause() } catch (_) {} currentAudio = null }; try { if (typeof window !== 'undefined' && window.speechSynthesis) window.speechSynthesis.cancel() } catch (_) {} },
+  speak: async (text, _voice, onEnd) => {
+    try {
+      const before = speechGen
+      await speakOut(text)
+      // speakOut 正常完成只递增一次；额外的代次推进来自抢占/新播报。
+      onEnd?.({ interrupted: speechGen > before + 1 })
+    } catch (_) {
+      onEnd?.({ interrupted: true, reason: 'error' })
+    }
+  },
+  stop: () => {
+    cancelRequested = true
+    try { window.dispatchEvent(new Event('sx-news-cancel')) } catch (_) {}
+    cleanupMedia()
+  },
   pushMsg: (_role, text) => { showBubble(stripMarkers(text), 0) }
 })
 
@@ -120,35 +166,43 @@ const briefingScheduler = createBriefingScheduler({
     if (briefingActive && briefingWasCancelled()) return true
     if (briefingActive) {
       // 自己已持有 voiceBusy（或外层 startVoiceFlow 持有），不能把自己判忙。
+      // 另一个主动任务持锁时仍必须让路。
+      if (proactiveSpeechOwner && proactiveSpeechOwner !== 'briefing') return true
       return Boolean(inRecording || navigating || pageReader.isActive())
     }
-    return Boolean(voiceBusy || inRecording || navigating || pageReader.isActive())
+    return Boolean(voiceBusy || inRecording || navigating || pageReader.isActive()
+      || (newsScheduler?.isRunning?.() && proactiveSpeechOwner === 'news'))
   },
   onReady: async () => {
     briefingActive = true
     briefingRunEpoch = briefingEpoch
     briefingRunFromVoice = briefingFromVoice
-    if (briefingRunFromVoice) return   // 语音指令路径由 startVoiceFlow 持锁
-    if (voiceBusy) {
+    if (briefingRunFromVoice) {
+      proactiveSpeechOwner = 'briefing'
+      return   // 语音指令路径由 startVoiceFlow 持锁
+    }
+    if (voiceBusy || (proactiveSpeechOwner && proactiveSpeechOwner !== 'briefing')) {
       const err = new Error('voice became busy before briefing lock')
       err.code = 'BRIEFING_CANCELLED'
       throw err
     }
+    proactiveSpeechOwner = 'briefing'
     briefingOwnsVoice = true
     voiceBusy = true
     cancelRequested = false
-    clearTimeout(continueTimer)
+    clearContinueTimer()
     if (wake) { try { wake.pause() } catch (_) {} }
   },
   onEnd: async () => {
     briefingActive = false
     // 取消时 cancelVoiceFlow 会把所有权置 false；此后旧请求的 onEnd 不得
     // 再 cleanupMedia/清 voiceBusy，否则会杀掉用户新发起的一轮语音。
+    if (proactiveSpeechOwner === 'briefing') proactiveSpeechOwner = null
     if (briefingRunFromVoice || !briefingOwnsVoice) return
     briefingOwnsVoice = false
     voiceBusy = false
     if (!navigating && !pageReader.isActive()) cleanupMedia()
-    finishVoiceRound()
+    finishVoiceRound({ cancelled: cancelRequested })
   },
   speakError: async (message, context) => {
     // 取消后由网络错误等触发的提示也必须静默，不能在用户已开始新任务时补播。
@@ -168,6 +222,14 @@ let briefingFromVoice = false     // 触发前的来源标记（语音指令时�
 let briefingRunFromVoice = false  // 本次 onReady 固定下来的来源，避免下一次触发改写影响释放
 let briefingOwnsVoice = false     // 自动/菜单简报通过 onReady 自己持有 voiceBusy；取消后立即失效
 let briefingActive = false      // 本次简报从 onReady 到 onEnd 都为 true，取消后仍用于阻止旧请求继续播报
+let proactiveSpeechOwner = null // 'briefing' | 'news'：两个主动调度器互斥，避免同时开口
+let newsScheduler = null        // 定义在简报锁之后，供统一忙碌判断读取
+let lastAutoNewsErrorAt = 0
+let newsRunEpoch = 0
+let newsRunCancelled = false
+let newsOwnsVoice = false
+let externalMainBusy = false   // 主窗口录音/聊天/朗读通过既有 wake-pause 通道让桌宠避让
+let suppressContinueOnce = false // 被主窗口抢占的这一轮不得把“中断”当成正常播完而自动续听
 let briefingEpoch = 0           // 每次取消递增；旧简报即使遇到新一轮 cancelRequested=false 也保持失效
 let briefingRunEpoch = 0
 function briefingWasCancelled(){
@@ -177,6 +239,53 @@ function cancelledBriefingError(){
   const err = new Error('briefing cancelled')
   err.code = 'BRIEFING_CANCELLED'
   return err
+}
+
+function releasePetSpeechClaim(requestId = currentSpeechRequest){
+  if(!requestId) return
+  try { window.electron?.speechRelease?.(requestId) } catch (_) {}
+  if(currentSpeechRequest === requestId) currentSpeechRequest = 0
+}
+
+// 只停止声音及其后续分句，不调用 cancelVoiceFlow：页面阅读/导航/日程任务仍可保留，
+// 等当前网络请求返回或用户下一条指令继续。旧 speakOut 的 finally 不得释放新请求。
+function stopPetSpeechMedia(){
+  cancelAnimationFrame(rafId)
+  try { resolveCurrentAudioEnd?.({ interrupted: true }) } catch(_) {}
+  resolveCurrentAudioEnd = null
+  if(currentAudio){
+    const audio = currentAudio
+    currentAudio = null
+    try { audio.pause() } catch(_) {}
+  }
+  currentSpeechGain = null
+  try { window.speechSynthesis?.cancel() } catch(_) {}
+  energyActive = false
+}
+
+function preemptPetSpeech(reason = 'external', requestId = null){
+  // 主进程转发可能晚于新一次本地播报；只处理最新请求，旧请求已由新播报入口停声。
+  if(requestId != null && requestId !== speechRequestSeq) return
+  const hadSpeech = petSpeechRequests.size > 0 || speechAbort || currentAudio
+  speechGen++
+  speechRequestSeq++   // 同时作废正在等待 IPC 认领、尚未开始播放的请求
+  if(speechAbort && !speechAbort.signal.aborted){
+    try { speechAbort.abort(new Error(reason)) } catch (_) {}
+  }
+  speechAbort = null
+  clearContinueTimer()
+  if(voiceBusy) suppressContinueOnce = true
+  if(proactiveSpeechOwner === 'news' && newsOwnsVoice){
+    newsRunCancelled = true
+    newsRunEpoch++
+  }
+  if(proactiveSpeechOwner === 'briefing' || briefingActive) briefingGen++
+  try { window.dispatchEvent(new Event('sx-news-cancel')) } catch (_) {}
+  for(const pendingId of petSpeechRequests) releasePetSpeechClaim(pendingId)
+  petSpeechRequests.clear()
+  currentSpeechRequest = 0
+  try { stopPetSpeechMedia() } catch (_) {}
+  if(hadSpeech) log('[speech] 桌宠播报被抢占:', reason, 'gen=', speechGen)
 }
 
 // ── 项3/项2 测试支撑（仅 DevTools / 自检用，正常用户零影响）─────────
@@ -238,10 +347,11 @@ function injectStyles(){
 }
 
 // 唤醒命中：直接开桌面语音流程（桌宠内闭环，不依赖主窗口）
-function onWake(){
+function onWake(noiseBaseline = 0){
   if(voiceBusy) return
-  log('onWake 触发，启动桌面语音流程')
-  startVoiceFlow()
+  const scaled = Number.isFinite(noiseBaseline) ? noiseBaseline * 2 : 0
+  log(`onWake 触发，启动桌面语音流程 preRollFloor=${scaled.toFixed(4)}`)
+  startVoiceFlow({ initialNoiseFloor: scaled })
 }
 
 // 快捷键/托盘把桌宠召唤出来时：挥手 + 气泡打招呼，再回待机（不打断正在进行的语音）
@@ -264,7 +374,7 @@ function onClipboardUrlDetected({ url } = {}){
   ;(async () => {
     try {
       setState('speaking')
-      await speakOut(tip, false)
+      await speakOut(tip, true)
     } catch (_) {}
     finally { if(!voiceBusy) setState('idle') }
   })()
@@ -289,15 +399,49 @@ function init(){
 
   // 唤醒监听放桌宠：桌宠常驻桌面，主窗口关闭/隐藏/切页都不影响喊「小伴」
   wake = useWakeWord()
-  wake.start('小伴', onWake)
+  wake.start('小伴', onWake, () => {
+    log('[voice] 播报中收到停止词，取消本轮并退出持续对话')
+    clearContinueTimer()
+    pageActive = false
+    navigating = false
+    cancelVoiceFlow()
+  })
   watch(wake.state, (s) => window.electron?.petWakeState?.(s))   // 状态同步给主窗口显示
-  window.electron?.onPetWakePause?.(() => wake.pause())          // 主窗口录音时让麦
-  window.electron?.onPetWakeResume?.(() => wake.resume())
+  window.electron?.onPetWakePause?.(() => {
+    externalMainBusy = true
+    // 主窗口主动朗读/录音优先；取消新闻但不标记成功，下个补播窗口可重试。
+    if (proactiveSpeechOwner === 'news' && newsOwnsVoice) {
+      newsRunCancelled = true
+      newsRunEpoch++
+      try { window.dispatchEvent(new Event('sx-news-cancel')) } catch (_) {}
+    }
+    // wake-pause 也可能仅由录音触发。若主窗口确实开始 TTS，speech:preempt-pet
+    // 会额外停掉普通回答/简报；这里的 cleanup 只由抢占事件执行，避免录音时误停。
+    wake.pause()
+  })
+  window.electron?.onPetSpeechPreempt?.((requestId) => {
+    preemptPetSpeech('main', requestId)
+  })
+  window.electron?.onPetWakeResume?.(() => {
+    externalMainBusy = false
+    // 主窗口 TTS/状态回到 idle 时会发恢复；若桌宠自己正在录音、识别或播报，
+    // 不能把麦克风重新打开，否则两条采集链会互相抢麦并污染识别。
+    if (voiceBusy || inRecording || petSpeechRequests.size > 0) {
+      log('[wake] 跳过外部 resume：桌宠语音轮次仍忙')
+      return
+    }
+    wake.resume()
+  })
 
   // 主窗口语音状态 → 切形象
   window.electron?.onSetState?.((s)=>{ setState(s) })
-  // 主窗口聊天朗读 → 同步气泡到桌宠头顶
-  window.electron?.onPetBubble?.((t)=>{ showBubble(t, 6000) })
+  // 主窗口聊天朗读 → 同步气泡到桌宠头顶；等这次朗读真正结束再由 hide 事件收起
+  window.electron?.onPetBubble?.((t, token)=>{ showBubble(t, 0, null, token) })
+  window.electron?.onPetHideBubble?.((token)=>{
+    if(activeBubbleToken != null && token === activeBubbleToken){
+      scheduleBubbleHide(bubbleSeq, 800)   // 播完后再停留片刻；期间有新气泡会自动取消该定时
+    }
+  })
   // 主窗口唤醒 → 桌宠开始桌面语音流程（不打开聊天页）
   window.electron?.onPetStartVoice?.(()=>{ startVoiceFlow() })
   // 进入 12306 / 携程 / 高德等服务页 → 主进程通知：自动问候 + 进入持续听指令模式
@@ -318,6 +462,10 @@ function init(){
 
   // 主动简报常驻调度：默认关闭；到点后若忙碌会在下个 30s 轮询重试，当天成功后去重。
   try { briefingScheduler.start() } catch (e) { log('briefing scheduler start failed', e) }
+  try {
+    newsScheduler = createNewsRuntimeScheduler()
+    newsScheduler.start()
+  } catch (e) { log('news scheduler start failed', e) }
 }
 
 // ── 状态切换 ────────────────────────────────────────────
@@ -349,21 +497,95 @@ function scheduleBlink(){
 }
 
 // ── 气泡 ───────────────────────────────────────────────
-function showBubble(text, ms){
-  if(!bubbleEl || text == null || text === '') return
-  text = decodePct(text)   // 气泡展示前解码百分号编码，避免界面显示「武汉%2CWHN」
-  bubbleEl.textContent = String(text)
+function showBubble(text, ms, sources = null, token = null){
+  if(!bubbleEl || text == null || text === '') return null
+  text = humanReadableText(text)   // 先剥离 URL 再解码，避免链接括号片段残留
+  const seq = ++bubbleSeq
+  activeBubbleToken = token ?? null
+  // 新回复不得继承上一条长文的滚动位置或悬停展开状态。
+  bubbleEl.classList.remove('expand')
+  bubbleEl.scrollTop = 0
+  bubbleEl.replaceChildren()
+  const textNode = document.createElement('div')
+  textNode.className = 'bubble-text'
+  textNode.textContent = String(text)
+  // 关闭按钮在 replaceChildren 后重建，避免被正文清掉。
+  const closeButton = document.createElement('button')
+  closeButton.id = 'bubble-close'
+  closeButton.type = 'button'
+  closeButton.title = '关闭气泡'
+  closeButton.setAttribute('aria-label', '关闭气泡')
+  closeButton.textContent = '×'
+  closeButton.addEventListener('click', (event) => {
+    event.preventDefault()
+    event.stopPropagation()
+    hideBubble(seq)
+  })
+  bubbleEl.appendChild(textNode)
+  bubbleEl.appendChild(closeButton)
+  if (Array.isArray(sources) && sources.length) {
+    const links = document.createElement('div')
+    links.className = 'news-bubble-sources'
+    sources.slice(0, 3).forEach((item, index) => {
+      const button = document.createElement('button')
+      button.type = 'button'
+      button.textContent = `来源${index + 1}：${item.source_name || item.media || '打开'}`
+      button.title = item.source_title || item.title || item.url
+      button.addEventListener('click', (event) => {
+        event.preventDefault()
+        event.stopPropagation()
+        if (/^https?:\/\//i.test(item.url)) window.electron?.openExternalUrl?.(item.url)
+      })
+      links.appendChild(button)
+    })
+    bubbleEl.appendChild(links)
+  }
   bubbleEl.classList.add('show')
+  bubbleEl.scrollTop = 0
   clearTimeout(bubbleTimer)
-  if(ms && ms > 0) bubbleTimer = setTimeout(()=> hideBubble(), ms)
+  clearTimeout(bubbleWatchdogTimer)
+  if(ms && ms > 0) bubbleTimer = setTimeout(()=>{ if(seq === bubbleSeq) hideBubble() }, ms)
+  // 最终兜底：即使朗读/IPC 的结束事件丢失，也不能让气泡永久挡住桌面。
+  // 悬停阅读或仍有任务时顺延；真正繁忙的新状态会不断续期，不打断当前回复。
+  const watchdog = () => {
+    if(seq !== bubbleSeq) return
+    if(bubbleHovering || voiceBusy || externalMainBusy || pageReader.isActive()){
+      bubbleWatchdogTimer = setTimeout(watchdog, 3000)
+      return
+    }
+    hideBubble(seq)
+  }
+  bubbleWatchdogTimer = setTimeout(watchdog, BUBBLE_IDLE_TTL_MS)
+  return seq
 }
-function hideBubble(){ if(bubbleEl){ bubbleEl.classList.remove('show','expand'); window.electron?.petBubbleHover?.(false) } }
+// seq 非空时只隐藏仍属于该次显示的气泡，避免上一轮播报收尾时关掉新内容。
+function hideBubble(seq = null){
+  if(seq != null && seq !== bubbleSeq) return
+  clearTimeout(bubbleTimer)
+  clearTimeout(bubbleWatchdogTimer)
+  activeBubbleToken = null
+  bubbleHovering = false
+  if(bubbleEl){ bubbleEl.classList.remove('show','expand'); bubbleEl.scrollTop = 0; window.electron?.petBubbleHover?.(false) }
+}
+// 播报结束后短暂保留气泡；若期间已有新回复/新朗读，则旧定时器不得干预。
+function scheduleBubbleHide(seq, delay = 800, finalState = null){
+  clearTimeout(bubbleTimer)
+  bubbleTimer = setTimeout(()=>{
+    if(seq !== bubbleSeq) return
+    if(finalState) setState(finalState)
+    hideBubble(seq)
+  }, delay)
+}
 function resetImgStyle(){ if(curImg){ curImg.style.transform=''; curImg.style.animation='' } }
 
 // ── 右键菜单 ───────────────────────────────────────────
 const MENU_ITEMS = [
+  { label:'打开微信',        action:'open-wechat', state:'gesture' },
+  { label:'打开QQ',          action:'open-qq', state:'gesture' },
+  { sep:true },
   { label:'今天有什么安排',  action:'today',   state:'reminder' },
   { label:'听今日简报',      action:'daily-briefing', state:'speaking' },
+  { label:'听今日时事热点',  action:'news-hotspots', state:'speaking' },
   { label:'今天天气怎么样',  action:'weather', state:'thinking' },
   { label:'附近有什么好吃的', action:'food',    state:'located' },
   { label:'帮我订火车票/机票', action:'ticket', state:'navigate' },
@@ -401,6 +623,7 @@ function reportHitRects(){
   window.electron?.petRects?.(rects)
 }
 function showMenu(){
+  menuEl.scrollTop = 0   // 新增的微信/QQ固定在顶部；重新打开时不沿用上次滚动位置
   menuEl.classList.add('show')
   document.body.classList.add('menu-open')   // 窗口内空白临时接收点击，便于点空白关菜单
   window.electron?.petMenuShown?.()           // 主进程开始监视「点窗口外」
@@ -413,14 +636,43 @@ function hideMenu(){
   window.electron?.petMenuHidden?.()
   reportHitRects()                            // 菜单消失 → 重报矩形
 }
+const MENU_APP_ACTIONS = Object.freeze({
+  'open-wechat': { appId: 'wechat', label: '微信' },
+  'open-qq': { appId: 'qq', label: 'QQ' },
+})
+async function openAppFromMenu(action){
+  const target = MENU_APP_ACTIONS[action]
+  if(!target) return
+  const seq = showBubble(`正在打开${target.label}…`, 0)
+  const result = await runComputerAction(
+    { action: 'open_app', appId: target.appId },
+    window.electron,
+  )
+  if(seq == null || seq !== bubbleSeq || !bubbleEl?.classList.contains('show')) return
+  const reply = result.ok
+    ? (result.reply || `已打开${target.label}。`)
+    : (result.reply || `没有打开${target.label}。`)
+  const replySeq = showBubble(reply, 0)
+  if(replySeq == null) return
+  setState(result.ok ? 'confirm' : 'puzzled')
+  // 新语音/新回复会递增 bubbleSeq，旧定时器不会收起后来出现的气泡。
+  scheduleBubbleHide(replySeq, result.ok ? 2600 : 4200, 'idle')
+}
 function onMenuAction(action, state){
   hideMenu()
   if(state) setState(state)
   if(action === 'open-main'){ window.electron?.petOpenMain?.(); return }
   if(action === 'hide-pet'){ window.electron?.petHide?.(); return }
   if(action === 'quit'){ setTimeout(()=>{ window.electron?.petQuit?.() }, 350); return }
+  if(voiceBusy){
+    // 不要静默丢弃菜单请求，也不能覆盖正在生成的回复；单击小伴仍可明确取消本轮。
+    showBubble('上一条还在处理，点一下小伴可以停止。', 2200)
+    return
+  }
+  if(MENU_APP_ACTIONS[action]){ openAppFromMenu(action); return }
   if(action === 'today'){ answerQuestion('今天有什么安排？'); return }
   if(action === 'daily-briefing'){ answerDailyBriefing(); return }
+  if(action === 'news-hotspots'){ answerNewsHotspots(); return }
   if(action === 'weather'){ answerQuestion('今天天气怎么样？'); return }
   if(action === 'food'){ answerQuestion('附近有什么好吃的？'); return }
   if(action === 'ticket'){ answerQuestion('帮我订一张火车票'); return }
@@ -437,7 +689,15 @@ function bindMouse(){
   // 鼠标穿透：主进程默认让整窗穿透到桌面（透明区不挡控制中心/任务栏），
   // 这里用 elementFromPoint 检测鼠标是否落在小伴交互区，落在则通知主进程切回接收鼠标。
   // setIgnoreMouseEvents({forward:true}) 下 mousemove 仍会送达页面，elementFromPoint 可正确命中元素。
-  let _overPet = false
+  const hoverReporter = createPetHoverReporter(over => {
+    window.electron?.petMouseOver?.(over)
+  })
+  const resetHover = () => {
+    hoverReporter.reset()
+    if (!voiceBusy && currentState === 'hover') setState('idle')
+  }
+  document.addEventListener('mouseleave', resetHover)
+  window.addEventListener('mouseleave', resetHover)
   document.addEventListener('mousemove', (e) => {
     const el = document.elementFromPoint(e.clientX, e.clientY)
     const over = !!el && (
@@ -445,9 +705,7 @@ function bindMouse(){
       (bubbleEl && bubbleEl.contains(el)) ||
       (menuEl && menuEl.contains(el))
     )
-    if (over !== _overPet) {
-      _overPet = over
-      window.electron?.petMouseOver?.(over)
+    if (hoverReporter.update(over)) {
       // 穿透态下元素 mouseenter/mouseleave 可能不触发，这里兜底切换悬停形象
       if (over) { if (!voiceBusy && currentState === 'idle') setState('hover') }
       else if (!voiceBusy && currentState === 'hover') setState('idle')
@@ -456,24 +714,48 @@ function bindMouse(){
   // 气泡悬停 → 主进程把窗口向上加高看长文；离开缩回
   if(bubbleEl){
     let hoverTimer = null
+    let scrollSnapTimer = null
     const doExpand = ()=>{
-      // 只有内容确实溢出（还有下文被截断）时才展开，短气泡不折腾
-      if(bubbleEl.scrollHeight > bubbleEl.clientHeight){
+      // 只比较正文，不比较 bubbleEl.scrollHeight：小尾巴、关闭按钮和边框
+      // 会让短气泡也被误判为溢出，导致窗口无故加高、文字定位跳动。
+      const textEl = bubbleEl.querySelector('.bubble-text')
+      const overflowing = textEl
+        ? textEl.scrollHeight > textEl.clientHeight + 1
+        : false
+      if(overflowing){
+        bubbleHovering = true
         bubbleEl.classList.add('expand')
         window.electron?.petBubbleHover?.(true)
         reportHitRects(); setTimeout(reportHitRects, 260)   // 主进程加高窗口后矩形会变，延迟再报一次
       }
     }
     bubbleEl.addEventListener('mouseenter', ()=>{
+      bubbleHovering = true
       clearTimeout(hoverTimer)
       hoverTimer = setTimeout(doExpand, 160)   // 防抖：稳定悬停才展开，避免边缘抖动反复伸缩窗口
     })
     bubbleEl.addEventListener('mouseleave', ()=>{
+      bubbleHovering = false
       clearTimeout(hoverTimer)
+      clearTimeout(scrollSnapTimer)
       bubbleEl.classList.remove('expand')
       window.electron?.petBubbleHover?.(false)
       reportHitRects(); setTimeout(reportHitRects, 260)
     })
+    // 自由滚动可能停在半行，视觉上像文字被削掉。停止滚动后吸附到 18px 行高，
+    // 上下 transparent border 已把裁切边对齐行盒，吸附后不会再露出半行。
+    bubbleEl.addEventListener('scroll', ()=>{
+      if(!bubbleEl.classList.contains('expand')) return
+      clearTimeout(scrollSnapTimer)
+      scrollSnapTimer = setTimeout(()=>{
+        if(!bubbleEl.classList.contains('expand')) return
+        const lineHeight = parseFloat(getComputedStyle(bubbleEl).lineHeight) || 18
+        const maxScrollTop = Math.max(0, bubbleEl.scrollHeight - bubbleEl.clientHeight)
+        const snapped = Math.max(0, Math.min(maxScrollTop,
+          Math.round(bubbleEl.scrollTop / lineHeight) * lineHeight))
+        if(Math.abs(snapped - bubbleEl.scrollTop) > 0.5) bubbleEl.scrollTop = snapped
+      }, 90)
+    }, { passive:true })
   }
   // 只在头像上响应悬停/点击/右键（透明区已 pointer-events:none 穿透到桌面）
   avatar.addEventListener('mouseenter', ()=>{
@@ -498,8 +780,14 @@ function bindMouse(){
   }
   function onMove(ev){
     if(!down) return
-    pendingDx += ev.screenX - lastX
-    pendingDy += ev.screenY - lastY
+    const stepX = ev.screenX - lastX
+    const stepY = ev.screenY - lastY
+    // 丢失 mouseup 后收到的陈旧/合成事件可能从屏幕另一端给出上千像素增量，
+    // 不把这种跳变直接施加到窗口。正常高频率拖动单步远小于该阈值。
+    if (Number.isFinite(stepX) && Number.isFinite(stepY) && Math.hypot(stepX, stepY) <= 250) {
+      pendingDx += stepX
+      pendingDy += stepY
+    }
     lastX = ev.screenX; lastY = ev.screenY
     if(!dragged && Math.hypot(lastX - sx, lastY - sy) > 6){
       dragged = true
@@ -521,6 +809,35 @@ function bindMouse(){
     // 单击（非拖动）：空闲时不开始录音（录音靠双击），仅复位形象
     setState(avatar.matches(':hover') ? 'hover' : 'idle')
   }
+  const resetInteractionAfterShow = () => {
+    // hide() 时页面收不到 mouseup/mouseleave；若保留上一轮状态，重新显示后
+    // _overPet=true 会阻止 mousemove 再次上报，主进程便一直整窗穿透、无法拖动。
+    down = false
+    dragged = false
+    pendingDx = 0
+    pendingDy = 0
+    if (rafScheduled) cancelAnimationFrame(rafScheduled)
+    rafScheduled = false
+    document.removeEventListener('mousemove', onMove)
+    document.removeEventListener('mouseup', onUp)
+    window.electron?.petDragEnd?.()
+    resetHover()
+    hideMenu()
+    reportHitRects()
+    setTimeout(reportHitRects, 120)
+    setTimeout(reportHitRects, 450)
+  }
+  window.electron?.onPetShown?.(resetInteractionAfterShow)
+  window.electron?.onPetInteractionReset?.(() => {
+    down = false
+    dragged = false
+    resetHover()
+    hideMenu()
+  })
+  document.addEventListener('visibilitychange', () => {
+    if (document.visibilityState === 'visible') resetInteractionAfterShow()
+    else resetHover()
+  })
   avatar.addEventListener('mousedown', (e)=>{
     if(bubbleEl && bubbleEl.contains(e.target)) return   // 点/滚动气泡不触发语音、不拖动
     if(e.button !== 0) return
@@ -538,6 +855,15 @@ function bindMouse(){
       return
     }
     lastDownTime = now
+    // 上一次 mouseup 若落在窗口外或隐藏期间丢失，不能再叠加一组 document
+    // 监听；否则一次 mousemove 会被多个闭包重复累加，造成窗口突然跳走。
+    if (down) {
+      document.removeEventListener('mousemove', onMove)
+      document.removeEventListener('mouseup', onUp)
+      if (rafScheduled) cancelAnimationFrame(rafScheduled)
+      rafScheduled = false
+      pendingDx = 0; pendingDy = 0
+    }
     sx = lastX = e.screenX; sy = lastY = e.screenY; dt = now
     down = true; dragged = false; pendingDx = 0; pendingDy = 0
     window.electron?.petDragStart?.()   // 主进程拖动期间强制不穿透，避免光标移出头像时拖动中断
@@ -573,7 +899,6 @@ let navigating = false       // 正在高德导航（持续态，不被打断/�
 let continueTimer = null
 let continueRetries = 0
 let silentRounds = 0   // 页面模式下连续空转（没说话）的轮数，达 2 自动退出
-const _openedLinks = new Set()
 
 function onPageEntered(p){
   if(!p) return
@@ -585,6 +910,8 @@ function onPageEntered(p){
 async function greetPage(text, nav){
   if(voiceBusy) return
   voiceBusy = true
+  cancelRequested = false   // 新的页面问候不继承上一轮“停”的取消标记
+  clearContinueTimer()
   hideMenu()
   if(avatar) avatar.classList.remove('hover')
   try{
@@ -594,16 +921,22 @@ async function greetPage(text, nav){
     await speakOut(text, true)   // 非主流程：自行暂停/恢复唤醒
   }catch(err){ log('greet error', err) }
   finally{
+    const wasCancelled = cancelRequested
     setState(nav ? 'navigate' : 'idle')
     hideBubble()
     voiceBusy = false
-    if(pageActive || navigating) scheduleContinue()
+    // 用户在问候中说停/点停后，不得因问候 finally 再建立续听定时器。
+    finishVoiceRound({ cancelled: wasCancelled })
   }
 }
 // 页面/导航模式下，播完 650ms 自动开下一轮录音（盲人无需再喊「小伴」）
+function clearContinueTimer(){
+  if(continueTimer){ clearTimeout(continueTimer); continueTimer = null }
+}
 function scheduleContinue(){
-  clearTimeout(continueTimer)
+  clearContinueTimer()
   continueTimer = setTimeout(()=>{
+    continueTimer = null
     if(!(pageActive || navigating)){ window.electron?.petVoiceEnd?.(); return }
     if(voiceBusy){
       if(++continueRetries < 10){ scheduleContinue() }
@@ -614,22 +947,17 @@ function scheduleContinue(){
     startVoiceFlow()
   }, 650)
 }
-function finishVoiceRound(){
-  clearTimeout(continueTimer)
-  if(pageActive || navigating) scheduleContinue()
-  else if(wake) wake.resume()   // 非页面模式：桌宠自己恢复唤醒监听
+function finishVoiceRound({ cancelled = false } = {}){
+  clearContinueTimer()
+  const interruptedByMain = suppressContinueOnce
+  suppressContinueOnce = false
+  if (externalMainBusy) return   // 主窗口录音/TTS 仍占用麦克风，等 pet:wake-resume 再恢复
+  if(!cancelled && !interruptedByMain && (pageActive || navigating)) scheduleContinue()
+  else if(wake) wake.resume()   // 取消/被抢占/非页面模式：只恢复唤醒，不自动续听
 }
-// 项3：低置信度反问后的「是/否」确认（只判短句，长句默认按原文本继续，避免误拦）
-function isConfirmYes(text){
-  const t = String(text || '').trim()
-  if(!t || t.length > 10) return false
-  return /^(对|是的|嗯|没错|就是|正确|可以|行|好|好的|对的|确认|是)$|对的|没错|是的/.test(t)
-}
-function isConfirmNo(text){
-  const t = String(text || '').trim()
-  if(!t || t.length > 10) return false
-  return /不是|不对|错了|错|没有|没说|别|否|重说|再说/.test(t)
-}
+// 项3：低置信度反问后的「是/否」确认；无法判断时不执行原指令。
+const isConfirmYes = isAffirmativeConfirmation
+const isConfirmNo = isNegativeConfirmation
 // 短句退出（长句里出现「谢谢」不算，避免误退）
 function isExitPhrase(text){
   if(!text) return false
@@ -640,9 +968,9 @@ function isExitPhrase(text){
 
 // ── 结束短语检测（录音中途说一句即停录开始思考）──────────────────────────
 // 纯函数在 ./stopPhrases.js，便于 Node 自动回归；这里只保留调用：
-//   ① 后缀匹配，避免「我说完了演讲」误触发；
-//   ② 停顿确认由 recordUntilSilence 的 VAD 负责；
-//   ③ 命中后剥掉末尾短语，不作为内容送给大模型。
+//   ① 后缀匹配 + 常见误听近似，避免 Vosk 把「我说完了」听成「我是晚了」就失效；
+//   ② 支持停顿、连续两次命中、后续无新增内容三种确认，不单独依赖高底噪下的 VAD 静音；
+//   ③ 最终文本只剥离明确控制短语，近似词不误删正常内容。
 async function endPageMode(){
   const wasNav = navigating
   pageActive = false
@@ -656,7 +984,7 @@ async function endPageMode(){
 // 单击 / 空转退出页面模式：停止续听，恢复唤醒监听，播报一句道别（视障可感知）
 function exitPageMode(){
   if(voiceBusy) return
-  clearTimeout(continueTimer)
+  clearContinueTimer()
   const wasNav = navigating
   pageActive = false
   navigating = false
@@ -674,11 +1002,12 @@ function openBookingLinks(text){
   if(!text) return false
   const urls = text.match(/https?:\/\/[^\s，。、）)\]]+/g) || []
   let opened = false, n = 0
+  const openedUrls = new Set()
   for(const u of urls){
     if(n >= 2) break
-    if(_openedLinks.has(u)) continue
+    if(openedUrls.has(u)) continue
     if(/12306|ctrip|amap|uri\.amap|fliggy|qunar|travel|weather|airchina|ceair|csair|hainanairlines|xiamenair|shenzhenairlines|sichuanair|shandongair|ch\.com|juneyaoair|flychinaunited|cdal|loongair|9air|donghaiair|chongqingairlines|hbhk|qdairlines|okair|westair|tianjin-air|variflight/i.test(u)){
-      _openedLinks.add(u)
+      openedUrls.add(u)
       window.electron?.openExternalUrl?.(u)
       opened = true; n++
       // 天气是单次查询，链接照开但不进入持续对话；订票/导航/12306 等才需要连续下指令
@@ -731,10 +1060,20 @@ function cancelVoiceFlow(){
   cancelRequested = true
   briefingEpoch++   // 旧简报请求永久失效（即使紧接着开始新一轮语音、cancelRequested 被重置）
   briefingGen++   // 使进行中的简报播报 finally 失效，避免清掉取消后的待机/新轮次状态
+  if (proactiveSpeechOwner === 'news') newsRunCancelled = true
+  newsRunEpoch++
+  try { window.dispatchEvent(new Event('sx-news-cancel')) } catch (_) {}
   const releasedBriefing = briefingOwnsVoice
   briefingOwnsVoice = false   // 旧简报请求的 onEnd 此后变为 no-op
+  if (proactiveSpeechOwner === 'briefing') proactiveSpeechOwner = null
+  if (proactiveSpeechOwner === 'news') {
+    // 阻止旧新闻请求在取消后继续播报或记成功；onEnd 只在仍持所有权时清理。
+    proactiveSpeechOwner = null
+    newsOwnsVoice = false
+    voiceBusy = false
+  }
   if (releasedBriefing) voiceBusy = false
-  clearTimeout(continueTimer)   // 停掉续听计时，避免取消后 650ms 反弹又开始听
+  clearContinueTimer()   // 停掉续听计时，避免取消后 650ms 反弹又开始听
   pageActive = false            // 单击取消即退出页面/导航模式，用户明确想停
   navigating = false
   log('cancelVoiceFlow 触发 inRecording=', inRecording, 'voiceBusy=', voiceBusy)
@@ -743,20 +1082,28 @@ function cancelVoiceFlow(){
   hideBubble()
   resetImgStyle()
   setState('idle')
+  // 问候、网址提醒等独立播报不持有 voiceBusy，没有主流程 finally 负责恢复 wake。
+  // 主对话/录音仍由各自 finally 收尾，避免这里提前开麦与尚未释放的麦克风打架。
+  if (!voiceBusy && !inRecording && !externalMainBusy) {
+    finishVoiceRound({ cancelled: true })
+  }
   // 兜底：若录音 Promise 因异常未 resolve 导致 voiceBusy 卡死（表现为拖不动+唤不醒），
   // 1s 后强制复位并恢复唤醒。正常情况下 startVoiceFlow 的 finally 已把 voiceBusy 置 false，此分支不触发。
   setTimeout(()=>{
-    if(voiceBusy){
+    // 新一轮语音会把 cancelRequested 重置为 false；旧取消的延时兜底
+    // 不得把新轮次误判为卡死并强制收尾。
+    if(voiceBusy && cancelRequested){
       log('cancelVoiceFlow 兜底：voiceBusy 仍为 true，强制复位并恢复唤醒')
       voiceBusy = false
-      finishVoiceRound()
+      finishVoiceRound({ cancelled: true })
     }
   }, 1000)
 }
 
-async function startVoiceFlow(){
+async function startVoiceFlow(options = {}){
   if(voiceBusy) return
   voiceBusy = true
+  const initialNoiseFloor = Number(options.initialNoiseFloor) || 0
   cancelRequested = false
   if(wake) wake.pause()   // 释放唤醒占的麦克风，给桌宠录音
   hideMenu()
@@ -765,7 +1112,7 @@ async function startVoiceFlow(){
     // 1. 录音（VAD：静音 2.5s 或最长 15s 自动停）
     setState('recording')   // 正在录音采集
     showBubble('在听…', 0)
-    const blob = await recordUntilSilence()
+    const blob = await recordUntilSilence({ initialNoiseFloor })
     hideBubble()
     if(cancelRequested){ return }   // 用户点了取消：不报错、不重听，直接收尾
     if(!blob){
@@ -790,9 +1137,20 @@ async function startVoiceFlow(){
     let text = asr.text
     log('asr 转写结果:', JSON.stringify(text), 'confidence=', asr.confidence, '短语停录=', lastStopPhrase)
     if(cancelRequested){ return }
+    if (isExitControlText(text)) {
+      log('[voice] 录音识别到明确停止/退出命令，取消本轮并退出持续对话')
+      pageActive = false
+      navigating = false
+      cancelVoiceFlow()
+      return
+    }
     // 剥掉末尾的结束短语（「我说完了」等是控制信号，不是内容），再走后续流程
     const cleaned = stripTrailingStopPhrase(text)
     if(cleaned !== text){ log('剥掉结束短语:', JSON.stringify(text), '→', JSON.stringify(cleaned)); text = cleaned }
+    if(text && (isWakeWordOnly(text) || isRepeatedShortUtterance(text))){
+      log('丢弃唤醒词/重复幻觉文本:', JSON.stringify(text), 'confidence=', asr.confidence)
+      text = ''
+    }
     if(!text){ showBubble('没听清，再说一次？', 2200); setState('puzzled'); setTimeout(()=>{ if(currentState==='puzzled') setState('idle') }, 2200); return }
 
     // 项3：低置信度 → 反问「你说的是『XX』吗？」再听一轮确认
@@ -807,23 +1165,35 @@ async function startVoiceFlow(){
       const cblob = await recordUntilSilence()
       hideBubble()
       if(cancelRequested){ return }
-      if(cblob){
-        const casr = await doAsr(cblob)
-        log('确认 asr:', JSON.stringify(casr.text), 'conf=', casr.confidence)
-        _tlog('项3 确认录音结果 text=', casr.text, 'isYes=', isConfirmYes(casr.text), 'isNo=', isConfirmNo(casr.text))
-        if(isConfirmNo(casr.text)){
-          showBubble('好的，那请再说一次', 2200); setState('puzzled')
-          setTimeout(()=>{ if(currentState==='puzzled') setState('idle') }, 2200)
-          return
-        }
-        // isConfirmYes 或没听清 → 默认按原文本继续（不阻塞主流程）
+      const casr = cblob ? await doAsr(cblob) : { text: '', confidence: 0 }
+      log('确认 asr:', JSON.stringify(casr.text), 'conf=', casr.confidence)
+      _tlog('项3 确认录音结果 text=', casr.text, 'isYes=', isConfirmYes(casr.text), 'isNo=', isConfirmNo(casr.text))
+      if(!isConfirmYes(casr.text)){
+        // 否定、空录音、空识别或无法判断都不再默认执行原文：
+        // 低置信度长句很可能是噪声幻觉，宁可请用户重说，也不能误办事。
+        log('低置信度指令未获明确确认，放弃执行:', JSON.stringify(text), '确认结果=', JSON.stringify(casr.text))
+        showBubble(isConfirmNo(casr.text) ? '好的，那请再说一次' : '没听清你的确认，请重新说一次', 2600)
+        setState('puzzled')
+        setTimeout(()=>{ if(currentState==='puzzled') setState('idle') }, 2600)
+        return
       }
     }
 
     showBubble('你：' + text, 0)
 
-    // 退出页面模式 / 结束导航：说完道别即收尾，恢复唤醒
-    if(isExitPhrase(text)){ await endPageMode(); return }
+    // 退出页面模式 / 结束导航：说完道别即收尾，恢复唤醒；同时清除后端任务上下文。
+    if(isExitPhrase(text)){
+      pageActive = false
+      navigating = false   // 明确退出后不再 scheduleContinue；仍保留一次简短道别
+      try {
+        await fetch(API + '/agent/clear-task', {
+          method: 'POST', headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ session_id: (await ensureSessionId()) || 'pet' }),
+        })
+      } catch (_) { /* 后端不可达时仍退出页面模式 */ }
+      await endPageMode()
+      return
+    }
 
     // 3/4. 助手对话（可调用项目工具办事）→ TTS 能量驱动播报
     const finalText = (pendingPrefix || '') + text
@@ -837,6 +1207,7 @@ async function startVoiceFlow(){
     if(pageReader.tryHandleCommand(finalText)){
       setState('speaking')
       await pageReader.flush().catch(()=>{})   // 等本地指令触发的播报完成
+      if(!cancelRequested) scheduleBubbleHide(bubbleSeq, 800, 'idle')
       return   // finally 收尾：voiceBusy=false + finishVoiceRound
     }
     // 屏幕读取：读屏幕/念一下这个页面 → 截图给视觉模型，不走 agent、不打开聊天页
@@ -851,9 +1222,10 @@ async function startVoiceFlow(){
     resetImgStyle()
     setState('error'); setTimeout(()=>{ if(currentState==='error') setState('idle') }, 1800)
   }finally{
+    const wasCancelled = cancelRequested
     voiceBusy = false
     cleanupMedia()
-    finishVoiceRound()   // 页面/导航模式自动续听，否则恢复唤醒监听
+    finishVoiceRound({ cancelled: wasCancelled })   // 正常轮次可续听；取消轮次不得重建持续对话
   }
 }
 
@@ -894,11 +1266,12 @@ async function doReadScreenPet(userText){
     finally{ clearTimeout(t) }
     if(!text) text = '没看清屏幕上有什么。'
     broadcastChatMsg({ role: 'assistant', text, steps: [] }, sid)   // 助手页同步展示（不重复播报）
-    showBubble(stripMarkers(text), 0)
+    const seq = showBubble(stripMarkers(text), 0)
     setState('speaking')
     await speakOut(markersToSpeech(text))   // 主流程内 wake 已暂停，manageWake 默认 false
+    if(cancelRequested || seq == null) return
     setState('confirm')
-    setTimeout(()=>{ setState('idle'); hideBubble() }, 800)
+    scheduleBubbleHide(seq, 800, 'idle')
   }catch(err){
     log('read screen flow error', err)
     showBubble('读取屏幕时出了点问题，再说一次？', 2500)
@@ -914,11 +1287,12 @@ async function runReply(userText){
     const target = modeCmd === 'toggle' ? (settings.isCare ? 'standard' : 'care') : modeCmd
     settings.setMode(target)
     const reply = MODE_VOICE_REPLY[target]
-    showBubble(reply, 0)
+    const seq = showBubble(reply, 0)
     setState('speaking')
     await speakOut(reply, false)
+    if(cancelRequested || seq == null) return
     setState('confirm')
-    setTimeout(() => { setState('idle'); hideBubble() }, 800)
+    scheduleBubbleHide(seq, 800, 'idle')
     return
   }
   setState('thinking')   // 大模型思考中
@@ -931,10 +1305,12 @@ async function runReply(userText){
     if(cbUrl){ sendText = userText + ' ' + cbUrl }
     else{
       // 消息和剪贴板都没网址 → 即时语音提示，不让盲人空等后端
-      showBubble('请先在浏览器地址栏复制网址，再说「读一下」', 0)
+      const seq = showBubble('请先在浏览器地址栏复制网址，再说「读一下」', 0)
       setState('speaking')
       await speakOut('请先在浏览器地址栏复制网址，再说读一下。')
-      setState('confirm'); setTimeout(()=>{ setState('idle'); hideBubble() }, 800)
+      if(cancelRequested || seq == null) return
+      setState('confirm')
+      scheduleBubbleHide(seq, 800, 'idle')
       return
     }
   }
@@ -948,12 +1324,13 @@ async function runReply(userText){
   if (result.computer_action) {
     const controlled = await runComputerAction(result.computer_action)
     result.reply = controlled.reply
-    showBubble(controlled.reply, 0)
+    const seq = showBubble(controlled.reply, 0)
     broadcastChatMsg({ role: 'assistant', text: controlled.reply, steps: [] }, sid)
     setState('speaking')
     await speakOut(controlled.reply, false)
+    if(cancelRequested || seq == null) return
     setState('confirm')
-    setTimeout(()=>{ setState('idle'); hideBubble() }, 800)
+    scheduleBubbleHide(seq, 800, 'idle')
     return
   }
   broadcastChatMsg({ role: 'assistant', text: reply, steps: [] }, sid)   // 回复也实时同步（助手页仅展示，不重复播报）
@@ -965,15 +1342,16 @@ async function runReply(userText){
     if(!cancelRequested){ await pageReader.flush().catch(()=>{}) }   // 等总结+提示播完
     if(cancelRequested){ return }
     setState(navigating ? 'navigate' : 'confirm')
-    setTimeout(()=>{ setState(navigating ? 'navigate' : 'idle'); hideBubble() }, 800)
+    // 阅读器每段要点都会更新气泡，因此以 flush 结束时的最新一代为准
+    scheduleBubbleHide(bubbleSeq, 800, navigating ? 'navigate' : 'idle')
     return
   }
   // 打开订票/导航链接（盲人无需复制）；识别到高德导航链接 → 进入持续导航态
   const wasPage = pageActive, wasNav = navigating
   const opened = openBookingLinks(reply)
-  showBubble(stripMarkers(reply), 0)   // 气泡显示去掉【】括号（链接保留，明眼人可看）
+  const replySeq = showBubble(stripMarkers(humanReadableText(reply)), 0)   // 气泡只显示正文，链接自动打开
   setState('speaking')
-  let say = markersToSpeech(stripUrls(reply))   // 语音不读字母，关键数据处短停顿强调
+  let say = markersToSpeech(humanReadableText(reply))   // 语音不读字母，关键数据处短停顿强调
   if(opened) say += '。已为你打开。'   // 只提示一次，不与正文重复
   // 新进入页面/导航模式：补一句状态说明，让视障用户知道在连续对话、如何退出
   if((pageActive && !wasPage) || (navigating && !wasNav)){
@@ -986,8 +1364,9 @@ async function runReply(userText){
   await speakOut(say, false)   // 主流程内：wake 已由 startVoiceFlow 暂停
   if(cancelRequested){ return }
   // 播报结束：导航中保持「引路」形象，否则竖拇指确认一下再回待机
+  if(replySeq == null) return
   setState(navigating ? 'navigate' : 'confirm')
-  setTimeout(()=>{ setState(navigating ? 'navigate' : 'idle'); hideBubble() }, 800)
+  scheduleBubbleHide(replySeq, 800, navigating ? 'navigate' : 'idle')
 }
 
 // 右键菜单直接问答（不录音、不开聊天页）
@@ -1005,9 +1384,10 @@ async function answerQuestion(q){
     resetImgStyle()
     setState('error'); setTimeout(()=>{ if(currentState==='error') setState('idle') }, 1800)
   }finally{
+    const wasCancelled = cancelRequested
     voiceBusy = false
     cleanupMedia()
-    finishVoiceRound()   // 页面/导航模式自动续听，否则恢复唤醒监听
+    finishVoiceRound({ cancelled: wasCancelled })   // 取消后不得重新进入持续对话
   }
 }
 
@@ -1071,6 +1451,147 @@ async function speakBriefingText(text){
 
 // 菜单/手动指令：与 answerQuestion 相同的锁与收尾。
 // fromVoice=true 时外层 startVoiceFlow 已持有 voiceBusy，不能重复加锁。
+// ── 每日时事热点：真实联网搜索 → 来源约束摘要 → 气泡 + TTS ──────────────
+async function fetchNewsHotspots(){
+  const ctrl = new AbortController()
+  const timer = setTimeout(() => ctrl.abort(), 55000)
+  try {
+    const response = await fetch(`${API}/news/hotspots`, { signal: ctrl.signal })
+    let payload = null
+    try { payload = await response.json() } catch (_) { /* 非 JSON 错误页 */ }
+    if (!response.ok || payload?.status === 'error') {
+      const err = new Error(payload?.detail?.message || payload?.message || `HTTP ${response.status}`)
+      err.status = response.status
+      throw err
+    }
+    return payload
+  } finally {
+    clearTimeout(timer)
+  }
+}
+
+function newsBubbleText(text, items){
+  const titles = (items || []).slice(0, 3).map((item) => item.title).filter(Boolean)
+  return titles.length ? `时事热点：${titles.join('；')}${items.length > 3 ? '等' : ''}` : text
+}
+
+async function speakNews(text, context = {}){
+  if (newsRunCancelled || cancelRequested) {
+    const err = new Error('news cancelled')
+    err.code = 'BRIEFING_CANCELLED'
+    throw err
+  }
+  const epoch = newsRunEpoch
+  // 取消/主窗口让麦时立即停止新闻音频；speakOut 自身会吞播放异常，
+  // 因此通过 epoch + 取消标记在其返回后再次判定，绝不把取消记为成功。
+  const cancelListener = () => {
+    if (epoch !== newsRunEpoch) return
+    newsRunCancelled = true
+    try { cleanupMedia() } catch (_) {}
+  }
+  window.addEventListener('sx-news-cancel', cancelListener)
+  if (wake) { try { wake.pause() } catch (_) {} }
+  showBubble(newsBubbleText(text, context.items), 0, context.items)
+  setState('speaking')
+  try {
+    await speakOut(text)
+    if (newsRunCancelled || cancelRequested || epoch !== newsRunEpoch) {
+      const err = new Error('news cancelled')
+      err.code = 'BRIEFING_CANCELLED'
+      throw err
+    }
+  } finally {
+    window.removeEventListener('sx-news-cancel', cancelListener)
+    if (epoch === newsRunEpoch) {
+      hideBubble()
+      setState('idle')
+      if (wake) { try { wake.resume() } catch (_) {} }
+    }
+  }
+}
+
+function createNewsRuntimeScheduler(){
+  return createNewsScheduler({
+    getSettings: async () => ({
+      enabled: settings.newsEnabled === true,
+      times: settings.newsTimes,
+      played: settings.newsPlayed,
+    }),
+    saveState: async (next) => {
+      settings.setNews({ enabled: next.enabled, times: next.times, played: next.played })
+    },
+    fetchNews: fetchNewsHotspots,
+    speak: speakNews,
+    isBusy: () => {
+      // newsRunCancelled 只属于当前轮；新一轮 onReady 会清除。
+      // 这里不能用全局 cancelRequested 永久拦截，因为普通语音取消后它也可能保持 true。
+      if (newsRunCancelled) return true
+      // 自己持锁时只检查其他人工/页面任务；另一主动任务由 owner 拦截。
+      if (proactiveSpeechOwner === 'news') {
+        return Boolean(inRecording || navigating || pageReader.isActive() || externalMainBusy
+          || (briefingScheduler.getState().running && proactiveSpeechOwner === 'briefing'))
+      }
+      return Boolean(voiceBusy || inRecording || navigating || pageReader.isActive() || externalMainBusy
+        || briefingScheduler.getState().running || proactiveSpeechOwner)
+    },
+    onReady: async (_manual) => {
+      if (voiceBusy || externalMainBusy || (proactiveSpeechOwner && proactiveSpeechOwner !== 'news')
+          || briefingScheduler.getState().running) {
+        const err = new Error('voice busy before news lock')
+        err.code = 'BRIEFING_CANCELLED'
+        throw err
+      }
+      proactiveSpeechOwner = 'news'
+      newsOwnsVoice = true
+      newsRunCancelled = false
+      newsRunEpoch += 1
+      voiceBusy = true
+      // 仅在确认没有人工/主窗口任务后清除旧的普通语音取消标记，
+      // 让本轮新闻可以开始；用户随后取消仍会把它置回 true。
+      cancelRequested = false
+      clearContinueTimer()
+      if (wake) { try { wake.pause() } catch (_) {} }
+    },
+    onEnd: async () => {
+      if (proactiveSpeechOwner === 'news') proactiveSpeechOwner = null
+      // 即使本轮在 onReady 前就失败/忙碌，也不能把陈旧取消标记带到下一轮；
+      // 但正在进行的其他语音轮次由其所有者负责，不能在这里清 cancelRequested。
+      newsRunCancelled = false
+      if (!newsOwnsVoice) return
+      newsOwnsVoice = false
+      voiceBusy = false
+      if (!navigating && !pageReader.isActive()) cleanupMedia()
+      finishVoiceRound({ cancelled: cancelRequested })
+    },
+    speakError: async (message, context) => {
+      if (newsRunCancelled || cancelRequested) return
+      if (context?.manual) {
+        showBubble(message, 4000)
+        return
+      }
+      const now = Date.now()
+      if (now - lastAutoNewsErrorAt > 10 * 60 * 1000) {
+        lastAutoNewsErrorAt = now
+        showBubble(message, 4200)
+      }
+      log('auto news error:', context?.stage, context?.error?.message || '')
+    },
+  })
+}
+
+async function answerNewsHotspots(){
+  if (voiceBusy || briefingScheduler.getState().running || newsScheduler?.isRunning?.()) return
+  hideMenu()
+  avatar.classList.remove('hover')
+  try {
+    const result = await newsScheduler.triggerManual()
+    if (result?.status === 'busy') showBubble('我现在有点忙，稍后再试', 2500)
+  } catch (error) {
+    log('manual news error', error)
+    showBubble('时事热点暂时不可用，请稍后再试', 3200)
+  }
+}
+
 async function answerDailyBriefing({ fromVoice = false } = {}){
   if (!fromVoice && voiceBusy) return
   // 自动/上一次简报仍在取数或播报：不要改写全局来源标记，直接提示稍后再试。
@@ -1117,9 +1638,10 @@ async function answerReadScreen(){
     resetImgStyle()
     setState('error'); setTimeout(()=>{ if(currentState==='error') setState('idle') }, 1800)
   }finally{
+    const wasCancelled = cancelRequested
     voiceBusy = false
     cleanupMedia()
-    finishVoiceRound()   // 恢复唤醒监听
+    finishVoiceRound({ cancelled: wasCancelled })   // 取消后不得重新进入持续对话
   }
 }
 
@@ -1138,10 +1660,12 @@ async function answerReadClipboard(){
       await runReply('读一下 ' + cbUrl)   // 复用对话流程：LLM 识别 → read_webpage → 阅读器朗读
     }else{
       const tip = '剪贴板里没有网址，请先在浏览器地址栏复制网址，然后再说读一下或点这个按钮。'
-      showBubble('剪贴板里没有网址，请先在浏览器复制网址', 0)
+      const seq = showBubble('剪贴板里没有网址，请先在浏览器复制网址', 0)
       setState('speaking')
       await speakOut(tip, false)
-      setState('confirm'); setTimeout(()=>{ setState('idle'); hideBubble() }, 800)
+      if(cancelRequested || seq == null) return
+      setState('confirm')
+      scheduleBubbleHide(seq, 800, 'idle')
     }
   }catch(err){
     log('read-clipboard menu error', err)
@@ -1149,13 +1673,14 @@ async function answerReadClipboard(){
     resetImgStyle()
     setState('error'); setTimeout(()=>{ if(currentState==='error') setState('idle') }, 1800)
   }finally{
+    const wasCancelled = cancelRequested
     voiceBusy = false
     cleanupMedia()
-    finishVoiceRound()   // 恢复唤醒监听
+    finishVoiceRound({ cancelled: wasCancelled })   // 取消后不得重新进入持续对话
   }
 }
 
-function recordUntilSilence(){
+function recordUntilSilence(options = {}){
   return new Promise(async (resolve)=>{
     lastStopPhrase = null   // 重置：本轮是否被结束短语提前终止
     // 测试：有待注入 ASR → 免麦，直接给一个假 blob（不碰麦克风）
@@ -1163,7 +1688,7 @@ function recordUntilSilence(){
     let stream
     let partialTimer = null, sp = null   // 结束短语检测：轮询定时器 + PCM 采集节点，onstop 统一清理
     try{
-      stream = await navigator.mediaDevices.getUserMedia({
+      stream = await getUserMediaWithPreferredMic({
         audio: { echoCancellation: true, noiseSuppression: true },
       })
     }catch(e){ log('getUserMedia fail', e); resolve(null); return }
@@ -1210,19 +1735,17 @@ function recordUntilSilence(){
       resolve(cancelRequested ? null : (fakeInject ? new Blob(['x'], { type: 'audio/webm' }) : (blob.size > 500 ? blob : null)))   // 取消时丢弃；测试注入走假 blob
     }
     const buf = new Uint8Array(an.fftSize)
-    let silenceStart = 0, started = false, voiced = false, voiceStart = 0
-    // 自适应底噪（最小跟随器）+ 滞回阈值：实测部分麦克风说话 rms 仅 ~0.015、环境底噪 ~0.012，
-    // 固定阈值要么听不见（0.04 太高）要么把环境噪声当说话（0.010 太低）。
-    // 用最小跟随器稳定跟踪真实环境底噪（向下快捕获、向上极慢释放），再用「开口阈值」与「静音释放
-    // 阈值」分离的滞回：开口阈值保证说话能被听见，静音释放在能量回到基线附近时尽早结束。
-    // 注意：低信噪比麦克风（轻声说话与环境底噪能量重叠）无法靠能量可靠判停，此时 MAX_MS 兜底，
-    // 宁可多录几秒也绝不截断——这是「话没说完就停」问题的安全解。
-    let noiseFloor = 0          // 0 = 未初始化，首帧播种
-    let energyAvg = 0           // 平滑能量，抗单帧抖动
-    let speechFrames = 0        // 连续高于开口阈值的帧数，累计到门限才算真正开口（滤除噪声尖峰）
-    const SPEECH_CONFIRM = 5    // 约 5 帧（~80ms）连续高能量确认开口
-    const MAX_MS = 15000, SILENCE_MS = 2500, MIN_VOICE_MS = 1000   // 开口至少 1s 才允许静音停；静音 2.5s 判结束；最长 15s 兜底
+    // 能量 VAD：按毫秒平滑/确认，近期语音电平 + 底噪双门限；同一次停顿
+    // 冻结判停门限，避免底噪学习自我抬升。partial 文本仍在增长时可短暂
+    // 暂缓能量停录；低信噪比、无法区分语音与噪声时由 MAX_MS 兜底。
+    const vadState = createEnergyVad()
+    const partialGuard = createPartialActivityGuard()
+    const VAD_CFG = vadState.thresholds()
+    const MAX_MS = VAD_CFG.maxMs
+    const SILENCE_MS = VAD_CFG.silenceMs
     const t0 = Date.now()
+    vadState.start(t0, Number(options.initialNoiseFloor) || 0)
+    partialGuard.reset()
     log(`[vad] 录音开始 t0=${t0} MAX=${MAX_MS} SILENCE=${SILENCE_MS}`)
     mediaRecorder.start()
     inRecording = true
@@ -1271,29 +1794,59 @@ function recordUntilSilence(){
       return new Blob([buf], { type: 'audio/wav' })
     }
     let _partialInFlight = false
+    let _lastPartialResultAt = 0
+    let _holdLoggedFor = 0
+    let _stopConfirm = null
+    const _silenceMs = () => vadState.getState().silenceStart
+      ? Math.max(0, Date.now() - vadState.getState().silenceStart)
+      : 0
+    const _vadStarted = () => vadState.getState().started
+    const _vadVoiced = () => vadState.getState().voiced
+    const _vadVoiceStart = () => vadState.getState().voiceStart
+    const _tryStopByPhrase = (text, now, fromVad=false, grammar={}) => {
+      const result = updateStopConfirmation(_stopConfirm, {
+        text, now, silenceMs: _silenceMs(),
+        grammarText: grammar.text || '',
+        grammarConfidence: grammar.confidence || 0,
+      })
+      _stopConfirm = result.state
+      if(result.canceled) log('[vad] 结束短语后仍有新内容，取消停录候选')
+      if(!result.shouldStop) return false
+      const p = result.state?.signal?.phrase || '结束短语'
+      log(`[vad] 命中结束短语『${p}』停录 reason=${result.reason} fromVad=${fromVad}`)
+      lastStopPhrase = p
+      // 明确反馈“已经听见并停止录音”，区分未命中与 Whisper 识别等待。
+      showBubble('已听到结束指令，正在处理…', 0)
+      setState('thinking')
+      try{ mediaRecorder.stop() }catch(_){}
+      return true
+    }
     const _pollPartial = async () => {
       if(_partialInFlight || cancelRequested) return
-      if(!started || !voiced || (Date.now() - voiceStart) < 800) return   // 还没真正开口，不检测
+      if(!_vadStarted() || !_vadVoiced() || (Date.now() - _vadVoiceStart()) < 800) return   // 还没真正开口，不检测
       if(pcmRing.length < PCM_SR) return                                    // 至少 1s 数据
       _partialInFlight = true
       try{
         const win = pcmRing.slice(-PCM_SR * (PARTIAL_WINDOW_MS / 1000))
         const fd = new FormData(); fd.append('file', _buildWav(win), 'partial.wav')
-        const r = await fetch(API + '/voice/asr-partial', { method: 'POST', body: fd })
+        const r = await fetch(API + '/voice/asr-partial?detect_stop=1', { method: 'POST', body: fd })
         const j = await r.json().catch(() => ({}))
-        const text = (((j && j.data) || {}).text || '').trim()
-        if(cancelRequested) return
-        const p = matchStopPhrase(text)
-        if(p){
-          // 防误触关键：仅当 VAD 同时检测到能量回落的停顿（silenceStart 已置位且 >400ms）才停。
-          // 「我说完了演讲」时能量高 → silenceStart=0 → 不停；真正说完闭嘴才停。
-          if(silenceStart && (Date.now() - silenceStart) > 400){
-            log(`[vad] 命中结束短语『${p}』停录 partial=${JSON.stringify(text)}`)
-            lastStopPhrase = p
-            try{ mediaRecorder.stop() }catch(_){}
-            return
-          }
+        const data = (j && j.data) || {}
+        const text = (data.text || '').trim()
+        const grammar = {
+          text: (data.stop_text || '').trim(),
+          confidence: Number(data.stop_confidence || 0),
         }
+        if(grammar.text && grammar.text !== '[unk]'){
+          log(`[vad] 结束短语专用语法 candidate=${grammar.text} conf=${grammar.confidence}`)
+        }
+        if(cancelRequested) return
+        const observed = partialGuard.observe(text, Date.now())
+        _lastPartialResultAt = Date.now()
+        if(observed.grew && observed.newChars >= 2){
+          vadState.notifySpeechActivity(_lastPartialResultAt)
+        }
+        _tryStopByPhrase(text, Date.now(), false, grammar)
       }catch(_){}
       finally{ _partialInFlight = false }
     }
@@ -1308,34 +1861,29 @@ function recordUntilSilence(){
       for(let i=0;i<buf.length;i++){ const v=(buf[i]-128)/128; sum += v*v }
       const rms = Math.sqrt(sum / buf.length)
       const now = Date.now()
-      // 平滑能量：开口快速跟上、停顿较快回落，避免单帧尖峰/跌落误判
-      energyAvg = energyAvg === 0 ? rms : energyAvg * 0.55 + rms * 0.45
-      // 最小跟随器跟踪环境底噪：碰到更低能量立即捕获（fast attack），高于底噪时极慢上抬（slow release），
-      // 使底噪稳定代表真实环境噪声。跳过近零异常帧（设备瞬断），并限幅防止被拉到 0。
-      if(noiseFloor === 0){ noiseFloor = rms }
-      else if(rms < 0.001){ /* 近零异常帧，不更新 */ }
-      else if(rms < noiseFloor){ noiseFloor = rms }
-      else { noiseFloor += (rms - noiseFloor) * 0.002 }
-      noiseFloor = Math.min(Math.max(noiseFloor, 0.006), 0.06)
-      // 滞回：开口阈值 = 底噪+0.004（保证环境噪声本身不会触发说话）；
-      // 静音释放阈值 = 底噪+0.0015（停顿时能量回到基线附近才判静音，与开口阈值拉开差距防抖）。
-      const speakThr = Math.max(noiseFloor + 0.004, 0.010)
-      const silenceThr = noiseFloor + 0.0015
-      const speaking = energyAvg > speakThr
-      if(speaking){
-        if(++speechFrames >= SPEECH_CONFIRM){
-          voiced = true; silenceStart = 0
-          if(!started){ started = true; voiceStart = now }
+      const asrStable = partialGuard.isStable({ now, lastResultAt: _lastPartialResultAt })
+      vadState.setAsrStable(asrStable)
+      const st = vadState.update(rms, now)
+      // 注意：结束短语的宽限计时只在新的 partial 结果到达时推进，不能用空文本逐帧推进，
+      // 否则用户继续说话但下一次识别尚未返回时，可能被误判为“没有新增内容”而提前停录。
+      if(st.over){
+        const hold = st.reason === '静音SILENCE' && partialGuard.shouldHoldStop({
+          now,
+          silenceStart: st.silenceStart,
+          partialInFlight: _partialInFlight,
+          confirmAsr: st.pauseAsrAssisted,
+        })
+        if(hold){
+          if(_holdLoggedFor !== st.silenceStart){
+            _holdLoggedFor = st.silenceStart
+            log(`[vad] partial 仍有新内容/请求，暂缓能量停录 silenceDur=${st.silenceDur}`)
+          }
+          rafId = requestAnimationFrame(vad)
+          return
         }
-      } else {
-        speechFrames = 0
-        // 已开口后，能量跌回静音释放阈值以下才开始计静音（真正停顿才停录，环境噪声不会误触发）
-        if(started && !silenceStart && energyAvg < silenceThr) silenceStart = now
-      }
-      const over = (started && voiced && silenceStart && (now - silenceStart > SILENCE_MS) && (now - voiceStart > MIN_VOICE_MS)) || (now - t0 > MAX_MS)
-      if(over){
-        const reason = (now - t0 > MAX_MS) ? '超时MAX' : '静音SILENCE'
-        log(`[vad] 停止原因=${reason} avg=${energyAvg.toFixed(4)} spkThr=${speakThr.toFixed(4)} silThr=${silenceThr.toFixed(4)} silenceDur=${silenceStart?now-silenceStart:0} voiceDur=${started?now-voiceStart:0} 总时长=${now-t0}`)
+        const q = vadState.recentRawStats()
+        const pg = partialGuard.getState()
+        log(`[vad] 停止原因=${st.reason} avg=${st.energyAvg.toFixed(4)} spkThr=${st.speakThr.toFixed(4)} silThr=${st.silenceThr.toFixed(4)} floor=${st.noiseFloor.toFixed(4)} voiceRef=${st.voiceRef.toFixed(4)} silenceDur=${st.silenceDur} maxSilence=${Math.round(st.maxSilenceDur || 0)} pauses=${st.pauseCount} asrAssisted=${st.pauseAsrAssisted} partialInFlight=${_partialInFlight} lastGrowthAgo=${Number.isFinite(pg.lastGrowthAt) ? now-pg.lastGrowthAt : -1} raw5s(p50/p90/max)=${q.p50.toFixed(4)}/${q.p90.toFixed(4)}/${q.max.toFixed(4)} voiceDur=${st.voiceDur} 总时长=${now-t0}`)
         try{ mediaRecorder.stop() }catch(_){} return
       }
       rafId = requestAnimationFrame(vad)
@@ -1346,7 +1894,11 @@ function recordUntilSilence(){
 
 function ensureAudioCtx(){
   if(!audioCtx) audioCtx = new (window.AudioContext || window.webkitAudioContext)()
-  if(audioCtx.state === 'suspended') audioCtx.resume()
+  if(audioCtx.state === 'suspended'){
+    // resume() 是异步的；不等待就把 MediaElementSource 接进去，可能出现「进度在走但没声音」。
+    audioCtx.resume().catch(e => log('[audio] resume 失败:', e?.message || e))
+  }
+  return audioCtx
 }
 
 async function doAsr(blob){
@@ -1408,16 +1960,41 @@ async function doChat(text, sid){
   finally{ clearTimeout(t) }
 }
 
-async function doTts(text){
+async function doTts(text, options = {}){
+  const ctrl = new AbortController()
+  const timeout = setTimeout(() => ctrl.abort(new Error('tts timeout')), options.timeoutMs || 25000)
+  const onAbort = () => ctrl.abort(new Error('tts cancelled'))
+  if (options.signal) {
+    if (options.signal.aborted) ctrl.abort(options.signal.reason)
+    else options.signal.addEventListener('abort', onAbort, { once: true })
+  }
   try{
     const r = await fetch(API + '/voice/synthesize', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ text }),
+      signal: ctrl.signal,
     })
-    if(!r.ok) return null
-    return await r.blob()
-  }catch(e){ log('tts err', e); return null }
+    if(!r.ok){
+      // 400 多为「只有标点/符号，无可朗读内容」；429/500 为服务异常。记录状态便于排查。
+      log(`[tts] 合成失败 HTTP ${r.status} text=${JSON.stringify(String(text).slice(0, 40))}`)
+      return null
+    }
+    const blob = await r.blob()
+    // SAPI 空 WAV 只有 46 字节 WAV 头；这类 blob 播放出来是静音，按失败处理走浏览器兜底。
+    if(!blob || blob.size <= 1024 || (blob.type && !blob.type.startsWith('audio'))){
+      log(`[tts] 无效音频 blob size=${blob?.size} type=${blob?.type} text=${JSON.stringify(String(text).slice(0, 40))}`)
+      return null
+    }
+    return blob
+  }catch(e){
+    if (options.signal?.aborted || e?.name === 'AbortError') return null
+    log('tts err', e)
+    return null
+  }finally{
+    clearTimeout(timeout)
+    options.signal?.removeEventListener?.('abort', onAbort)
+  }
 }
 
 // NVDA 可用性缓存：null=未知 / true=可用 / false=不可用。
@@ -1432,7 +2009,10 @@ function _fallbackSpeak(text){
   return new Promise(resolve=>{
     try{
       if(!text || typeof window === 'undefined' || !('speechSynthesis' in window)){ resolve(); return }
+      // 纯标点/符号没有可发音内容，浏览器语音也只会静默或卡住，直接跳过
+      if(!/[\p{L}\p{N}]/u.test(String(text))){ resolve(); return }
       const u = new SpeechSynthesisUtterance(text); u.lang = 'zh-CN'; u.rate = 1
+      u.volume = currentSpeechVolume()
       const done = ()=>resolve()
       u.onend = done; u.onerror = done
       window.speechSynthesis.speak(u)
@@ -1442,13 +2022,13 @@ function _fallbackSpeak(text){
 }
 
 // NVDA 探测（带可用性缓存）：可用则让 NVDA 朗读并返回 true；不可用返回 false
-async function _tryNvda(text){
+async function _tryNvda(text, requestId = null){
   const now = Date.now()
   if(_nvdaState === false && (now - _nvdaProbeAt) < NVDA_CACHE_MS) return false
   try{
     const r = await fetch(API + '/voice/nvda-speak', {
       method: 'POST', headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ text }),
+      body: JSON.stringify({ text, owner: 'pet', ...(requestId ? { request_id: requestId } : {}) }),
     })
     const j = await r.json().catch(()=>({}))
     const d = (j && j.data) || {}
@@ -1460,21 +2040,55 @@ async function _tryNvda(text){
 }
 
 // 分句流式播放：立即并发合成前 WINDOW 句，第一句合成好就开口，后续句在播放期间补预取，无缝衔接
-async function _speakStreaming(text){
+async function _speakStreaming(text, speakGenAtStart = speechGen){
   const sentences = splitSentences(text)
   if(!sentences.length){ await sleep(1200); return }
+  const newsEpochAtStart = proactiveSpeechOwner === 'news' ? newsRunEpoch : null
+  const runAbort = new AbortController()
+  if(speechAbort && !speechAbort.signal.aborted) speechAbort.abort(new Error('new pet speech'))
+  speechAbort = runAbort
+  const cancelled = () => Boolean(cancelRequested
+    || speakGenAtStart !== speechGen
+    || (newsEpochAtStart !== null && (newsRunCancelled || newsEpochAtStart !== newsRunEpoch)))
   const prefetch = new Map()
-  const ensure = (i) => { if(i < sentences.length && !prefetch.has(i)) prefetch.set(i, doTts(sentences[i])) }
+  const ensure = (i) => {
+    if (cancelled()) {
+      if (!runAbort.signal.aborted) runAbort.abort(new Error('speech cancelled'))
+      return
+    }
+    if(i < sentences.length && !prefetch.has(i)) {
+      prefetch.set(i, doTts(sentences[i], { signal: runAbort.signal }))
+    }
+  }
+  const onCancel = () => {
+    if (cancelled() && !runAbort.signal.aborted) runAbort.abort(new Error('speech cancelled'))
+  }
+  window.addEventListener('sx-news-cancel', onCancel)
   for(let i = 0; i < Math.min(TTS_PREFETCH_WINDOW, sentences.length); i++) ensure(i)
+  try {
   for(let i = 0; i < sentences.length; i++){
-    if(cancelRequested) return
+    if(cancelled()) return
     ensure(i + TTS_PREFETCH_WINDOW)
     const blob = await (prefetch.get(i) || doTts(sentences[i]))
     prefetch.delete(i)
-    if(cancelRequested) return
-    if(blob){ await playWithEnergy(blob) }
+    if(cancelled()) return
+    if(blob){
+      try{
+        await playWithEnergy(blob, () => !cancelled())
+      }catch(e){
+        // 抢占/新播报造成的中止不能再启动浏览器兜底，否则旧声音会重新开口。
+        if(cancelled()) return
+        // 单句解码/播放失败不能中断整段：记录原因后用浏览器语音兜底该句，继续后面的句子
+        log(`[tts] 播放失败，降级浏览器语音: ${e?.name || ''} ${e?.message || e}`)
+        await _fallbackSpeak(sentences[i])
+      }
+    }
     else { await _fallbackSpeak(sentences[i]) }
-    if(cancelRequested) return
+    if(cancelled()) return
+  }
+  } finally {
+    window.removeEventListener('sx-news-cancel', onCancel)
+    if (cancelled() && !runAbort.signal.aborted) runAbort.abort(new Error('speech ended'))
   }
 }
 
@@ -1482,92 +2096,214 @@ async function _speakStreaming(text){
 // manageWake=true（非主流程，如问候/道别）时自行暂停/恢复唤醒；主流程内传 false。
 async function speakOut(text, manageWake=false){
   if(!text) return
-  text = decodePct(text)   // 统一兜底解码，覆盖桌宠朗读（NVDA + 自有 TTS）与气泡
-  const nvdaSpoken = await _tryNvda(text)
-  if(nvdaSpoken){
-    // NVDA 异步朗读：按字数估时长，等它大致读完再继续流程，
-    // 避免主流程立刻进入下一轮录音、盖住 NVDA 正在说的话
-    const hold = Math.min(15000, Math.max(1500, text.length * 220 + 600))
-    if(manageWake && wake) wake.pause()
-    await sleep(hold)
-    if(manageWake && wake){ try{ wake.resume() }catch(_){} }
+  text = humanReadableText(text)   // 先剥离 URL 再解码，避免读出 from_coordinate 等尾巴
+  const requestId = ++speechRequestSeq
+  const gen = ++speechGen
+  petSpeechRequests.add(requestId)
+  let claimed = true
+  try {
+    const result = await window.electron?.speechClaim?.(requestId, 'answer')
+    claimed = result?.granted !== false
+  } catch (_) { claimed = true }
+  if (!claimed || gen !== speechGen || requestId !== speechRequestSeq || !petSpeechRequests.has(requestId)) {
+    if (claimed) releasePetSpeechClaim(requestId)
+    petSpeechRequests.delete(requestId)
     return
   }
-  if(manageWake && wake) wake.pause()
-  try{
-    await _speakStreaming(text)
-  }catch(e){ log('speakOut err', e) }
+  // 同窗口新播报也必须立即停掉旧句和旧预取；不能只等代次检查而让当前音频继续播。
+  for(const oldId of petSpeechRequests){
+    if(oldId === requestId) continue
+    releasePetSpeechClaim(oldId)
+    petSpeechRequests.delete(oldId)
+  }
+  if(speechAbort && !speechAbort.signal.aborted){
+    try { speechAbort.abort(new Error('new pet speech')) } catch (_) {}
+  }
+  stopPetSpeechMedia()
+  currentSpeechRequest = requestId
+  // TTS 期间 KWS 已暂停；在实际开始播放前切换为仅停止词监听。
+  // 只接受明确停止命令，其他语音/自我播报不会进入 Agent。
+  if (!externalMainBusy && wake) {
+    try { wake.resume('stop-only') } catch (_) {}
+  }
+  const isCurrent = () => gen === speechGen && requestId === speechRequestSeq
+  let nvdaSpoken = false
+  try {
+    nvdaSpoken = await _tryNvda(text, requestId)
+    if(nvdaSpoken && !isCurrent()){
+      // 请求返回前已被停止/抢占，不能让迟到的 NVDA 朗读继续播放。
+      try { fetch(API + '/voice/nvda-cancel', { method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({owner:'pet',request_id:requestId}) }).catch(()=>{}) } catch(_) {}
+    }
+    if(!isCurrent()) return
+    if(nvdaSpoken){
+      // NVDA 异步朗读：按字数估时长，等它大致读完再继续流程，
+      // 避免主流程立刻进入下一轮录音、盖住 NVDA 正在说的话
+      const hold = Math.min(15000, Math.max(1500, text.length * 220 + 600))
+      const isNews = proactiveSpeechOwner === 'news'
+      const startedEpoch = newsRunEpoch
+      const startedAt = Date.now()
+      while (Date.now() - startedAt < hold) {
+        if (!isCurrent() || cancelRequested || (isNews && (newsRunCancelled || startedEpoch !== newsRunEpoch))) return
+        await sleep(120)
+      }
+      return
+    }
+    await _speakStreaming(text, gen)
+  }catch(e){ if(isCurrent()) log('speakOut err', e) }
   finally {
-    if(manageWake && wake){ try{ wake.resume() }catch(_){} }
+    const wasCurrent = isCurrent()
+    if (nvdaSpoken) {
+      const releaseOnly = wasCurrent && !cancelRequested
+      try { fetch(API + '/voice/nvda-cancel', { method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({owner:'pet',request_id:requestId,release_only:releaseOnly}) }).catch(()=>{}) } catch(_) {}
+    }
+    if (petSpeechRequests.has(requestId)) {
+      releasePetSpeechClaim(requestId)
+      petSpeechRequests.delete(requestId)
+    }
+    if(currentSpeechRequest === requestId) currentSpeechRequest = 0
+    if (wasCurrent) {
+      // 播报结束后先收回停止词麦克风；是否恢复正常唤醒由外层 voiceBusy/finishVoiceRound 决定。
+      if (wake && wake.mode === 'stop-only') {
+        try { wake.pause() } catch (_) {}
+      }
+      if(manageWake && wake){ try{ wake.resume() }catch(_){} }
+      if(speechAbort?.signal?.aborted) speechAbort = null
+    }
   }
 }
 
 // 用真实音频能量驱动形象动作（比固定正弦自然得多）
-async function playWithEnergy(blob){
-  ensureAudioCtx()
+async function playWithEnergy(blob, isCurrent = () => true){
+  const ctx = ensureAudioCtx()
+  // 等 AudioContext 从 suspended 恢复（最多 600ms）。设备切换/蓝牙断开后它可能一直挂起，
+  // 此时若仍接入 WebAudio 图会「进度在走但没声音」；改为直接 <audio> 输出可绕开。
+  if(ctx && ctx.state === 'suspended'){
+    await Promise.race([
+      ctx.resume().catch(()=>{}),
+      new Promise(r => setTimeout(r, 600)),
+    ])
+  }
+  // 等待 AudioContext 恢复期间可能已被主窗口/新播报抢占，不能再创建并起播旧音频。
+  if(!isCurrent()) throw Object.assign(new Error('speech superseded'), { name: 'AbortError' })
+  const useWebAudio = !!ctx && ctx.state === 'running'
   const url = URL.createObjectURL(blob)
-  currentAudio = new Audio(url)
-  currentAudio.volume = 1
-  let src, an, ct = null
+  const audio = new Audio(url)
+  currentAudio = audio
+  audio.volume = useWebAudio ? 1 : currentSpeechVolume()
+  currentSpeechGain = null
+  let src, an, speechGain, ct = null
+  let frameId = 0
+  let disposed = false
   try{
-    src = audioCtx.createMediaElementSource(currentAudio)
-    an = audioCtx.createAnalyser(); an.fftSize = 256
-    src.connect(an); an.connect(audioCtx.destination)
-    const data = new Uint8Array(an.fftSize)
+    if(useWebAudio){
+      src = ctx.createMediaElementSource(currentAudio)
+      speechGain = ctx.createGain()
+      speechGain.gain.value = currentSpeechVolume()
+      currentSpeechGain = speechGain
+      an = ctx.createAnalyser(); an.fftSize = 256
+      // 分析节点接在音量增益之后，静音时角色口型/能量动画也随实际声音收起。
+      src.connect(speechGain); speechGain.connect(an); an.connect(ctx.destination)
+    }
+    const data = an ? new Uint8Array(an.fftSize) : null
     energyActive = true
-    // 接管 transform：暂停 CSS 说话动画，由音量包络驱动
-    if(curImg){ curImg.classList.remove('anim-talk'); curImg.style.animation = 'none' }
+    // 接管 transform：WebAudio 可用时暂停 CSS 说话动画，由音量包络驱动；
+    // WebAudio 不可用时保留原有 CSS 说话动画（state=speaking 已添加），只是没有能量驱动。
+    if(curImg && an){ curImg.classList.remove('anim-talk'); curImg.style.animation = 'none' }
     let smooth = 0
+    let silentFrames = 0
+    let warnedSilent = false
     const loop = ()=>{
+      if(!an || disposed) return
       an.getByteTimeDomainData(data)
       let sum = 0
       for(let i=0;i<data.length;i++){ const v=(data[i]-128)/128; sum += v*v }
       let rms = Math.sqrt(sum / data.length)
       rms = Math.min(1, rms * 2.4)
+      if(rms < 0.01){ silentFrames++ } else { silentFrames = 0 }
+      // 约 1.5s 持续零能量：多半是输出设备/音频路由异常，落日志便于远程定位
+      if(!warnedSilent && silentFrames > 90 && !audio.paused){
+        warnedSilent = true
+        log(`[audio] 播放中持续无音频能量 ctx=${ctx.state} dev=${ctx.sinkId || 'default'} duration=${audio.duration}`)
+      }
       smooth = smooth * 0.55 + rms * 0.45            // 低通，避免抖动
       const scale = 1 + smooth * 0.13
       const ty = -smooth * 5
       if(curImg) curImg.style.transform = `translateY(${ty}px) scale(${scale})`
-      rafId = requestAnimationFrame(loop)
+      frameId = requestAnimationFrame(loop)
+      rafId = frameId
     }
     loop()
     await new Promise((resolve, reject)=>{
-      currentAudio.onended = resolve
-      currentAudio.onerror = reject
-      currentAudio.play().catch(reject)
-      // 取消时立即结束播报，不再等音频自然播完
-      ct = setInterval(()=>{ if(cancelRequested){ try{ currentAudio.pause() }catch(_){} resolve() } }, 120)
+      let settled = false
+      const done = () => {
+        if (settled) return
+        settled = true
+        if (resolveCurrentAudioEnd === done) resolveCurrentAudioEnd = null
+        resolve()
+      }
+      resolveCurrentAudioEnd = done
+      audio.onended = done
+      audio.onerror = () => {
+        if (settled) return
+        settled = true
+        if (resolveCurrentAudioEnd === done) resolveCurrentAudioEnd = null
+        reject(audio.error || new Error('audio element error'))
+      }
+      audio.play().catch(reject)
+      // 全局取消或当前新闻轮次取消时立即结束，不再等音频自然播完。
+      ct = setInterval(()=>{
+        if(cancelRequested || (proactiveSpeechOwner === 'news' && newsRunCancelled)){
+          try{ audio.pause() }catch(_){}
+          done()
+        }
+      }, 120)
     })
   }finally{
     if(ct) clearInterval(ct)
-    energyActive = false
-    cancelAnimationFrame(rafId)
-    resetImgStyle()
+    disposed = true
+    cancelAnimationFrame(frameId)
+    // 旧句被新播报替换时，不得复位新句形象或清空新 audio 句柄。
+    if(currentAudio === audio){
+      energyActive = false
+      resetImgStyle()
+      currentAudio = null
+      currentSpeechGain = null
+    }
+    try { src?.disconnect() } catch(_) {}
+    try { speechGain?.disconnect() } catch(_) {}
+    try { an?.disconnect() } catch(_) {}
     URL.revokeObjectURL(url)
-    currentAudio = null
   }
 }
 
 function cleanupMedia(){
   cancelAnimationFrame(rafId)
+  // 先释放等待中的 playWithEnergy，避免 currentAudio 被置空后 onended 永远不来。
+  try { resolveCurrentAudioEnd?.() } catch(_) {}
+  resolveCurrentAudioEnd = null
   try{ if(mediaRecorder && mediaRecorder.state !== 'inactive') mediaRecorder.stop() }catch(_){}
   if(currentAudio){ try{ currentAudio.pause() }catch(_){} currentAudio = null }
+  currentSpeechGain = null
   try{ if(typeof window !== 'undefined' && window.speechSynthesis) window.speechSynthesis.cancel() }catch(_){}
   energyActive = false
 }
 
 function sleep(ms){ return new Promise(r=>setTimeout(r, ms)) }
 
-// ── 项3/项2 测试入口 ───────────────────────────────────────────────
-// 正常使用完全不触发；仅在桌宠窗口 DevTools Console 调用 window.__petTest.xxx，
-// 或启动时设环境变量 VOICE_CALENDAR_SELFTEST=1 自动跑。
+// ── 项3/项2 测试入口（仅开发模式或 VOICE_CALENDAR_TEST_API=1）────────
+// 自测自动运行另需 VOICE_CALENDAR_SELFTEST=1；普通正式构建不安装 window.__petTest。
 // 桌宠 console 会被主进程转发到 crash.log，所以结果不开 DevTools 也能看。
 function setupTestHarness(){
+  // 正式安装包默认不暴露可注入 ASR、驱动页面状态或操作 TTS 的 window.__petTest。
+  // Vite 开发模式保留；独立 UAT 必须显式设置 VOICE_CALENDAR_TEST_API=1。
+  const testApiEnabled = import.meta.env.DEV ||
+    (window.electron?.petTestApiEnabled ? window.electron.petTestApiEnabled() : false)
+  if(!testApiEnabled) return
   // 观测唤醒暂停/恢复（项2 断言用）：包装一层打日志，不改变行为
   if(wake){
     const _p = wake.pause.bind(wake), _r = wake.resume.bind(wake)
-    wake.pause = function(){ _tlog('wake.pause() 调用'); return _p() }
-    wake.resume = function(){ _tlog('wake.resume() 调用'); return _r() }
+    wake.pause = function(){ _tlog('wake.pause() 调用 mode=', wake.mode); return _p() }
+    wake.resume = function(mode){ _tlog('wake.resume() 调用 mode=', mode || 'wake'); return _r(mode) }
   }
   const waitFor = (pred, timeout = 20000, interval = 120) => new Promise((res) => {
     const t0 = Date.now()
@@ -1579,6 +2315,12 @@ function setupTestHarness(){
   window.__petTest = {
     events: () => _testEvents.slice(),
     clear: () => { _testEvents.length = 0 },
+    pageState: () => ({ pageActive, navigating, voiceBusy, inRecording, externalMainBusy, continuePending: !!continueTimer, wakeMode: wake?.mode, wakeState: wake?.state?.value }),
+    showBubble: (text) => showBubble(text, 0),
+    hideBubble: () => hideBubble(),
+    enterTestPage: () => onPageEntered({ page: 'train12306', greeting: '', navigating: false }),
+    finishTestRound: () => finishVoiceRound(),
+    cancel: () => cancelVoiceFlow(),
 
     /** 项3：免麦注入一条低置信度(0.2) ASR，真实触发反问流程；随后用 answerConfirm 回应 */
     lowConf(text){
@@ -1607,18 +2349,22 @@ function setupTestHarness(){
       return !!(paused && resumed)
     },
 
-    /** 项2：播报期间唤醒应被压住（speakOut manageWake 路径：pause→播→resume） */
+    /** 播报期间仅监听停止词，结束后恢复正常唤醒。 */
     async wakeSpeak(text){
       if (voiceBusy) { _tlog('项2 wakeSpeak SKIP：voiceBusy=true'); return false }
+      cancelRequested = false   // 独立播报探针不继承上一轮人工取消标记
       const t0 = _testEvents.length
+      let stopModeObserved = false
+      const observer = setInterval(() => {
+        if (wake?.mode === 'stop-only') stopModeObserved = true
+      }, 40)
       _tlog('项2 speakOut(manageWake=true) 开始')
-      try { await speakOut(String(text || '声行自检播报，期间唤醒应被压住'), true) }
+      try { await speakOut(String(text || '声行自检播报，期间只监听停止词'), true) }
       catch (e) { _tlog('项2 speakOut 异常:', e && e.message) }
-      const seg = _testEvents.slice(t0).map(e => e.m).join(' || ')
-      const hasPause = /wake\.pause\(\) 调用/.test(seg)
-      const hasResume = /wake\.resume\(\) 调用/.test(seg)
-      _tlog('项2 speakOut 结束 hasPause=', hasPause, 'hasResume=', hasResume)
-      return !!(hasPause && hasResume)
+      finally { clearInterval(observer) }
+      const resumedWake = wake?.mode === 'wake' && wake?.state?.value === 'listening'
+      _tlog('项2 speakOut 结束 stopModeObserved=', stopModeObserved, 'resumedWake=', resumedWake)
+      return !!(stopModeObserved && resumedWake)
     },
 
     /** 一键自检：项2(ipcWake+wakeSpeak) + 项3(低置信度反问→确认是→得到回复)，打印 PASS/FAIL */

@@ -8,11 +8,29 @@ const { spawn, exec } = require('child_process')
 const http = require('http')
 const { toClipboardText, extractHttpUrl } = require('./clipboardText.cjs')
 const { registerComputerControlIpc } = require('./computerIpc.cjs')
+const { loadUserBackendEnv, resolveBackendDir, resolveBackendDbPath, resolveBackendPort } = require('./userEnv.cjs')
+const { createBackendSupervisor } = require('./backendSupervisor.cjs')
+const { createSpeechArbiter } = require('./speechArbiter.cjs')
+const { parseBackendResponse, observeSessionList, canCreateFirstSession } = require('./sessionBootstrap.cjs')
 const { normalizeAirlineBooking, buildAirlineFillScript } = require('./airlineBooking.cjs')
 
+// 必须在任何 userData 路径读取之前设置。Electron 首次解析该目录后会缓存位置；
+// 若先写 crash.log 再 setName('声行')，升级用户会被静默切到英文包名目录，
+// 表现为历史会话和用户 .env 全部“消失”。
+app.setName('声行')
+app.setAppUserModelId('com.shengxing.desktop')
+
 // ── 崩溃诊断：定位静默退出 ────────────────────────────────────────
+function resolveCrashLogPath() {
+  try { return path.join(app.getPath('userData'), 'crash.log') }
+  catch (_) { return path.join(require('os').tmpdir(), 'shengxing-crash.log') }
+}
+const crashLogPath = resolveCrashLogPath()
 let crashLog = null
-try { crashLog = fs.createWriteStream('D:\\timeplay\\crash.log', { flags: 'a' }) } catch (e) {}
+try {
+  crashLog = fs.createWriteStream(crashLogPath, { flags: 'a' })
+  crashLog.on('error', () => { try { crashLog.destroy() } catch (_) {} crashLog = null })
+} catch (e) {}
 function diag(s) { try { if (crashLog) crashLog.write(`[${new Date().toISOString()}] ${s}\n`) } catch (e) {} }
 diag('==== main 启动 ====')
 process.on('uncaughtException', (e) => diag('uncaughtException: ' + (e && e.stack ? e.stack : e)))
@@ -36,11 +54,7 @@ app.on('child-process-gone', (_e, details) => diag('child-process-gone: ' + JSON
 app.on('will-quit', () => { try { globalShortcut.unregisterAll() } catch (e) {} if (_clipWatchTimer) { clearInterval(_clipWatchTimer); _clipWatchTimer = null } diag('app will-quit') })
 app.on('window-all-closed', () => diag('app window-all-closed'))
 
-// 让 AppData 目录、任务栏等显示为中文产品名（须在 ready 前设置）
-app.setName('声行')
-// 统一 AppUserModelID：让 Windows 把主窗口和桌宠窗口正确归到同一个声行分组，
-// 配合桌宠的 skipTaskbar，避免桌宠在任务栏悬停预览里露出一块"网页"缩略图。
-app.setAppUserModelId('com.shengxing.desktop')
+// AppUserModelID 已在首次读取 userData 前设置，保证配置目录稳定为 %APPDATA%\声行。
 
 // 本地原生崩溃转储：只存 %APPDATA%\声行\Crashpad，不上传任何服务器。
 // 以前只有 render-process-gone 的 exitCode=-1，无法判断是 GPU、音频还是前端模块；
@@ -97,19 +111,35 @@ const isDev = !app.isPackaged || !!process.env.ELECTRON_DEV
 // ── 后端位置（可被环境变量覆盖）──────────────────────────────────────
 // 主进程位于 frontend/electron/，项目根 = 上两级；不硬编码盘符，项目整体搬迁后自动适配
 const PROJECT_ROOT = path.join(__dirname, '..', '..')
-const BACKEND_DIR =
-  process.env.VOICE_CALENDAR_BACKEND_DIR ||
-  path.join(PROJECT_ROOT, 'calendar_backend')
-const BACKEND_PORT = 8000
+const BACKEND_DIR = resolveBackendDir({
+  packaged: app.isPackaged,
+  resourcesPath: process.resourcesPath,
+  projectRoot: PROJECT_ROOT,
+  env: process.env,
+})
+const BACKEND_PORT = resolveBackendPort(process.env)
 const BACKEND_HOST = '127.0.0.1'
 
 let mainWindow = null
 let petWindow = null
+const speechArbiter = createSpeechArbiter()
 let backendProc = null
+let backendStartPromise = null
+let backendStartGeneration = 0
 let backendLogStream = null
 let registeredHotkey = ''   // 实际注册成功的全局快捷键（切换桌宠），供托盘菜单/提示展示
 let tray = null            // 系统托盘：关主窗口后驻留入口
 let isQuitting = false     // true 时 close 事件不再拦截，真正退出
+let backendStopping = false
+let backendRestartCount = 0
+let backendLastExitCode = null
+const backendSupervisor = createBackendSupervisor()
+async function ensureBackendReady() {
+  return backendSupervisor.ensure(startBackend, async () => {
+    const health = await checkBackendHealth()
+    return !!(health && health.status === 'ok')
+  })
+}
 
 // ── 外部看门狗：主进程被 TDR/原生崩溃整进程拖垮时自动重启 ──────────────
 // 原理：以 ELECTRON_RUN_AS_NODE 启动独立 watchdog.cjs，父 pid 传当前进程；
@@ -131,9 +161,24 @@ function writeWatchdogState() {
     fs.writeFileSync(watchdogStateFile, JSON.stringify({
       parentPid: process.pid,
       stopFile: watchdogStopFile,
-      logFile: 'D:\\timeplay\\crash.log',
+      logFile: crashLogPath,
       appExe: process.execPath,
-      appArgs: app.isPackaged ? [] : [path.join(__dirname, '..')],
+      // Preserve explicit profile/debug arguments across watchdog restarts.
+      // Otherwise an isolated test (or a user-launched custom profile) would
+      // silently reopen the default userData after a crash.
+      appArgs: (() => {
+        const args = process.argv.slice(1)
+        const kept = []
+        for (let i = 0; i < args.length; i++) {
+          const arg = args[i]
+          if (/^--(?:user-data-dir|remote-debugging-port)=/.test(arg)) {
+            kept.push(arg)
+          } else if (/^--(?:user-data-dir|remote-debugging-port)$/.test(arg) && i + 1 < args.length) {
+            kept.push(arg, args[++i])
+          }
+        }
+        return kept.concat(app.isPackaged ? [] : [path.join(__dirname, '..')])
+      })(),
       backendPid: backendProc ? backendProc.pid : null,
       backendPort: BACKEND_PORT,
     }), 'utf8')
@@ -213,7 +258,8 @@ function backendRequest(method, urlPath, body) {
         let buf = ''
         res.on('data', (c) => (buf += c))
         res.on('end', () => {
-          try { resolve(JSON.parse(buf)) } catch { resolve({}) }
+          try { resolve(parseBackendResponse(res.statusCode, buf)) }
+          catch (e) { reject(e) }
         })
       }
     )
@@ -228,17 +274,17 @@ function ensureActiveSession() {
   if (activeSessionId) return Promise.resolve(activeSessionId)
   if (_ensuringSession) return _ensuringSession
   _ensuringSession = (async () => {
-    let sessions = []
+    const listState = { listConfirmed: false, sessions: [] }
     try {
       // 后端可能尚未就绪（冷启动 / 崩后重启）：重试拉取会话列表，避免过早返回 null 让渲染端误选最新会话。
       for (let attempt = 0; attempt < 5; attempt++) {
         try {
           const list = await backendRequest('GET', '/agent/sessions')
-          sessions = (list && list.data) || []
-          if (sessions.length) break
+          if (observeSessionList(listState, list) && listState.sessions.length) break
         } catch (e) {}
         if (attempt < 4) await new Promise((r) => setTimeout(r, 350))
       }
+      const sessions = listState.sessions
       // 优先恢复上次活跃的会话（若仍存在）；否则取最近活跃的。避免重启后跳到别的被触碰过的会话。
       const persisted = loadPersistedActiveSession()
       if (persisted && sessions.some((s) => s.id === persisted)) {
@@ -252,6 +298,8 @@ function ensureActiveSession() {
         try { broadcastAll('chat:active-session-changed', activeSessionId) } catch (e) {}
         return activeSessionId
       }
+      // 只有至少一次成功确认列表为空，才允许创建；503/网络失败不能触发新建。
+      if (!canCreateFirstSession(listState, activeSessionId)) return activeSessionId
       const created = await backendRequest('POST', '/agent/sessions', { title: '新对话' })
       activeSessionId = created && created.data && created.data.id
       if (activeSessionId) { persistActiveSession(activeSessionId); try { broadcastAll('chat:active-session-changed', activeSessionId) } catch (e) {} }
@@ -301,17 +349,29 @@ function getFfmpegDir() {
   return null
 }
 
+function applyUserBackendEnv(env) {
+  // Installed packages never include the developer's .env. Users can supply
+  // their own keys in userData; explicit process/DB_PATH values win.
+  const envPath = path.join(app.getPath('userData'), '.env')
+  loadUserBackendEnv(env, envPath, (_loadedPath, loadedKeys) => {
+    diag('已加载用户后端配置（不记录值）: ' + envPath + ' keys=' + loadedKeys.join(','))
+  })
+}
+
 function buildBackendEnv() {
   const env = { ...process.env }
+  applyUserBackendEnv(env)
   const ffmpegDir = getFfmpegDir()
   if (ffmpegDir) env.PATH = ffmpegDir + ';' + (env.PATH || '')
   env.PYTHONIOENCODING = 'utf-8'
   env.PYTHONUTF8 = '1'
-  // 数据库持久化到 userData：避免 electron-builder 重新打包时把 resources/ 里的库覆盖成空库，
-  // 导致用户日程数据丢失。首次运行若 userData 无库但后端目录有现成库，则迁移过去。
+  // 数据库默认持久化到 userData；显式 DB_PATH（进程环境或用户 .env）优先。
+  // 只有默认 userData 库才执行首次迁移，绝不能覆盖外部测试/自定义库。
   try {
-    const userDb = path.join(app.getPath('userData'), 'calendar.db')
-    if (!fs.existsSync(userDb)) {
+    const userDataDir = app.getPath('userData')
+    const explicitDb = String(env.DB_PATH || '').trim()
+    const userDb = resolveBackendDbPath(env, userDataDir)
+    if (!explicitDb && !fs.existsSync(userDb)) {
       const srcDb = path.join(BACKEND_DIR, 'calendar.db')
       if (fs.existsSync(srcDb)) {
         try { fs.copyFileSync(srcDb, userDb); diag('首次迁移 calendar.db → userData: ' + userDb) } catch (e) { diag('迁移 calendar.db 失败: ' + e) }
@@ -373,7 +433,11 @@ function checkBackendHealth() {
 
 // 期望的用户库路径（与 buildBackendEnv 保持一致）
 function expectedUserDb() {
-  try { return path.join(app.getPath('userData'), 'calendar.db') } catch (e) { return null }
+  try {
+    const env = { ...process.env }
+    applyUserBackendEnv(env)
+    return resolveBackendDbPath(env, app.getPath('userData'))
+  } catch (e) { return null }
 }
 
 // 复用 8000 上已有后端前，确认它连的是当前用户库。
@@ -437,9 +501,10 @@ function findExecutable(name) {
 
 // 解析后端启动器，逐级兜底：
 //   1. VOICE_CALENDAR_PYTHON 环境变量（原有覆盖行为，最高优先级）
-//   2. 打包/项目内 .venv\Scripts\python.exe
-//   3. uv run：按需自动创建环境并按 requirements.txt 安装依赖（打包目录自带 requirements.txt，无需源项目树）
-//   4. 系统 python / py（最后兜底，已知本机可能缺依赖，仅作尽力而为）
+//   2. 打包 python-runtime\python.exe（基础解释器 + 同目录 Lib\site-packages）
+//   3. 打包/项目内 .venv\Scripts\python.exe
+//   4. uv run：开发环境自愈；正式包不依赖它
+//   5. 系统 python / py（最后兜底，已知本机可能缺依赖，仅作尽力而为）
 // 返回 { cmd, args, label }；全部不可用返回 null。
 // 背景：electron-builder 重打包时可能未把 resources/calendar_backend/.venv 拷进去，
 // 原先只检查 .venv，缺失就直接报「未找到 Python 解释器」并放弃启动后端。
@@ -448,6 +513,8 @@ function resolveBackendLauncher(backendDir) {
     const p = process.env.VOICE_CALENDAR_PYTHON
     if (fs.existsSync(p)) return { cmd: p, args: [], label: 'env VOICE_CALENDAR_PYTHON=' + p }
   }
+  const runtimePy = path.join(backendDir, 'python-runtime', 'python.exe')
+  if (fs.existsSync(runtimePy)) return { cmd: runtimePy, args: [], label: 'packaged python-runtime ' + runtimePy }
   const venvPy = path.join(backendDir, '.venv', 'Scripts', 'python.exe')
   if (fs.existsSync(venvPy)) return { cmd: venvPy, args: [], label: 'venv ' + venvPy }
   const uv = findExecutable('uv')
@@ -466,7 +533,29 @@ function resolveBackendLauncher(backendDir) {
 }
 
 // ── 启动后端 ────────────────────────────────────────────────────────
-async function startBackend() {
+function startBackend() {
+  // 探活/清理/spawn 互斥；进程异常退出时会使旧等待立即失效，允许定时重启。
+  if (backendStartPromise) return backendStartPromise
+  const generation = ++backendStartGeneration
+  const promise = startBackendOnce(generation)
+  backendStartPromise = promise
+  promise.finally(() => {
+    if (backendStartGeneration === generation && backendStartPromise === promise) {
+      backendStartPromise = null
+    }
+  }).catch(() => { /* startBackendOnce 返回 false；防止 finally 链产生未处理拒绝 */ })
+  return promise
+}
+
+function invalidateBackendStart(generation) {
+  if (generation !== backendStartGeneration) return
+  backendStartGeneration += 1
+  backendStartPromise = null
+}
+
+async function startBackendOnce(generation) {
+  // 进程句柄存在不等于健康；无响应时给它一次恢复窗口，不能立即向 UI 报告成功。
+  if (backendProc) return waitBackend(5000)
   openBackendLog()
   if (await isPortOpen(BACKEND_PORT)) {
     if (await canReuseExistingBackend()) {
@@ -512,7 +601,25 @@ async function startBackend() {
   backendProc.on('exit', (code) => {
     logBackend(`后端进程退出，code=${code}\n`)
     backendProc = null
+    backendLastExitCode = code
+    // 即使 waitBackend 的 90 秒探测尚未结束，也不能让旧 Promise 挡住重启。
+    if (!backendStopping && !isQuitting) {
+      invalidateBackendStart(generation)
+      backendSupervisor.invalidateStarting()
+    }
     writeWatchdogState()
+    if (backendStopping || isQuitting) return
+    backendRestartCount += 1
+    const scheduled = backendSupervisor.scheduleRestart(1200, async () => {
+      if (backendStopping || isQuitting) return false
+      const ok = await startBackend()
+      if (ok) {
+        backendRestartCount = 0
+        backendSupervisor.resetFailures()
+      }
+      return ok
+    })
+    if (!scheduled) logBackend('后端重启已达频率上限或已有待执行重启，等待下一次对话前恢复\n')
   })
   // uv 首次运行需下载解释器 + 安装依赖，给更长超时；其它走默认 90s
   return waitBackend(launcher.label.startsWith('uv') ? 150000 : 90000)
@@ -520,6 +627,8 @@ async function startBackend() {
 
 // ── 关闭后端（杀进程树）────────────────────────────────────────────
 function killBackend() {
+  backendStopping = true
+  backendSupervisor.resetFailures()
   if (backendProc) {
     const pid = backendProc.pid
     try { backendProc.kill() } catch (e) {}
@@ -587,22 +696,9 @@ function showMain() {
 function togglePet() {
   if (!petWindow || petWindow.isDestroyed()) { createPetWindow(); return }
   if (petWindow.isVisible()) {
-    petWindow.hide()
-    stopPetHitPoll()
-    petMouseOver = false; petMenuOpen = false; petDragging = false; lastPetIgnore = null   // 重置，下次显示默认穿透
-    try { petWindow.webContents.send('pet:wake-pause') } catch (e) {}
-    diag('桌宠已隐藏')
+    hidePetWindow('托盘/快捷键')
   } else {
-    petMouseOver = false; lastPetIgnore = null   // 显示时先按穿透处理，主进程命中轮询会按实际悬停修正
-    applyPetClickThrough()
-    startPetHitPoll()
-    petWindow.show()
-    // 从隐藏恢复时重新断言置顶（hide/show 过程中 TOPMOST 可能被系统清掉）
-    try { petWindow.setAlwaysOnTop(true, 'floating') } catch (e) {}
-    assertPetTopmost(petWindow)
-    try { petWindow.webContents.send('pet:wake-resume') } catch (e) {}
-    try { petWindow.webContents.send('pet:shown') } catch (e) {}   // 召唤出来 → 桌宠挥手打招呼
-    diag('桌宠已显示')
+    showPetWindow('托盘/快捷键')
   }
 }
 function quitApp() {
@@ -621,7 +717,7 @@ function createWindow() {
     height: 760,
     minWidth: 900,
     minHeight: 600,
-    title: '声行',
+    title: '声行：面向视障者与老年人的语音日程与出行辅助系统',
     icon: path.join(__dirname, 'app-icon.ico'),
     backgroundColor: '#f5f7fa',
     autoHideMenuBar: true,
@@ -658,7 +754,7 @@ function createWindow() {
       if (!tray) createTray()
     }
   })
-  mainWindow.on('closed', () => { mainWindow = null })
+  mainWindow.on('closed', () => { speechArbiter.releaseOwner('main'); mainWindow = null })
   attachCrashRecovery(mainWindow, 'main')
   mainWindow.webContents.on('unresponsive', () => {
     let url = ''
@@ -695,8 +791,33 @@ let assertPetTopmost = () => {}
 // 取鼠标左键 / Esc 状态原始值（GetAsyncKeyState；koffi 加载失败时为 null，菜单外部关闭自动降级，不影响窗口内关闭）
 let getLButtonState = null
 let getEscState = null
+let koffiLoadedFrom = ''
+function loadKoffiForMainProcess() {
+  const platform = `${process.platform}_${process.arch}`
+  const candidates = [
+    // electron-builder.yml 的 extraResources 会把原生模块放到这里（asar 外）。
+    path.join(process.resourcesPath || '', 'koffi', platform, 'koffi.node'),
+    // asarUnpack 的常见位置；直接 require .node，绕开 asar 内可选依赖解析。
+    path.join(process.resourcesPath || '', 'app.asar.unpacked', 'node_modules', '@koromix', `koffi-${process.platform}-${process.arch}`, 'index.js'),
+    // 开发环境 / 未走 extraResources 的目录式构建。
+    path.join(__dirname, '..', 'node_modules', '@koromix', `koffi-${process.platform}-${process.arch}`, 'index.js'),
+  ]
+  for (const candidate of candidates) {
+    if (!candidate || !fs.existsSync(candidate)) continue
+    try {
+      const native = require(candidate)
+      koffiLoadedFrom = candidate
+      return native
+    } catch (e) {
+      diag('koffi candidate failed: ' + candidate + ' ' + e)
+    }
+  }
+  koffiLoadedFrom = 'require(koffi)'
+  return require('koffi')
+}
 try {
-  const koffi = require('koffi')
+  const koffi = loadKoffiForMainProcess()
+  diag('koffi loaded: ' + koffiLoadedFrom)
   const user32 = koffi.load('user32.dll')
   const GetWindowLongPtrW = user32.func('GetWindowLongPtrW', 'int64', ['intptr', 'int'])
   const SetWindowLongPtrW = user32.func('SetWindowLongPtrW', 'int64', ['intptr', 'int', 'int64'])
@@ -751,7 +872,11 @@ function stopMenuCloseWatch() {
 }
 function startMenuCloseWatch() {
   stopMenuCloseWatch()
-  if (!getLButtonState || !petWindow || petWindow.isDestroyed()) return
+  if (!getLButtonState || !petWindow || petWindow.isDestroyed()) {
+    diag(`menu-watch: 未启动（koffi=${!!getLButtonState}, petWindow=${!!petWindow}）；窗口外点击将无法关闭菜单`)
+    return
+  }
+  diag('menu-watch: 已启动（全局鼠标/Esc 监视）')
   getLButtonState()  // 清掉「自上次调用以来按过」的低位
   if (getEscState) getEscState()   // 同上，清掉 Esc 历史位，避免菜单刚打开就被旧按键关掉
   let prevDown = false
@@ -772,17 +897,21 @@ function startMenuCloseWatch() {
       const b = petWindow.getBounds()
       const inWindow = cursor.x >= b.x && cursor.x < b.x + b.width &&
                        cursor.y >= b.y && cursor.y < b.y + b.height
-      if (!inWindow) {
-        const st = getLButtonState()
-        const down = (st & 0x8000) !== 0          // 当前按下
-        const pressedSince = (st & 0x0001) !== 0  // 自上次轮询以来按过（覆盖极快点击）
-        if (down || pressedSince || (!prevDown && down)) {
-          petWindow.webContents.send('pet:hide-menu')
-          stopMenuCloseWatch()
-          return
-        }
+      // 每轮只读取一次：低位「自上次调用以来按过」会被读取清除，
+      // 同一轮重复调用可能把一次短点击的历史位丢掉。
+      const st = getLButtonState()
+      const down = (st & 0x8000) !== 0          // 当前按下
+      const pressedSince = (st & 0x0001) !== 0  // 自上次轮询以来按过（覆盖极快点击）
+      if (down || pressedSince) {
+        diag(`menu-watch: lbutton=${st} down=${down} pressedSince=${pressedSince} inWindow=${inWindow} cursor=${cursor.x},${cursor.y} bounds=${b.x},${b.y},${b.width},${b.height}`)
       }
-      prevDown = (getLButtonState() & 0x8000) !== 0
+      if (!inWindow && (down || pressedSince || (!prevDown && down))) {
+        diag('menu-watch: 外部左键 → 发送 pet:hide-menu')
+        petWindow.webContents.send('pet:hide-menu')
+        stopMenuCloseWatch()
+        return
+      }
+      prevDown = down
     } catch (e) { diag('menu watch err: ' + e) }
   }, 40)
 }
@@ -805,7 +934,59 @@ function applyPetClickThrough() {
   const passthrough = !petDragging && !petMenuOpen && !petMouseOver
   if (passthrough === lastPetIgnore) return
   lastPetIgnore = passthrough
-  try { petWindow.setIgnoreMouseEvents(passthrough, { forward: true }) } catch (e) { diag('pet setIgnoreMouseEvents err ' + e) }
+  try {
+    petWindow.setIgnoreMouseEvents(passthrough, { forward: true })
+    diag(`pet mouse-through=${passthrough} dragging=${petDragging} menu=${petMenuOpen} over=${petMouseOver}`)
+  } catch (e) { diag('pet setIgnoreMouseEvents err ' + e) }
+}
+function updatePetHitTest() {
+  if (!petWindow || petWindow.isDestroyed() || !petWindow.isVisible() || petDragging) return
+  try {
+    const cursor = screen.getCursorScreenPoint()
+    const [wx, wy] = petWindow.getPosition()
+    const hit = petHitRects.some(r => Number.isFinite(r.x) && Number.isFinite(r.y) &&
+      Number.isFinite(r.width) && Number.isFinite(r.height) &&
+      cursor.x >= wx + r.x && cursor.x < wx + r.x + r.width &&
+      cursor.y >= wy + r.y && cursor.y < wy + r.y + r.height)
+    if (hit !== petMouseOver) {
+      petMouseOver = hit
+      applyPetClickThrough()
+    }
+  } catch (e) { diag('pet hit-test err ' + e) }
+}
+function resetPetInteractionState() {
+  petMouseOver = false
+  petMenuOpen = false
+  petDragging = false
+  lastPetIgnore = null
+  stopMenuCloseWatch()
+}
+function hidePetWindow(source = 'hide') {
+  if (!petWindow || petWindow.isDestroyed()) return
+  petWindow.hide()
+  stopPetHitPoll()
+  resetPetInteractionState()
+  applyPetClickThrough()
+  try { petWindow.webContents.send('pet:wake-pause') } catch (e) {}
+  try { petWindow.webContents.send('pet:interaction-reset') } catch (e) {}
+  diag(`桌宠已隐藏（${source}）`)
+}
+function showPetWindow(source = 'show') {
+  if (!petWindow || petWindow.isDestroyed()) { createPetWindow(); return }
+  resetPetInteractionState()
+  applyPetClickThrough()
+  petWindow.show()
+  try { petWindow.setAlwaysOnTop(true, 'floating') } catch (e) {}
+  assertPetTopmost(petWindow)
+  startPetHitPoll()
+  updatePetHitTest()
+  try { petWindow.webContents.send('pet:wake-resume') } catch (e) {}
+  try { petWindow.webContents.send('pet:shown') } catch (e) {}
+  // Windows 的 hide/show 可能让穿透样式或命中位置滞后；显示后多次复核，
+  // 即使鼠标停在头像上完全不动，也能恢复接收事件。
+  setTimeout(updatePetHitTest, 120)
+  setTimeout(updatePetHitTest, 450)
+  diag(`桌宠已显示（${source}）`)
 }
 function startPetHitPoll() {
   stopPetHitPoll()
@@ -917,7 +1098,7 @@ function createPetWindow() {
     if (isMainFrame) diag(`pet did-fail-load code=${errorCode} desc=${errorDescription} url=${validatedURL}`)
   })
   petWindow.webContents.on('crashed', (_e, killed) => diag('pet wc crashed killed=' + killed))
-  petWindow.on('closed', () => { diag('petWindow closed'); stopPetHitPoll(); stopPetTopmostWatch(); petWindow = null })
+  petWindow.on('closed', () => { speechArbiter.releaseOwner('pet'); diag('petWindow closed'); stopPetHitPoll(); stopPetTopmostWatch(); petWindow = null })
 }
 
 // ── 进入服务页自动问候 + 导航态：12306 / 携程 / 飞猪 / 去哪儿 / 高德 ──
@@ -964,7 +1145,8 @@ function notifyPageEntered(url, fromPet) {
 // ── 携程航班：交给系统默认浏览器打开 ──────────────────────────────
 // 说明：携程 whaleguard 风控会拦截 Electron 内嵌窗口（返回白屏 blockId），
 // 反检测也无法稳定绕过，因此直接用系统默认浏览器打开航线+日期预填好的携程列表页，确保能正常查看。
-// 2026-12-17 实测：带尾缀 0 的旧格式会重定向到首页；连字符格式可正确保留航线和日期。
+// 携程当前有效深链（实测 2026-12-12）：/online/list/oneway-{机场码小写}-{机场码小写}
+// 带尾缀 0（wuh0-tfu0）与斜杠式 /oneway/wuh0-tfu0 都会重定向到首页并显示无关默认机场
 function ctripListUrl(from, to, date) {
   const f = String(from || '').toLowerCase()
   const t = String(to || '').toLowerCase()
@@ -1038,13 +1220,21 @@ ipcMain.handle('open-airline-booking', async (_evt, payload) => {
 
 // ── 通用外链打开：agent 播报里出现的 12306/携程/高德等链接，盲人看不见也复制不了，
 //    直接帮用户用系统默认浏览器打开（查看 / 付款 / 导航都在浏览器或官方 App 完成）。──
-ipcMain.handle('open-external-url', (evt, url) => {
+ipcMain.handle('open-external-url', async (evt, url) => {
   if (typeof url === 'string' && /^https?:\/\//i.test(url)) {
-    shell.openExternal(url)
-    notifyPageEntered(url, senderIsPet(evt.sender))   // 服务页 → 桌宠自动问候 / 进入页面模式
-    return true
+    let host = ''
+    try { host = new URL(url).hostname } catch { host = 'invalid-url' }
+    try {
+      await shell.openExternal(url)
+      diag(`[external-url] opened host=${host} sender=${senderIsPet(evt.sender) ? 'pet' : 'chat'}`)
+      notifyPageEntered(url, senderIsPet(evt.sender))   // 服务页 → 桌宠自动问候 / 进入页面模式
+      return { ok: true, host }
+    } catch (e) {
+      diag(`[external-url] FAILED host=${host} error=${e && e.message ? e.message : String(e)}`)
+      return { ok: false, host, error: e && e.message ? e.message : String(e) }
+    }
   }
-  return false
+  return { ok: false, error: 'invalid url' }
 })
 
 // ── 网页阅读器：在应用内打开网页 → Readability 去噪提取正文 → 分段朗读 ──
@@ -1302,9 +1492,13 @@ ipcMain.on('pet:bubble-hover', (_evt, active) => {
   const [nx, ny] = clampPetToScreen(x, bottom - targetH, targetH)
   petWindow.setBounds({ x: nx, y: ny, width: PET_W, height: targetH })   // 宽度固定，绝不写漂移值
 })
-// 主窗口 → 桌宠：显示气泡文本（聊天朗读同步）
-ipcMain.on('pet:show-bubble', (_evt, text) => {
-  if (petWindow && !petWindow.isDestroyed()) petWindow.webContents.send('pet:bubble', text)
+// 主窗口 → 桌宠：显示气泡文本（聊天朗读同步），token 用于播报结束时精确收起
+ipcMain.on('pet:show-bubble', (_evt, text, token) => {
+  if (petWindow && !petWindow.isDestroyed()) petWindow.webContents.send('pet:bubble', text, token)
+})
+// 主窗口 → 桌宠：朗读结束/停止，请求收起气泡（由渲染层核对 token）
+ipcMain.on('pet:hide-bubble', (_evt, token) => {
+  if (petWindow && !petWindow.isDestroyed()) petWindow.webContents.send('pet:bubble-hide', token)
 })
 // 主窗口 → 桌宠：唤醒后让桌宠开始桌面语音流程（不打开聊天页）
 ipcMain.on('pet:start-voice', () => {
@@ -1322,11 +1516,19 @@ ipcMain.on('pet:mouse-over', (_evt, over) => {
 })
 // 桌宠 → 主进程：上报交互区矩形（头像/气泡/菜单，CSS px 相对窗口客户区），供主进程全局命中轮询用
 ipcMain.on('pet:rects', (_evt, rects) => {
-  if (Array.isArray(rects)) petHitRects = rects
+  if (Array.isArray(rects)) {
+    petHitRects = rects
+    // 显示后矩形可能晚于 show 到达；收到即重算，不依赖鼠标再次移动。
+    updatePetHitTest()
+  }
 })
 // 桌宠 → 主进程：拖动开始/结束。拖动期间强制接收鼠标，避免光标移出头像矩形时被切回穿透导致拖动中断
 ipcMain.on('pet:drag-start', () => { petDragging = true; applyPetClickThrough() })
-ipcMain.on('pet:drag-end', () => { petDragging = false; applyPetClickThrough() })
+ipcMain.on('pet:drag-end', () => {
+  petDragging = false
+  updatePetHitTest()
+  applyPetClickThrough()
+})
 // 桌宠 → 主进程：右键菜单已显示 / 已关闭 → 启停「点窗口外自动关菜单」监视
 // 菜单打开期间强制接收鼠标（否则穿透会让菜单点不到），关闭后恢复按悬停判定
 ipcMain.on('pet:menu-shown', () => { petMenuOpen = true; applyPetClickThrough(); startMenuCloseWatch() })
@@ -1339,6 +1541,29 @@ ipcMain.on('pet:voice-end', () => {
 ipcMain.on('pet:wake-state', (_evt, state) => {
   if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send('pet:wake-state', state)
 })
+// ── 跨窗口声音仲裁：只停另一个 renderer 的声音，不改变页面/任务状态 ──
+function speechOwnerForEvent(evt) {
+  if (mainWindow && !mainWindow.isDestroyed() && evt.sender === mainWindow.webContents) return 'main'
+  if (petWindow && !petWindow.isDestroyed() && evt.sender === petWindow.webContents) return 'pet'
+  return null
+}
+ipcMain.handle('speech:claim', (evt, requestId, kind) => {
+  const owner = speechOwnerForEvent(evt)
+  const result = speechArbiter.claim(owner, kind, requestId)
+  if (!result.granted) return result
+  const previousRequestId = result.preemptedRequestId
+  if (result.preemptOwner === 'main' && mainWindow && !mainWindow.isDestroyed()) {
+    mainWindow.webContents.send('speech:preempt-main', previousRequestId)
+  } else if (result.preemptOwner === 'pet' && petWindow && !petWindow.isDestroyed()) {
+    petWindow.webContents.send('speech:preempt-pet', previousRequestId)
+  }
+  return result
+})
+ipcMain.on('speech:release', (evt, requestId) => {
+  const owner = speechOwnerForEvent(evt)
+  if (owner) speechArbiter.release(owner, requestId)
+})
+
 // 主窗口 → 桌宠：暂停/恢复唤醒（日程/对话录音时让麦，结束后恢复）
 ipcMain.on('pet:wake-pause', () => {
   if (petWindow && !petWindow.isDestroyed()) petWindow.webContents.send('pet:wake-pause')
@@ -1358,16 +1583,20 @@ ipcMain.on('pet:open-main', () => {
 ipcMain.on('pet:quit', () => { quitApp() })
 // 桌宠 → 主进程：右键菜单「隐藏桌宠」
 ipcMain.on('pet:hide', () => {
-  if (petWindow && !petWindow.isDestroyed()) {
-    petWindow.hide()
-    stopPetHitPoll()
-    petMouseOver = false; petMenuOpen = false; petDragging = false; lastPetIgnore = null
-    try { petWindow.webContents.send('pet:wake-pause') } catch (e) {}
-    diag('桌宠已隐藏（右键菜单）')
-  }
+  hidePetWindow('右键菜单')
 })
 
 // ── 智能助手会话跨窗口同步（桌宠/助手共用同一 activeSessionId）──────────
+ipcMain.handle('backend:ensure-ready', async () => {
+  const ok = await ensureBackendReady()
+  return { ok, restartCount: backendRestartCount, lastExitCode: backendLastExitCode }
+})
+ipcMain.handle('backend:status', async () => ({
+  healthy: !!(await checkBackendHealth()),
+  supervised: !!backendProc,
+  restartCount: backendRestartCount,
+  lastExitCode: backendLastExitCode,
+}))
 ipcMain.handle('chat:get-active-session', async () => ensureActiveSession())
 ipcMain.on('chat:set-active-session', (_evt, id) => {
   if (!id || id === activeSessionId) return

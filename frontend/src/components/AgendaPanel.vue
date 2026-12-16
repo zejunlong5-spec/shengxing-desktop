@@ -159,18 +159,38 @@
           </div>
 
           <template v-if="airportSubMode === 'flight'">
-            <div class="trip-row">
+            <div class="trip-row airport-row">
               <span class="trip-label">出发</span>
-              <LetterSelect v-model="fromAirportCountry" placeholder="国家" :options="airportCountryOptions" class="trip-ctrl" @change="onFromAirportCountryChange" />
-              <LetterSelect v-model="fromAirportCity" placeholder="城市" :options="fromAirportCityOptions" class="trip-ctrl" @change="onFromAirportCityChange" />
-              <LetterSelect v-model="fromAirport" placeholder="机场" :options="fromAirportOptions" class="trip-ctrl" />
+              <LetterSelect v-model="fromAirportCountry" placeholder="国家" :options="airportCountryOptions" class="trip-ctrl airport-country" @change="onFromAirportCountryChange" />
+              <LetterSelect v-model="fromAirportCity" placeholder="城市" :options="fromAirportCityOptions" class="trip-ctrl airport-city" @change="onFromAirportCityChange" />
+              <el-select v-model="fromAirport" placeholder="机场名/城市/三字码" size="small" clearable
+                         filterable remote allow-create default-first-option class="trip-ctrl airport-name-input"
+                         popper-class="airport-select-popper" :loading="airportSearching.from"
+                         :remote-method="(q) => searchAirports(true, q)"
+                         no-data-text="输入机场名、城市或三字码搜索"
+                         @visible-change="(open) => onAirportDropdownVisible(true, open)"
+                         @change="fromAirportResolved = null" @keyup.enter="doFlightQuery">
+                <el-option v-for="a in fromAirportOptions" :key="a.value" :label="a.label" :value="a.value">
+                  <span>{{ a.detailLabel }}</span>
+                </el-option>
+              </el-select>
               <el-date-picker v-model="flightDate" type="date" size="small" value-format="YYYY-MM-DD" placeholder="出发日期" class="trip-date" />
             </div>
-            <div class="trip-row">
+            <div class="trip-row airport-row">
               <span class="trip-label">到达</span>
-              <LetterSelect v-model="toAirportCountry" placeholder="国家" :options="airportCountryOptions" class="trip-ctrl" @change="onToAirportCountryChange" />
-              <LetterSelect v-model="toAirportCity" placeholder="城市" :options="toAirportCityOptions" class="trip-ctrl" @change="onToAirportCityChange" />
-              <LetterSelect v-model="toAirport" placeholder="机场" :options="toAirportOptions" class="trip-ctrl" />
+              <LetterSelect v-model="toAirportCountry" placeholder="国家" :options="airportCountryOptions" class="trip-ctrl airport-country" @change="onToAirportCountryChange" />
+              <LetterSelect v-model="toAirportCity" placeholder="城市" :options="toAirportCityOptions" class="trip-ctrl airport-city" @change="onToAirportCityChange" />
+              <el-select v-model="toAirport" placeholder="机场名/城市/三字码" size="small" clearable
+                         filterable remote allow-create default-first-option class="trip-ctrl airport-name-input"
+                         popper-class="airport-select-popper" :loading="airportSearching.to"
+                         :remote-method="(q) => searchAirports(false, q)"
+                         no-data-text="输入机场名、城市或三字码搜索"
+                         @visible-change="(open) => onAirportDropdownVisible(false, open)"
+                         @change="toAirportResolved = null" @keyup.enter="doFlightQuery">
+                <el-option v-for="a in toAirportOptions" :key="a.value" :label="a.label" :value="a.value">
+                  <span>{{ a.detailLabel }}</span>
+                </el-option>
+              </el-select>
               <el-button type="primary" size="small" :loading="store.flightLoading" class="trip-btn" @click="doFlightQuery">查询机票</el-button>
             </div>
             <div class="trip-row">
@@ -201,26 +221,45 @@
         </div>
 
         <template v-if="transitMode === 'train'">
-        <el-alert v-if="store.trainQueryResults && store.trainQueryResults.method === 'fallback'" type="warning" :closable="false" show-icon
-                  :title="store.trainQueryResults.hint || '12306 查询失败，当前为占位数据'"
+        <el-alert v-if="trainQueryWarning" type="warning" :closable="false" show-icon
+                  :title="trainQueryWarning"
                   style="margin-bottom:8px;font-size:12px" />
         <div v-for="(day, di) in trainQueryDays" :key="di" class="day-group">
           <div class="day-label">{{ mmdd(day.date) }} {{ weekdayOf(day.date) }}</div>
-          <div v-if="!day.trains || !day.trains.length" class="muted small" style="padding:4px 0">当日无车次</div>
+          <div v-if="!day.trains || !day.trains.length" class="muted small station-empty" style="padding:4px 0"
+               :class="{ 'flight-error': day.query_error && day.query_error !== 'no_trains' }">
+            <span>{{ trainEmptyText(day) }}</span>
+            <el-button v-if="day.from_station_filtered_count" link type="primary" size="small"
+                       @click="queryAllCityStations('from')">
+              查看{{ fromCity }}全市各站出发（另有 {{ day.from_station_filtered_count }} 趟）
+            </el-button>
+            <el-button v-if="day.to_station_filtered_count" link type="primary" size="small"
+                       @click="queryAllCityStations('to')">
+              查看{{ toCity }}全市各站到达（另有 {{ day.to_station_filtered_count }} 趟）
+            </el-button>
+          </div>
           <div v-else class="trains">
-            <div v-for="(tr, k) in day.trains" :key="tr.train_no || k" class="train-row">
+            <div v-if="day.from_station_filtered_count || day.to_station_filtered_count" class="station-filter-hint">
+              <span>已隐藏不属于所选车站的同城车次。</span>
+              <el-button v-if="day.from_station_filtered_count" link type="primary" size="small"
+                         @click="queryAllCityStations('from')">查看全市出发</el-button>
+              <el-button v-if="day.to_station_filtered_count" link type="primary" size="small"
+                         @click="queryAllCityStations('to')">查看全市到达</el-button>
+            </div>
+            <div v-for="(tr, k) in day.trains" :key="trainRowKey(tr, k)" class="train-row">
               <div class="train-main">
                 <span class="train-no">{{ tr.train_no }}</span>
-                <span class="train-time">{{ trainDepart(tr) }} → {{ trainArrive(tr) }}</span>
+                <span class="train-time">{{ trainDepart(tr) }} → {{ trainArriveText(tr) }}</span>
                 <span class="train-dur">{{ tr.duration }}</span>
                 <el-button size="small" type="primary" plain
-                           :loading="addingTrainKeys.has(day.date + '|' + tr.train_no)"
+                           :loading="addingTrainKeys.has(day.date + '|' + trainRowKey(tr))"
                            @click="addToPlan(day, tr)" style="margin-left:auto;flex-shrink:0">
                   加入计划
                 </el-button>
               </div>
+              <div v-if="trainRoute(tr)" class="train-route">实际乘降：{{ trainRoute(tr) }}</div>
               <div class="train-seats">
-                <span v-for="label in SEAT_LABELS" :key="label" class="seat-badge"
+                <span v-for="label in visibleSeatLabels(tr)" :key="label" class="seat-badge"
                       :class="seatClass(seatOf(tr, label))">{{ label }} {{ seatText(seatOf(tr, label)) }}<em v-if="seatPrice(tr, label)" class="seat-price">¥{{ seatPrice(tr, label) }}</em></span>
               </div>
             </div>
@@ -234,7 +273,10 @@
           <div class="day-label">{{ mmdd(flightDate) }} {{ weekdayOf(flightDate) }} · 航班</div>
           <div v-if="store.flightLoading" class="muted small" style="padding:4px 0">正在查询航班…</div>
           <div v-else-if="store.flightError" class="flight-error">{{ store.flightError }}</div>
-          <div v-else-if="!store.flightResults.length" class="muted small" style="padding:4px 0">当日无航班</div>
+          <template v-else>
+          <el-alert v-if="store.flightWarning" type="warning" :closable="false" show-icon
+                    :title="store.flightWarning" style="margin-bottom:8px;font-size:12px" />
+          <div v-if="!store.flightResults.length" class="muted small" style="padding:4px 0">成功查询的航线未返回航班</div>
           <div v-else class="trains">
             <div v-for="(f, k) in store.flightResults" :key="(f.flightno || '') + '|' + (f.depart_time || '') + '|' + k" class="train-row">
               <div class="train-main">
@@ -258,6 +300,7 @@
               </div>
             </div>
           </div>
+          </template>
         </div>
         </template>
 
@@ -268,17 +311,17 @@
           <div v-else-if="store.flightStatus" class="flight-status-card">
             <div class="fs-head">
               <span class="fs-no">{{ store.flightStatus.flight_no }}</span>
-              <span v-if="fsDetail.airline" class="fs-airline">{{ fsDetail.airline }}</span>
+              <span v-if="fsAirline" class="fs-airline">{{ fsAirline }}</span>
               <el-tag v-if="fsDetail.status" size="small" :type="statusTagType(fsDetail.status)" style="margin-left:auto">{{ fsDetail.status }}</el-tag>
             </div>
             <div class="fs-route">
               <div class="fs-leg">
-                <div class="fs-airport">{{ fsDetail.dep }}<em v-if="fsDetail.dep_terminal" class="fs-term"> {{ fsDetail.dep_terminal }}</em></div>
+                <div class="fs-airport">{{ fsAirportLabel(fsDepCode) }}<em v-if="fsRouteCity(fsDepCode)" class="fs-code"> {{ fsDepCode }}</em><em v-if="fsDetail.dep_terminal" class="fs-term"> {{ fsDetail.dep_terminal }}</em></div>
                 <div class="fs-time">{{ fmtHm(fsDetail.scheduled_dep) }}<em v-if="fsDetail.actual_dep && fsDetail.actual_dep !== fsDetail.scheduled_dep" class="fs-actual"> / 实际 {{ fmtHm(fsDetail.actual_dep) }}</em></div>
               </div>
               <div class="fs-arrow">→</div>
               <div class="fs-leg">
-                <div class="fs-airport">{{ fsDetail.arr }}<em v-if="fsDetail.arr_terminal" class="fs-term"> {{ fsDetail.arr_terminal }}</em></div>
+                <div class="fs-airport">{{ fsAirportLabel(fsArrCode) }}<em v-if="fsRouteCity(fsArrCode)" class="fs-code"> {{ fsArrCode }}</em><em v-if="fsDetail.arr_terminal" class="fs-term"> {{ fsDetail.arr_terminal }}</em></div>
                 <div class="fs-time">{{ fmtHm(fsDetail.scheduled_arr) }}<em v-if="fsDetail.actual_arr && fsDetail.actual_arr !== fsDetail.scheduled_arr" class="fs-actual"> / 实际 {{ fmtHm(fsDetail.actual_arr) }}</em></div>
               </div>
             </div>
@@ -288,11 +331,25 @@
               <span v-if="fsDetail.aircraft_type">机型 {{ fsDetail.aircraft_type }}</span>
               <span v-if="fsDetail.aircraft_number">注册号 {{ fsDetail.aircraft_number }}</span>
             </div>
-            <div v-if="store.flightStatus.punctuality" class="fs-punct">
-              <span v-if="store.flightStatus.punctuality.on_time_rate">准点率 {{ store.flightStatus.punctuality.on_time_rate }}</span>
-              <span v-if="store.flightStatus.punctuality.seat"> · 座位 {{ store.flightStatus.punctuality.seat }}</span>
-              <span v-if="store.flightStatus.punctuality.meal"> · 餐食 {{ store.flightStatus.punctuality.meal }}</span>
-              <span v-if="store.flightStatus.punctuality.baggage"> · 行李 {{ store.flightStatus.punctuality.baggage }}</span>
+            <div v-if="fsComfortItems.length" class="fs-punct">
+              <span v-for="item in fsComfortItems" :key="item">{{ item }}</span>
+            </div>
+            <div v-if="fsBaggage.available" class="fs-baggage">
+              <div class="fs-baggage-main">
+                <span class="fs-baggage-label">行李额</span>
+                <span>{{ fsBaggage.summary }}</span>
+                <el-button v-if="fsBaggage.expandable" link type="primary" size="small"
+                           :aria-expanded="baggageExpanded" @click="baggageExpanded = !baggageExpanded">
+                  {{ baggageExpanded ? '收起' : '详细规则' }}
+                </el-button>
+              </div>
+              <div v-if="baggageExpanded" class="fs-baggage-detail">
+                <section v-for="group in fsBaggage.groups" :key="group.label">
+                  <strong>{{ group.label }}</strong>
+                  <p v-for="(item, index) in group.items" :key="index">{{ item }}</p>
+                </section>
+                <p class="fs-baggage-note">以上为机场/数据源提供的通用说明，实际额度以购票舱位和航司规定为准。</p>
+              </div>
             </div>
             <div v-if="store.flightStatus.realtime_location" class="fs-loc">
               📡 实时位置：{{ store.flightStatus.realtime_location.latitude }}, {{ store.flightStatus.realtime_location.longitude }}
@@ -323,16 +380,17 @@
  
               <!-- 去程候选车次（后端已带） -->
               <div v-if="legTrains(trip.outbound).length" class="trains">
-                <div v-for="(tr, k) in legTrains(trip.outbound)" :key="tr.train_no || k"
+                <div v-for="(tr, k) in legTrains(trip.outbound)" :key="trainRowKey(tr, k)"
                      class="train-row" :class="{ conflict: tr.has_conflict, best: k === 0 }">
                   <div class="train-main">
                     <span v-if="k === 0" class="best-badge">推荐</span>
                     <span class="train-no">{{ tr.train_no }}</span>
-                    <span class="train-time">{{ trainDepart(tr) }} → {{ trainArrive(tr) }}</span>
+                    <span class="train-time">{{ trainDepart(tr) }} → {{ trainArriveText(tr) }}</span>
                     <span class="train-dur">{{ tr.duration }}</span>
                   </div>
+                  <div v-if="trainRoute(tr)" class="train-route">实际乘降：{{ trainRoute(tr) }}</div>
                   <div class="train-seats">
-                    <span v-for="label in SEAT_LABELS" :key="label" class="seat-badge"
+                    <span v-for="label in visibleSeatLabels(tr)" :key="label" class="seat-badge"
                           :class="seatClass(seatOf(tr, label))">{{ label }} {{ seatText(seatOf(tr, label)) }}<em v-if="seatPrice(tr, label)" class="seat-price">¥{{ seatPrice(tr, label) }}</em></span>
                   </div>
                   <div v-if="tr.has_conflict" class="conflict-warn">
@@ -364,14 +422,15 @@
                 <span v-if="trip.return.depart_after" class="muted small">（{{ hhmm(trip.return.depart_after) }} 后走）</span>
               </div>
               <div v-if="legTrains(trip.return).length" class="trains">
-                <div v-for="(tr, k) in legTrains(trip.return)" :key="tr.train_no || k" class="train-row" :class="{ conflict: tr.has_conflict }">
+                <div v-for="(tr, k) in legTrains(trip.return)" :key="trainRowKey(tr, k)" class="train-row" :class="{ conflict: tr.has_conflict }">
                   <div class="train-main">
                     <span class="train-no">{{ tr.train_no }}</span>
-                    <span class="train-time">{{ trainDepart(tr) }} → {{ trainArrive(tr) }}</span>
+                    <span class="train-time">{{ trainDepart(tr) }} → {{ trainArriveText(tr) }}</span>
                     <span class="train-dur">{{ tr.duration }}</span>
                   </div>
+                  <div v-if="trainRoute(tr)" class="train-route">实际乘降：{{ trainRoute(tr) }}</div>
                   <div class="train-seats">
-                    <span v-for="label in SEAT_LABELS" :key="label" class="seat-badge"
+                    <span v-for="label in visibleSeatLabels(tr)" :key="label" class="seat-badge"
                           :class="seatClass(seatOf(tr, label))">{{ label }} {{ seatText(seatOf(tr, label)) }}<em v-if="seatPrice(tr, label)" class="seat-price">¥{{ seatPrice(tr, label) }}</em></span>
                   </div>
                 </div>
@@ -389,7 +448,8 @@
             <div class="leg-block">
               <div class="leg-head">航班 · {{ fl.date }}</div>
               <div class="leg-route">
-                {{ fl.from_code }} → {{ fl.to_code }}
+                {{ fl.from_city || fl.from_code }}<span v-if="fl.from_city" class="muted small">（{{ fl.from_code }}）</span>
+                → {{ fl.to_city || fl.to_code }}<span v-if="fl.to_city" class="muted small">（{{ fl.to_code }}）</span>
                 <span v-if="fl.airline" class="muted small">{{ fl.airline }}</span>
               </div>
               <div class="trains">
@@ -439,13 +499,16 @@
 </template>
  
 <script setup>
-import { ref, computed, watch, onMounted, onUnmounted } from 'vue'
+import { ref, computed, watch, nextTick, onMounted, onUnmounted } from 'vue'
 import dayjs from 'dayjs'
 import { ElMessage } from 'element-plus'
 import { useCalendarStore } from '@/stores/calendar'
 import { useSpeech } from '@/composables/useSpeech'
-import { recognizeTripVoice } from '@/api'
+import { recognizeTripVoice, resolveStation, listStations } from '@/api'
 import { catLabel } from '@/config/categories'
+import { getUserMediaWithPreferredMic } from '@/utils/micDevice'
+import { useCalendarDay } from '@/composables/useCalendarDay'
+import LetterSelect from './LetterSelect.vue'
 import {
   airlineSite,
   flightBookUrl,
@@ -454,13 +517,14 @@ import {
   flightRouteText,
   ctripFlightUrl,
 } from '@/config/flightBooking'
-import LetterSelect from './LetterSelect.vue'
+import { summarizeBaggage, compactStatusText, compactAirlineName } from '@/utils/flightStatusDisplay'
  
 const store = useCalendarStore()
 const { speak } = useSpeech()
-const today = dayjs()
+// 使用响应式 store.today，而不是组件创建时的 dayjs()，跨午夜后日期条才会前进。
+const today = computed(() => dayjs(store.today))
  
-const SEAT_LABELS = ['二等座', '一等座', '商务座']
+const SEAT_LABELS = ['二等座', '一等座', '商务座', '软卧/动卧', '高级软卧', '硬卧', '软座', '硬座', '无座']
  
 const WEEK = ['日', '一', '二', '三', '四', '五', '六']
 const selStart = ref('')
@@ -469,7 +533,7 @@ const selEnd = ref('')
 function _makeChips(start, count) {
   const chips = []
   for (let i = start; i < start + count; i++) {
-    const d = today.add(i, 'day'); const ds = d.format('YYYY-MM-DD')
+    const d = today.value.add(i, 'day'); const ds = d.format('YYYY-MM-DD')
     chips.push({
       date: ds,
       label: i === 0 ? '今天' : `${d.month() + 1}/${d.date()} 周${WEEK[d.day()]}`,
@@ -507,7 +571,7 @@ function onChipClick(date) {
 
 /** 刷新按钮：按当前已选区间重新生成报告 */
 function refreshReport() {
-  const s = selStart.value || today.format('YYYY-MM-DD')
+  const s = selStart.value || today.value.format('YYYY-MM-DD')
   const e = selEnd.value || s
   if (!selStart.value) selStart.value = s
   if (!selEnd.value) selEnd.value = e
@@ -525,8 +589,39 @@ const toStation = ref(store.trainToStation || '')
 const fromStations = ref([])
 const toStations = ref([])
 const addingTrainKeys = ref(new Set())
-const manualTrips = ref([])
-const cancelledTripKeys = ref(new Set()) // 已取消的车程/航班计划 key（本地隐藏，重新分析报告后清空）
+const MANUAL_TRIPS_LS = 'shengxing.manualTripPlans.v1'
+const CANCELLED_TRIP_KEYS_LS = 'shengxing.cancelledTripKeys.v1'
+function loadStoredList(key) {
+  try {
+    const parsed = JSON.parse(localStorage.getItem(key) || '[]')
+    return Array.isArray(parsed) ? parsed.filter(x => x && typeof x === 'object') : []
+  } catch {
+    return []
+  }
+}
+const manualTrips = ref(loadStoredList(MANUAL_TRIPS_LS + '.trains'))
+const manualFlights = ref(loadStoredList(MANUAL_TRIPS_LS + '.flights'))
+function persistManualPlans() {
+  try {
+    localStorage.setItem(MANUAL_TRIPS_LS + '.trains', JSON.stringify(manualTrips.value.slice(-100)))
+    localStorage.setItem(MANUAL_TRIPS_LS + '.flights', JSON.stringify(manualFlights.value.slice(-100)))
+  } catch { /* 存储不可用时仍保留当前页面内的计划 */ }
+}
+function loadCancelledTripKeys() {
+  try {
+    const parsed = JSON.parse(localStorage.getItem(CANCELLED_TRIP_KEYS_LS) || '[]')
+    return new Set(Array.isArray(parsed) ? parsed.filter(x => typeof x === 'string') : [])
+  } catch {
+    return new Set()
+  }
+}
+// 取消是用户的持久选择：日期切换会重算 report，不能因此让卡片复活。
+const cancelledTripKeys = ref(loadCancelledTripKeys())
+function persistCancelledTripKeys() {
+  try {
+    localStorage.setItem(CANCELLED_TRIP_KEYS_LS, JSON.stringify([...cancelledTripKeys.value]))
+  } catch { /* 隐私模式/存储不可用时仍保留本次会话内的取消 */ }
+}
 
 /* ---------- 机场查询（国家 → 城市 → 机场，与火车站同构） ---------- */
 const transitMode = ref('train')
@@ -540,6 +635,9 @@ const fromAirport = ref('')
 const toAirport = ref('')
 const fromAirports = ref([])
 const toAirports = ref([])
+// 直接输入机场名/代码时保存解析结果，避免只能从当前城市列表反查 IATA。
+const fromAirportResolved = ref(null)
+const toAirportResolved = ref(null)
 
 /* ---------- 带字母索引的下拉选项 ---------- */
 const trainCountryOptions = computed(() =>
@@ -561,58 +659,281 @@ const fromAirportCityOptions = computed(() =>
 const toAirportCityOptions = computed(() =>
   (store.airportCitiesByCountry[toAirportCountry.value] || []).map((c) => ({ label: c.name, value: c.name, initial: c.initial }))
 )
-const fromStationOptions = computed(() =>
-  fromStations.value.map((s) => ({ label: s.station_name, value: s.station_name, initial: s.initial }))
+const ALL_CITY_STATIONS = '__all_city_stations__'
+const fromStationOptions = computed(() => [
+  ...(fromCity.value ? [{ label: `全市各站（${fromCity.value}）`, value: ALL_CITY_STATIONS, initial: '全' }] : []),
+  ...fromStations.value.map((s) => ({ label: s.station_name, value: s.station_name, initial: s.initial })),
+])
+const toStationOptions = computed(() => [
+  ...(toCity.value ? [{ label: `全市各站（${toCity.value}）`, value: ALL_CITY_STATIONS, initial: '全' }] : []),
+  ...toStations.value.map((s) => ({ label: s.station_name, value: s.station_name, initial: s.initial })),
+])
+// 查询优先用电报码，避免“南京站”规范化为“南京”后又被当成城市默认站。
+// “全市各站”必须把城市名交给后端；若传默认枢纽电报码，会被当成具体站并过滤。
+const fromStationCode = computed(() =>
+  fromStation.value === ALL_CITY_STATIONS ? '' : (fromStations.value.find((s) => s.station_name === fromStation.value) || {}).station_code || ''
 )
-const toStationOptions = computed(() =>
-  toStations.value.map((s) => ({ label: s.station_name, value: s.station_name, initial: s.initial }))
+const toStationCode = computed(() =>
+  toStation.value === ALL_CITY_STATIONS ? '' : (toStations.value.find((s) => s.station_name === toStation.value) || {}).station_code || ''
 )
+const fromStationQuery = computed(() =>
+  fromStation.value === ALL_CITY_STATIONS ? fromCity.value : (fromStationCode.value || fromStation.value)
+)
+const toStationQuery = computed(() =>
+  toStation.value === ALL_CITY_STATIONS ? toCity.value : (toStationCode.value || toStation.value)
+)
+function airportOptionLabel(a) {
+  const code = a.station_code ? `（${a.station_code}）` : ''
+  const city = a.city && a.city !== a.station_name ? `${a.city} · ` : ''
+  return `${city}${a.station_name}${code}`
+}
+
 const fromAirportOptions = computed(() =>
   fromAirports.value.map((a) => ({
-    label: a.station_name + '（' + a.station_code + '）',
+    ...a,
+    label: `${a.station_name}${a.station_code ? `（${a.station_code}）` : ''}`,
+    detailLabel: airportOptionLabel(a),
     value: a.station_name,
     initial: a.initial,
   }))
 )
 const toAirportOptions = computed(() =>
   toAirports.value.map((a) => ({
-    label: a.station_name + '（' + a.station_code + '）',
+    ...a,
+    label: `${a.station_name}${a.station_code ? `（${a.station_code}）` : ''}`,
+    detailLabel: airportOptionLabel(a),
     value: a.station_name,
     initial: a.initial,
   }))
 )
 
+const airportSearching = ref({ from: false, to: false })
+const airportSearchSeq = { from: 0, to: 0 }
+
+async function searchAirports(isFrom, keyword = '') {
+  const role = isFrom ? 'from' : 'to'
+  const seq = ++airportSearchSeq[role]
+  const country = isFrom ? fromAirportCountry.value : toAirportCountry.value
+  airportSearching.value[role] = true
+  try {
+    const params = { type: 'airport' }
+    const q = String(keyword || '').trim()
+    // 无输入时优先当前国家；有关键词时全球检索，避免国家/城市未选导致无结果。
+    if (!q && country) params.country = country
+    if (q) params.keyword = q
+    const res = await listStations(params)
+    if (seq !== airportSearchSeq[role]) return
+    const rows = (res.data || []).slice(0, q ? 80 : 100)
+    if (isFrom) fromAirports.value = rows
+    else toAirports.value = rows
+  } catch {
+    // 保留已选城市的列表；后端离线时仍允许手工输入，由查询时解析/提示。
+  } finally {
+    if (seq === airportSearchSeq[role]) airportSearching.value[role] = false
+  }
+}
+
+async function onAirportDropdownVisible(isFrom, open) {
+  if (!open) return
+  const airports = isFrom ? fromAirports.value : toAirports.value
+  if (!airports.length) await searchAirports(isFrom, '')
+}
+
 /* ---------- 火车查询日期 ---------- */
-const trainDate = ref(dayjs().format('YYYY-MM-DD'))
+const trainDate = ref(store.today)
 // 顶部日期条点选后，火车查询日期跟随所选起点
 watch(selStart, (v) => { if (v) trainDate.value = v })
 
 /* ---------- 机票查询 ---------- */
-const flightDate = ref(dayjs().format('YYYY-MM-DD'))
+const flightDate = ref(store.today)
+let previousCalendarToday = store.today
+useCalendarDay((next) => {
+  const old = previousCalendarToday
+  previousCalendarToday = next
+  // 日期条仍停在旧今天时整体前进；用户手动选择的区间/出发日期保持不动。
+  if (!selStart.value || selStart.value === old) {
+    selStart.value = next
+    if (!selEnd.value || selEnd.value === dayjs(old).add(3, 'day').format('YYYY-MM-DD')) {
+      selEnd.value = dayjs(next).add(3, 'day').format('YYYY-MM-DD')
+    }
+  }
+  if (trainDate.value === old) trainDate.value = next
+  if (flightDate.value === old) flightDate.value = next
+})
 const fromAirportCode = computed(() =>
-  (fromAirports.value.find((a) => a.station_name === fromAirport.value) || {}).station_code || ''
+  fromAirportResolved.value?.station_code
+  || (fromAirports.value.find((a) => a.station_name === fromAirport.value) || {}).station_code
+  || ''
 )
 const toAirportCode = computed(() =>
-  (toAirports.value.find((a) => a.station_name === toAirport.value) || {}).station_code || ''
+  toAirportResolved.value?.station_code
+  || (toAirports.value.find((a) => a.station_name === toAirport.value) || {}).station_code
+  || ''
 )
 
+async function resolveAirportEndpoint(raw, { isFrom, role, requestSeq = tripApplySeq } = {}) {
+  if (!raw) return null
+  const previousCountry = isFrom ? fromAirportCountry.value : toAirportCountry.value
+  let result
+  try {
+    const res = await resolveStation(raw, 'airport', { country: previousCountry })
+    result = res.data || {}
+  } catch {
+    return null
+  }
+  if (requestSeq !== tripApplySeq) return null
+  if (result.status === 'ambiguous'
+      || (result.status === 'city' && (result.candidates || []).length > 1)) {
+    const names = (result.candidates || []).slice(0, 6)
+      .map((a) => `${a.city || ''}${a.station_name}(${a.station_code || '无代码'})`).join('、')
+    ElMessage.warning(`${role}地「${raw}」有多个机场，请直接选择具体机场：${names}`)
+    return null
+  }
+  // 合法 IATA 码可能对应尚未收录的新机场；后端航班接口同样允许直接查询。
+  if (result.status === 'not_found' && /^[A-Za-z]{3}$/.test(raw)) {
+    const selected = {
+      city: '', station_name: raw.toUpperCase(), station_code: raw.toUpperCase(),
+      country: previousCountry,
+    }
+    if (isFrom) {
+      fromAirport.value = selected.station_name
+      fromAirportResolved.value = selected
+    } else {
+      toAirport.value = selected.station_name
+      toAirportResolved.value = selected
+    }
+    return selected
+  }
+
+  const selected = result.selected
+  if ((result.status !== 'station' && result.status !== 'city') || !selected) {
+    ElMessage.warning(`未识别${role}机场「${raw}」，请输入完整机场名、城市或 IATA 三字码`)
+    return null
+  }
+  if (!selected.station_code || String(selected.station_code).length !== 3) {
+    ElMessage.warning(`${selected.station_name || raw}没有 IATA 三字码，暂时无法在线查询机票`)
+    return null
+  }
+
+  const city = selected.city || raw
+  const country = selected.country || previousCountry
+  await store.fetchAirportCountries()
+  await store.fetchAirportCities(country)
+  const airports = await store.fetchAirportsForCity(city, country)
+  if (requestSeq !== tripApplySeq) return null
+
+  if (isFrom) {
+    fromAirportCountry.value = country
+    fromAirportCity.value = city
+    fromAirports.value = airports
+    fromAirport.value = selected.station_name
+    fromAirportResolved.value = selected
+  } else {
+    toAirportCountry.value = country
+    toAirportCity.value = city
+    toAirports.value = airports
+    toAirport.value = selected.station_name
+    toAirportResolved.value = selected
+  }
+  return selected
+}
+
 async function doFlightQuery() {
-  if (!fromAirportCode.value || !toAirportCode.value) {
-    ElMessage.warning('请选择出发和到达机场')
+  if (!fromAirport.value.trim() || !toAirport.value.trim()) {
+    ElMessage.warning('请填写出发和到达机场')
     return
   }
-  if (fromAirportCode.value === toAirportCode.value) {
+  const seq = ++tripApplySeq
+  const [from, to] = await Promise.all([
+    resolveAirportEndpoint(fromAirport.value.trim(), { isFrom: true, role: '出发', requestSeq: seq }),
+    resolveAirportEndpoint(toAirport.value.trim(), { isFrom: false, role: '到达', requestSeq: seq }),
+  ])
+  if (seq !== tripApplySeq || !from || !to) return
+  if (from.station_code === to.station_code) {
     ElMessage.warning('出发和到达机场不能相同')
     return
   }
-  await store.searchFlights(fromAirportCode.value, toAirportCode.value, flightDate.value)
+  if (!flightDate.value) {
+    ElMessage.warning('请选择出发日期')
+    return
+  }
+  await store.searchFlights(from.station_code, to.station_code, flightDate.value)
+}
+
+async function applyAirportVoice(data, requestId = 0) {
+  const seq = ++tripApplySeq
+  transitMode.value = 'airport'
+  airportSubMode.value = 'flight'
+  const [from, to] = await Promise.all([
+    data.from_station || data.from_city || data.from_code
+      ? resolveAirportEndpoint(data.from_code || data.from_station || data.from_city,
+        { isFrom: true, role: '出发', requestSeq: seq })
+      : null,
+    data.to_station || data.to_city || data.to_code
+      ? resolveAirportEndpoint(data.to_code || data.to_station || data.to_city,
+        { isFrom: false, role: '到达', requestSeq: seq })
+      : null,
+  ])
+  if (seq !== tripApplySeq) return
+  const dates = data.dates || []
+  const firstDate = data.date || dates[0]
+  if (firstDate) flightDate.value = firstDate
+  store.clearTripVoiceRequest(requestId)
+
+  if (from && to && data.action === 'plan_trip' && flightDate.value) {
+    await store.searchFlights(from.station_code, to.station_code, flightDate.value)
+  }
+  if (data.speech) {
+    if (data.action === 'plan_trip') ElMessage.success(data.speech)
+    else ElMessage.warning(data.speech)
+  }
 }
 
 /* ---------- 航班实时状态（飞常准） ---------- */
 const statusFlightNo = ref('')
 const statusDate = ref(dayjs().format('YYYY-MM-DD'))
 const fsDetail = computed(() => store.flightStatus?.detail || {})
+const fsRawFlight = computed(() => store.flightStatus?.raw?.punctuality?.data?.[0] || {})
+const fsDepCode = computed(() => fsDetail.value.dep || fsRawFlight.value.FlightDepcode || '')
+const fsArrCode = computed(() => fsDetail.value.arr || fsRawFlight.value.FlightArrcode || '')
 const hasFsMeta = computed(() => !!(fsDetail.value.checkin_counter || fsDetail.value.gate || fsDetail.value.aircraft_type || fsDetail.value.aircraft_number))
+const fsComfortItems = computed(() => {
+  const punctuality = store.flightStatus?.punctuality
+  if (!punctuality) return []
+  const items = []
+  const rate = compactStatusText(punctuality.on_time_rate)
+  const seat = compactStatusText(punctuality.seat)
+  const meal = compactStatusText(punctuality.meal)
+  if (rate) items.push(`准点率 ${rate}`)
+  if (seat) items.push(`座位 ${seat}`)
+  if (meal) items.push(`餐食 ${meal}`)
+  return items
+})
+const fsBaggage = computed(() => summarizeBaggage(store.flightStatus?.punctuality?.baggage))
+const fsAirline = computed(() => compactAirlineName(fsDetail.value.airline, store.flightStatus?.flight_no))
+const fsCities = ref({})
+const fsRouteCity = code => fsCities.value[String(code || '').toUpperCase()] || ''
+const fsAirportLabel = code => {
+  const city = fsRouteCity(code)
+  return city || code || '—'
+}
+const baggageExpanded = ref(false)
+watch(() => store.flightStatus?.flight_no, () => { baggageExpanded.value = false })
+watch([fsDepCode, fsArrCode], async ([dep, arr]) => {
+  const codes = [...new Set([dep, arr].map(c => String(c || '').toUpperCase()).filter(c => /^[A-Z0-9]{3}$/.test(c) && !fsCities.value[c]))]
+  if (!codes.length) return
+  const resolved = {}
+  await Promise.all(codes.map(async code => {
+    try {
+      const res = await resolveStation(code, 'airport')
+      const selected = res?.data?.selected
+      if (selected?.city) resolved[code] = selected.city
+    } catch {
+      // 城市名只是辅助显示；失败时保留机场代码。
+    }
+  }))
+  fsCities.value = { ...fsCities.value, ...resolved }
+}, { immediate: true })
 
 function fmtHm(v) {
   if (!v) return ''
@@ -639,7 +960,18 @@ async function doStatusQuery() {
 async function onTransitModeChange(mode) {
   if (mode === 'airport') {
     await store.fetchAirportCountries(true)
-    await store.fetchAirportCities(fromAirportCountry.value)
+    await Promise.all([
+      store.fetchAirportCities(fromAirportCountry.value),
+      store.fetchAirportCities(toAirportCountry.value),
+    ])
+    if (!fromAirportCity.value && fromAirportCityOptions.value.length) {
+      fromAirportCity.value = fromAirportCityOptions.value[0].value
+      await onFromAirportCityChange(fromAirportCity.value)
+    }
+    if (!toAirportCity.value && toAirportCityOptions.value.length) {
+      toAirportCity.value = toAirportCityOptions.value[0].value
+      await onToAirportCityChange(toAirportCity.value)
+    }
   } else {
     await store.fetchTrainCountries(true)
     await store.fetchTrainCities(fromCountry.value)
@@ -668,6 +1000,7 @@ async function onToCountryChange(country) {
 }
 
 async function onFromAirportCountryChange(country) {
+  fromAirportResolved.value = null
   fromAirportCity.value = ''; fromAirport.value = ''; fromAirports.value = []
   await store.fetchAirportCities(country)
   if (fromAirportCityOptions.value.length) {
@@ -677,6 +1010,7 @@ async function onFromAirportCountryChange(country) {
 }
 
 async function onToAirportCountryChange(country) {
+  toAirportResolved.value = null
   toAirportCity.value = ''; toAirport.value = ''; toAirports.value = []
   await store.fetchAirportCities(country)
   if (toAirportCityOptions.value.length) {
@@ -686,6 +1020,7 @@ async function onToAirportCountryChange(country) {
 }
 
 async function onFromAirportCityChange(city) {
+  fromAirportResolved.value = null
   fromAirports.value = []
   fromAirport.value = ''
   if (city) {
@@ -695,6 +1030,7 @@ async function onFromAirportCityChange(city) {
 }
 
 async function onToAirportCityChange(city) {
+  toAirportResolved.value = null
   toAirports.value = []
   toAirport.value = ''
   if (city) {
@@ -707,13 +1043,10 @@ async function onToAirportCityChange(city) {
 async function onFromCityChange(city) {
   store.setTrainCities(city, toCity.value)
   fromStations.value = []
-  fromStation.value = ''
+  fromStation.value = city ? ALL_CITY_STATIONS : ''
+  store.setTrainStations(fromStation.value, toStation.value)
   if (city) {
     fromStations.value = await store.fetchStationsForCity(city, fromCountry.value)
-    if (fromStations.value.length) {
-      fromStation.value = fromStations.value[0].station_name
-      store.setTrainStations(fromStation.value, toStation.value)
-    }
   }
 }
 
@@ -721,22 +1054,19 @@ async function onFromCityChange(city) {
 async function onToCityChange(city) {
   store.setTrainCities(fromCity.value, city)
   toStations.value = []
-  toStation.value = ''
+  toStation.value = city ? ALL_CITY_STATIONS : ''
+  store.setTrainStations(fromStation.value, toStation.value)
   if (city) {
     toStations.value = await store.fetchStationsForCity(city, toCountry.value)
-    if (toStations.value.length) {
-      toStation.value = toStations.value[0].station_name
-      store.setTrainStations(fromStation.value, toStation.value)
-    }
   }
 }
 
-function onFromStationChange(code) {
-  store.setTrainStations(code, toStation.value)
+function onFromStationChange(name) {
+  store.setTrainStations(name, toStation.value)
 }
 
-function onToStationChange(code) {
-  store.setTrainStations(fromStation.value, code)
+function onToStationChange(name) {
+  store.setTrainStations(fromStation.value, name)
 }
 
 async function doQuery() {
@@ -749,9 +1079,12 @@ async function doQuery() {
     ElMessage.warning('请选择出发日期')
     return
   }
+  // runTrainQuery 只负责查询，不能用城市名/电报码覆盖“全市各站”等下拉选择；
+  // 手动查询前在这里单独持久化当前控件值。
+  store.setTrainStations(fromStation.value, toStation.value)
   await store.runTrainQuery({
-    from_station: fromStation.value,
-    to_station: toStation.value,
+    from_station: fromStationQuery.value,
+    to_station: toStationQuery.value,
     start_date: d,
     end_date: d,
   })
@@ -772,7 +1105,7 @@ async function onTripVoiceClick() {
 
 async function startTripRecording() {
   try {
-    const stream = await navigator.mediaDevices.getUserMedia({
+    const stream = await getUserMediaWithPreferredMic({
       audio: { sampleRate: 16000, channelCount: 1, echoCancellation: true, noiseSuppression: true }
     })
     tripAudioChunks = []
@@ -818,9 +1151,11 @@ async function stopTripRecording() {
 
       // 调用行程语音 API
       try {
-        const res = await recognizeTripVoice(wavBlob)
+        const voiceMode = transitMode.value === 'airport' && airportSubMode.value === 'flight'
+          ? 'airport' : 'train'
+        const res = await recognizeTripVoice(wavBlob, voiceMode)
         const data = res.data || res
-        handleTripVoiceResult(data)
+        await handleTripVoiceResult(data)
       } catch (e) {
         const msg = e?.response?.data?.message || e?.message || '识别失败'
         ElMessage.error('行程语音识别失败：' + msg)
@@ -857,45 +1192,107 @@ async function _webmToWav(blob) {
   return new Blob([wavBuffer], { type: 'audio/wav' })
 }
 
-/** 将语音识别的行程参数填入表单（plan_trip 和 need_trip_info 共用） */
-function _applyTripParams(data) {
-  if (data.from_station) {
-    fromStation.value = data.from_station
-    store.setTrainStations(data.from_station, data.to_station || '')
+/** 将语音识别的行程参数解析为标准站点并填入表单。
+ *  返回 true 表示起止站都可用于查询；歧义/未知时提示用户补充。 */
+let tripApplySeq = 0
+
+async function _applyTripParams(data, requestSeq = ++tripApplySeq) {
+  const warnings = []
+  const isCurrent = () => requestSeq === tripApplySeq
+  const applyOne = async ({ raw, code, role, isFrom }) => {
+    if (!raw) return false
+    const previousCountry = isFrom ? fromCountry.value : toCountry.value
+    let result
+    try {
+      const res = await resolveStation(code || raw, 'train', { country: previousCountry })
+      result = res.data || {}
+    } catch {
+      // 后端离线时不伪造标准站点，保留原文供用户核对/修改。
+      result = { status: 'not_found', query: raw }
+    }
+    if (!isCurrent()) return false
+
+    if (result.status === 'ambiguous') {
+      const names = (result.candidates || []).slice(0, 6)
+        .map((s) => `${s.city || ''}${s.station_name}`).join('、')
+      warnings.push(`${role}地「${raw}」有多个车站，请选择：${names}`)
+      return false
+    }
+    if (result.status === 'not_found' || !result.selected) {
+      warnings.push(`未识别${role}地车站「${raw}」，请从下拉框选择或使用完整站名/电报码`)
+      return false
+    }
+
+    const selected = result.selected
+    const city = selected.city || raw
+    const country = selected.country || previousCountry
+    await store.fetchTrainCities(country)
+    const stations = await store.fetchStationsForCity(city, country)
+    if (!isCurrent()) return false
+
+    const selectedStation = result.status === 'city' ? ALL_CITY_STATIONS : selected.station_name
+    if (isFrom) {
+      fromCountry.value = country
+      fromCity.value = city
+      fromStations.value = stations
+      fromStation.value = selectedStation
+    } else {
+      toCountry.value = country
+      toCity.value = city
+      toStations.value = stations
+      toStation.value = selectedStation
+    }
+    return true
   }
-  if (data.to_station) toStation.value = data.to_station
-  if (data.from_city) fromCity.value = data.from_city
-  if (data.to_city) toCity.value = data.to_city
-  if (data.from_city || data.to_city) {
-    store.setTrainCities(data.from_city || fromStation.value, data.to_city || toStation.value)
+
+  // 起止两个请求独立解析，避免一边慢阻塞另一边；全部完成后统一持久化。
+  const [fromReady, toReady] = await Promise.all([
+    applyOne({ raw: data.from_station || data.from_city || data.from_code, code: data.from_code, role: '出发', isFrom: true }),
+    applyOne({ raw: data.to_station || data.to_city || data.to_code, code: data.to_code, role: '到达', isFrom: false }),
+  ])
+  if (!isCurrent()) return false
+
+  store.setTrainStations(fromStation.value, toStation.value)
+  store.setTrainCities(fromCity.value, toCity.value)
+
+  if (data.date || (data.dates || []).length) {
+    // 语音日期：支持多天范围（dates 数组）和单日（date）
+    const dates = data.dates || []
+    if (dates.length >= 2) {
+      selStart.value = dates[0]
+      selEnd.value = dates[dates.length - 1]
+    } else if (data.date) {
+      selStart.value = data.date
+      selEnd.value = ''
+    }
   }
-  // 语音日期：支持多天范围（dates 数组）和单日（date）
-  const dates = data.dates || []
-  if (dates.length >= 2) {
-    selStart.value = dates[0]
-    selEnd.value = dates[dates.length - 1]
-  } else if (data.date) {
-    selStart.value = data.date
-    selEnd.value = ''
-  }
+  for (const warning of warnings) ElMessage.warning(warning)
+  return fromReady && toReady
 }
 
 /** 处理行程语音识别结果（扁平 trip 格式） */
-function handleTripVoiceResult(data) {
+async function handleTripVoiceResult(data, requestId = 0) {
   if (!data) return
+  if (data.mode === 'airport') {
+    await applyAirportVoice(data, requestId)
+    return
+  }
 
   const { action, date, speech, dates } = data
-
-  _applyTripParams(data)
+  const applySeq = ++tripApplySeq
+  const stationsReady = await _applyTripParams(data, applySeq)
+  if (applySeq !== tripApplySeq) return
+  // 请求已消费；歧义/未识别已通过 warning 提示，不留下会重复执行的旧请求。
+  store.clearTripVoiceRequest(requestId)
 
   if (action === 'plan_trip') {
     const dList = (dates && dates.length) ? dates : [date || dayjs().format('YYYY-MM-DD')]
     const qStart = dList[0]
     const qEnd   = dList[dList.length - 1]
-    if (fromStation.value && toStation.value) {
-      store.runTrainQuery({
-        from_station: fromStation.value,
-        to_station: toStation.value,
+    if (stationsReady && fromStationQuery.value && toStationQuery.value) {
+      await store.runTrainQuery({
+        from_station: fromStationQuery.value,
+        to_station: toStationQuery.value,
         start_date: qStart,
         end_date: qEnd,
       })
@@ -906,29 +1303,58 @@ function handleTripVoiceResult(data) {
   }
 }
 
+function trainRowKey(train, index = 0) {
+  return [
+    train.train_no || '', train.from_code || '', train.to_code || '',
+    train.from_no || '', train.to_no || '', train.depart_time || '', index,
+  ].join('|')
+}
+function trainArriveText(train) {
+  const offset = Number(train.arrive_day_offset || 0)
+  return trainArrive(train) + (offset > 0 ? ` +${offset}日` : '')
+}
+function trainRoute(train) {
+  const from = train.from_station || ''
+  const to = train.to_station || ''
+  return from && to && `${from} → ${to}`
+}
+async function queryAllCityStations(side) {
+  if (side === 'from') fromStation.value = ALL_CITY_STATIONS
+  else toStation.value = ALL_CITY_STATIONS
+  await doQuery()
+}
 function addToPlan(day, train) {
-  const key = day.date + '|' + train.train_no
+  const rowKey = trainRowKey(train)
+  const key = day.date + '|' + rowKey
   if (addingTrainKeys.value.has(key)) return
   addingTrainKeys.value.add(key)
+  const actualFrom = train.from_station || fromStationQuery.value
+  const actualTo = train.to_station || toStationQuery.value
   const trip = {
     from_city: fromCity.value,
     to_city: toCity.value,
     source: 'manual',
     outbound: {
-      from_station: fromStation.value,
-      to_station: toStation.value,
+      // 必须保存本趟车的实际乘降站；城市查询时表单值可能是“全市各站”。
+      from_station: actualFrom,
+      from_code: train.from_code || '',
+      to_station: actualTo,
+      to_code: train.to_code || '',
       suggest_depart_date: day.date,
-      trains: [{ ...train, depart: trainDepart(train), arrive: trainArrive(train) }],
+      deeplink: train.deeplink || '',
+      trains: [{ ...train, depart: trainDepart(train), arrive: trainArriveText(train) }],
     },
   }
-  manualTrips.value.push(trip)
+  const keyTrip = tripKey(trip)
+  if (!manualTrips.value.some(t => tripKey(t) === keyTrip)) manualTrips.value.push(trip)
+  persistManualPlans()
   const nk = new Set(cancelledTripKeys.value); nk.delete(tripKey(trip)); cancelledTripKeys.value = nk
+  persistCancelledTripKeys()
   ElMessage.success('已添加到订票计划')
   setTimeout(() => addingTrainKeys.value.delete(key), 600)
 }
 
 /* ---------- 航班加入计划 ---------- */
-const manualFlights = ref([])
 const addingFlightKeys = ref(new Set())
 function addFlightToPlan(date, f) {
   const key = date + '|' + f.flightno + '|' + f.depart_time
@@ -940,19 +1366,22 @@ function addFlightToPlan(date, f) {
     airline: f.airline,
     from_code: f.from_code,
     to_code: f.to_code,
+    from_city: f.from_city || '',
+    to_city: f.to_city || '',
+    from_station: f.from_station || f.from_airport || '',
+    to_station: f.to_station || f.to_airport || '',
     depart_time: f.depart_time,
     arrive_time: f.arrive_time,
     arrive_date_add: f.arrive_date_add,
     costtime: f.costtime,
     stopnum: f.stopnum,
-    from_city: f.from_city || fromAirportCity.value || '',
-    to_city: f.to_city || toAirportCity.value || '',
-    from_station: f.from_station || f.from_airport || fromAirport.value || '',
-    to_station: f.to_station || f.to_airport || toAirport.value || '',
     price: f.minprice,
   }
-  manualFlights.value.push(fl)
+  const keyFlight = flightKey(fl)
+  if (!manualFlights.value.some(f => flightKey(f) === keyFlight)) manualFlights.value.push(fl)
+  persistManualPlans()
   const nk = new Set(cancelledTripKeys.value); nk.delete(flightKey(fl)); cancelledTripKeys.value = nk
+  persistCancelledTripKeys()
   ElMessage.success('已添加到订票计划')
   setTimeout(() => addingFlightKeys.value.delete(key), 600)
 }
@@ -974,9 +1403,8 @@ const report = computed(() => store.agendaReport)
 const a = computed(() => report.value?.data_analysis || {})
 const brief = computed(() => report.value?.daily_briefing || { briefs: [], method: 'fallback' })
  
-// 订票计划：纯展示后端 trips（兼容 trips / trips_v2）
-// 单个车程/航班可「取消计划」：用稳定 key 本地隐藏（后端 report 不可变，故不 mutate store），
-// 重新分析生成新报告后清空取消标记；重新添加同一车次/航班时自动恢复显示。
+// 后端 trips + 本地手动计划统一展示。取消 key 持久保存，报告刷新/切日期不清除；
+// 只有用户重新添加同一车次/航班时才移除对应取消标记。
 function tripKey(trip) {
   const ob = trip?.outbound || {}
   const t = (ob.trains || [])[0] || {}
@@ -987,10 +1415,12 @@ function flightKey(fl) {
 }
 function cancelTrip(trip) {
   cancelledTripKeys.value = new Set([...cancelledTripKeys.value, tripKey(trip)])
+  persistCancelledTripKeys()
   ElMessage.success('已取消该车程计划')
 }
 function cancelFlight(fl) {
   cancelledTripKeys.value = new Set([...cancelledTripKeys.value, flightKey(fl)])
+  persistCancelledTripKeys()
   ElMessage.success('已取消该航班计划')
 }
 const trips = computed(() => {
@@ -1004,8 +1434,6 @@ const visibleManualFlights = computed(() =>
 const bookingDisclaimer = computed(() => report.value?.booking_plan?.disclaimer || '')
 // 机票版免责提示：只在有手动加入的航班计划时显示，与火车票的 12306 提示分开，避免订机票却看到 12306 文案
 const FLIGHT_DISCLAIMER = '本计划仅做出行规划与官方跳转，不代订票、不抓取实时票价、不保存任何账号信息。实际购票需在航司官网或携程等官方渠道完成实名登录与支付。航班号、起降时刻与票价以航司/携程现行页面为准，跳转链接仅作快速入口。'
-// 重新分析生成新报告后，清空之前的取消标记
-watch(report, () => { cancelledTripKeys.value = new Set() })
  
 /* ---------- 出发地天气逐天（兼容 by_date / 旧 by_city）---------- */
 const weatherRaw = computed(() => report.value?.weather || null)
@@ -1065,6 +1493,28 @@ function routeScoreText(r) {
 const trainDepart = (tr) => tr.depart || tr.depart_time || ''
 const trainArrive = (tr) => tr.arrive || tr.arrive_time || ''
 
+const trainQueryWarning = computed(() => {
+  const result = store.trainQueryResults
+  if (!result) return ''
+  if (result.query_status === 'query_failed') {
+    return result.hint || '12306 查询失败，未能确认是否有车次；请稍后重试'
+  }
+  if (result.query_status === 'partial_failure') {
+    return result.hint || '部分日期查询失败，失败日期尚未确认'
+  }
+  if (result.method === 'fallback') {
+    return result.hint || '12306 查询失败，当前结果可能不完整'
+  }
+  return ''
+})
+
+function trainEmptyText(day) {
+  if (day?.query_error && day.query_error !== 'no_trains') {
+    return '该日期查询失败，是否有车次尚未确认；请稍后重试'
+  }
+  return '成功响应中未查询到直达车次'
+}
+
 /** 出行查询结果：按日期升序、同一天内按发车时间升序 */
 const trainQueryDays = computed(() => {
   const days = (store.trainQueryResults && store.trainQueryResults.days) || []
@@ -1077,11 +1527,17 @@ const trainQueryDays = computed(() => {
       trains: (d.trains || []).slice().sort((x, y) => dep(x).localeCompare(dep(y))),
     }))
 })
+function visibleSeatLabels(tr) {
+  const seats = tr?.seats || {}
+  const labels = SEAT_LABELS.filter(label => seats[label] && seats[label] !== '无此席别')
+  // 兼容旧缓存/旧后端：没有任何有效席别时仍展示常见三类，而不是留下空白。
+  return labels.length ? labels : SEAT_LABELS.slice(0, 3)
+}
 function seatOf(tr, label) { return (tr.seats || {})[label] }
 function seatPrice(tr, label) { return (tr.prices || {})[label] || '' }
 function seatText(val) { return (val == null || val === '') ? '—' : val }
 const seatClass = (val) => {
-  if (!val || val === '售罄' || val === '无' || val === '--') return 'seat-none'
+  if (!val || val === '售罄' || val === '无' || val === '--' || val === '无此席别') return 'seat-none'
   if (val === '候补') return 'seat-wait'
   if (val === '有') return 'seat-has'
   return 'seat-count'
@@ -1099,7 +1555,8 @@ function openCtrip() {
     ElMessage.warning('请选择出发/到达机场和日期')
     return
   }
-  const url = ctripFlightUrl({ from_code: from, to_code: to }, dt)
+  // 实测 2026-12-12：必须用不带 0 的连字符格式，否则携程重定向到首页并显示无关默认机场
+  const url = `https://flights.ctrip.com/online/list/oneway-${from}-${to}?depdate=${dt}&cabin=y_s_c_f&adult=1&child=0&infant=0`
   const electron = window['electron']
   if (electron && typeof electron.openCtripWindow === 'function') {
     electron.openCtripWindow({ from, to, date: dt })
@@ -1146,6 +1603,19 @@ function openCtripFlight(f) {
   }
 }
 
+async function airportCityForBooking(f, endpoint) {
+  if (f[`${endpoint}_city`]) return f[`${endpoint}_city`]
+  const code = f[`${endpoint}_code`]
+  if (!code) return ''
+  try {
+    const res = await resolveStation(code, 'airport')
+    const selected = res?.data?.selected
+    return selected?.city || ''
+  } catch {
+    return ''
+  }
+}
+
 async function openAirlineBooking(f, date) {
   const direct = flightBookUrl(f, date)
   if (direct) {
@@ -1156,8 +1626,10 @@ async function openAirlineBooking(f, date) {
   if (!site) return
 
   if (bookingMode(f) === 'form') {
-    const fromCity = f.from_city || ''
-    const toCity = f.to_city || ''
+    const [fromCity, toCity] = await Promise.all([
+      airportCityForBooking(f, 'from'),
+      airportCityForBooking(f, 'to'),
+    ])
     if (!fromCity || !toCity) {
       const copied = await copyFlightRoute(f, date, false)
       ElMessage.warning(copied ? '缺少城市名，已复制行程并打开官网；请粘贴后手动选择' : '缺少城市名，请根据计划在官网手动选择')
@@ -1202,11 +1674,11 @@ async function copyFlightRoute(f, date, notify = true) {
     if (notify) ElMessage.success('已复制完整行程')
     return true
   } catch {
+    // 剪贴板权限失败时仍打开官网；不把失败误报成“已复制”。
     if (notify) ElMessage.warning('复制失败，请根据计划中的航线和日期手动填写')
     return false
   }
 }
-
 function ctripUrl(f, date) {
   return ctripFlightUrl(f, date)
 }
@@ -1235,8 +1707,28 @@ function speakBrief(b) {
 function onDrawerClose() { store.closeAgenda() }
  
 /* ---------- 打开抽屉初始化 ---------- */
+let agendaReady = false
+let handledTripRequestId = 0
+
+async function consumeStoreTripRequest() {
+  const request = store.tripVoiceRequest
+  if (!request || request.requestId <= handledTripRequestId) return
+  handledTripRequestId = request.requestId
+  await nextTick()
+  await handleTripVoiceResult({
+    ...request.params,
+    action: request.action || request.params.action,
+    speech: request.speech || request.params.speech,
+  }, request.requestId)
+}
+
+watch(() => store.tripVoiceRequest, () => {
+  if (agendaReady) consumeStoreTripRequest()
+})
+
 watch(() => store.agendaVisible, async (v) => {
-  if (!v) return
+  if (!v) { agendaReady = false; return }
+  agendaReady = false
   await store.fetchTrainCountries(true)
   // 校验持久化的国家仍存在（数据刷新后可能被移除），否则回落中国并清空下级选择
   const countryNames = store.trainCountries.map((c) => c.name)
@@ -1265,9 +1757,14 @@ watch(() => store.agendaVisible, async (v) => {
       store.setTrainCities('', toCity.value)
     } else {
       fromStations.value = await store.fetchStationsForCity(fromCity.value, fromCountry.value)
-      const match = fromStations.value.find(s => s.station_name === fromStation.value)
-      if (!match && fromStations.value.length) {
-        fromStation.value = fromStations.value[0].station_name
+      const match = fromStations.value.find(s =>
+        s.station_name === fromStation.value || s.station_code === fromStation.value)
+      if (match && fromStation.value !== match.station_name) {
+        fromStation.value = match.station_name
+        store.setTrainStations(fromStation.value, toStation.value)
+      } else if (!match && fromStation.value !== ALL_CITY_STATIONS) {
+        // 旧版本会保存默认第一站；无法匹配时回到“全市”，不要再次静默选中某一个站。
+        fromStation.value = ALL_CITY_STATIONS
         store.setTrainStations(fromStation.value, toStation.value)
       }
     }
@@ -1278,25 +1775,31 @@ watch(() => store.agendaVisible, async (v) => {
       store.setTrainCities(fromCity.value, '')
     } else {
       toStations.value = await store.fetchStationsForCity(toCity.value, toCountry.value)
-      const match = toStations.value.find(s => s.station_name === toStation.value)
-      if (!match && toStations.value.length) {
-        toStation.value = toStations.value[0].station_name
+      const match = toStations.value.find(s =>
+        s.station_name === toStation.value || s.station_code === toStation.value)
+      if (match && toStation.value !== match.station_name) {
+        toStation.value = match.station_name
+        store.setTrainStations(fromStation.value, toStation.value)
+      } else if (!match && toStation.value !== ALL_CITY_STATIONS) {
+        toStation.value = ALL_CITY_STATIONS
         store.setTrainStations(fromStation.value, toStation.value)
       }
     }
   }
   if (!selStart.value) {
-    selStart.value = today.format('YYYY-MM-DD')
-    selEnd.value = today.add(3, 'day').format('YYYY-MM-DD')
+    selStart.value = today.value.format('YYYY-MM-DD')
+    selEnd.value = today.value.add(3, 'day').format('YYYY-MM-DD')
   }
-})
+  agendaReady = true
+  await consumeStoreTripRequest()
+}, { immediate: true })
 
 // 每次打开面板都基于最新 IndexedDB 重算，避免显示上一次的旧统计/简报
 watch(() => store.agendaVisible, (visible) => {
   if (!visible) return
   if (!selStart.value) {
-    selStart.value = today.format('YYYY-MM-DD')
-    selEnd.value = today.add(3, 'day').format('YYYY-MM-DD')
+    selStart.value = today.value.format('YYYY-MM-DD')
+    selEnd.value = today.value.add(3, 'day').format('YYYY-MM-DD')
   }
   store.runAgenda({
     start_date: selStart.value,
@@ -1375,6 +1878,10 @@ watch(() => store.agendaVisible, (visible) => {
 .train-no { font-weight: 700; font-size: 14px; color: var(--el-color-primary); }
 .train-time { font-size: 13px; color: #303133; }
 .train-dur { font-size: 12px; color: #909399; }
+.train-time em { font-style: normal; color: #b26a00; font-size: 11px; margin-left: 2px; }
+.train-route { margin-top: 3px; font-size: 11px; color: #606266; }
+.station-filter-hint { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; margin: 2px 0 6px; font-size: 11px; color: #909399; }
+.station-empty { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
 .train-seats { display: flex; gap: 6px; margin-top: 4px; flex-wrap: wrap; }
 .seat-badge { font-size: 11px; padding: 2px 6px; border-radius: 4px; }
 .seat-price { margin-left: 3px; font-style: normal; font-size: 10px; color: #e6a23c; }
@@ -1421,7 +1928,40 @@ watch(() => store.agendaVisible, (visible) => {
 .trip-date { flex: 0 0 128px; min-width: 128px; }
 .trip-btn { flex: 0 0 auto; }
 
+/* 机场行：国家/城市与日期或查询按钮保持首行，机场全称单独占一整行。 */
+.airport-row { flex-wrap: wrap; row-gap: 6px; }
+.airport-country, .airport-city { order: 1; flex: 1 1 88px; }
+.airport-city { order: 2; }
+.airport-row .trip-date, .airport-row .trip-btn { order: 3; }
+.airport-name-input { order: 4; flex: 1 0 100% !important; width: 100%; }
+.airport-row .trip-date { flex: 1 1 128px; min-width: 128px; width: auto; }
+.airport-row .trip-btn { flex: 0 0 auto; margin-left: auto; }
+.airport-name-input :deep(.el-select__selected-item),
+.airport-name-input :deep(.el-select__placeholder),
+.airport-name-input :deep(.el-select__input-wrapper),
+.airport-name-input :deep(.el-select__selection) { min-width: 0; }
+.airport-name-input :deep(.el-select__wrapper) { min-height: 24px; height: auto; }
+.airport-name-input :deep(.el-select__selected-item) {
+  overflow: visible;
+  text-overflow: clip;
+  white-space: normal;
+  overflow-wrap: anywhere;
+  line-height: 1.35;
+  padding: 3px 0;
+}
+
 /* 机票结果 */
+:global(.airport-select-popper) { z-index: 4000 !important; }
+:global(.airport-select-popper .el-select-dropdown__wrap) { max-height: 320px; }
+:global(.airport-select-popper .el-select-dropdown__item) {
+  height: auto;
+  min-height: 34px;
+  padding-top: 6px;
+  padding-bottom: 6px;
+  line-height: 1.35;
+  white-space: normal;
+}
+
 .flight-panel { margin: 4px 0 2px; max-height: 220px; overflow-y: auto; }
 .flight-error { color: #f56c6c; font-size: 12px; padding: 6px 0; }
 
@@ -1440,12 +1980,22 @@ watch(() => store.agendaVisible, (visible) => {
 .fs-route { display: flex; align-items: center; gap: 12px; margin-bottom: 6px; }
 .fs-leg { flex: 1; }
 .fs-airport { font-size: 14px; font-weight: 600; color: #222; }
+.fs-code { font-style: normal; color: #8a96a3; font-weight: 400; font-size: 11px; letter-spacing: .2px; }
 .fs-term { font-style: normal; color: #888; font-weight: 400; font-size: 11px; }
 .fs-time { color: #333; margin-top: 2px; }
 .fs-actual { font-style: normal; color: #e6a23c; font-size: 11px; }
 .fs-arrow { color: #aaa; font-size: 16px; }
 .fs-meta, .fs-punct, .fs-loc { color: #555; margin-top: 5px; display: flex; flex-wrap: wrap; gap: 10px; }
 .fs-meta span, .fs-punct span { background: #fff; padding: 2px 7px; border-radius: 4px; border: 1px solid #e8eef5; }
+.fs-baggage { margin-top: 7px; padding: 6px 8px; background: #fff; border: 1px solid #e8eef5; border-radius: 5px; color: #555; font-size: 12px; }
+.fs-baggage-main { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; line-height: 1.5; }
+.fs-baggage-label { flex: none; color: #1f6feb; font-weight: 600; }
+.fs-baggage-main .el-button { margin-left: auto; }
+.fs-baggage-detail { max-height: 190px; overflow-y: auto; margin-top: 6px; padding-top: 6px; border-top: 1px dashed #e4eaf1; line-height: 1.55; }
+.fs-baggage-detail section + section { margin-top: 6px; }
+.fs-baggage-detail strong { color: #444; }
+.fs-baggage-detail p { margin: 2px 0 0; color: #777; overflow-wrap: anywhere; }
+.fs-baggage-note { color: #999 !important; margin-top: 7px !important; }
 .fs-loc { color: #1f6feb; }
 .fs-foot { margin-top: 8px; color: #999; border-top: 1px dashed #d6e2f0; padding-top: 5px; }
 .flight-item {

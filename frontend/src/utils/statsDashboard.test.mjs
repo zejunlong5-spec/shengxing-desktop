@@ -1,16 +1,20 @@
 import { test } from 'vitest'
 import assert from 'node:assert/strict'
 
+// I-13：必须覆盖组件实际 import 的 statsFormat.js，而非已分叉的 statsDashboard.js。
 import {
   normalizeOverview,
-  formatDuration,
+  formatLatency,
   formatUptime,
   intentLabel,
   buildIntentBars,
   buildTrend,
-  formatBytes,
+  formatDatabaseSize,
   formatPercent,
-} from './statsDashboard.js'
+  formatConfidence,
+  asrBackendLabel,
+  buildMethodSplit,
+} from './statsFormat.js'
 
 const fullRaw = {
   generated_at: '2026-12-10 10:00:00',
@@ -103,13 +107,13 @@ test('normalizeOverview 不编造缺失趋势日期，也不改变已有天数',
 })
 
 test('formatDuration 覆盖毫秒、秒、分钟和小时', () => {
-  assert.equal(formatDuration(0), '0 ms')
-  assert.equal(formatDuration(850), '850 ms')
-  assert.equal(formatDuration(1234), '1.23 s')
-  assert.equal(formatDuration(12500), '12.5 s')
-  assert.equal(formatDuration(65000), '1 分 5 秒')
-  assert.equal(formatDuration(3661000), '1 小时 1 分')
-  assert.equal(formatDuration(null), '0 ms')
+  assert.equal(formatLatency(0), '0 ms')
+  assert.equal(formatLatency(850), '850 ms')
+  assert.equal(formatLatency(1234), '1.23 s')
+  assert.equal(formatLatency(12500), '12.5 s')
+  assert.equal(formatLatency(65000), '1 分 5 秒')
+  assert.equal(formatLatency(3661000), '1 小时 1 分')
+  assert.equal(formatLatency(null), '0 ms')
 })
 
 test('formatUptime 覆盖秒、分、小时、天及异常值', () => {
@@ -191,13 +195,13 @@ test('buildTrend 全零、空数组和异常字段不会产生 NaN', () => {
 })
 
 test('formatBytes 按 KB/MB/GB/TB 自动换算', () => {
-  assert.equal(formatBytes(0), '0 KB')
-  assert.equal(formatBytes(512), '512 KB')
-  assert.equal(formatBytes(1024), '1 MB')
-  assert.equal(formatBytes(1536), '1.5 MB')
-  assert.equal(formatBytes(1048576), '1 GB')
-  assert.equal(formatBytes(1073741824), '1 TB')
-  assert.equal(formatBytes(null), '0 KB')
+  assert.equal(formatDatabaseSize(0), '0 KB')
+  assert.equal(formatDatabaseSize(512), '512 KB')
+  assert.equal(formatDatabaseSize(1024), '1 MB')
+  assert.equal(formatDatabaseSize(1536), '1.5 MB')
+  assert.equal(formatDatabaseSize(1048576), '1 GB')
+  assert.equal(formatDatabaseSize(1073741824), '1 TB')
+  assert.equal(formatDatabaseSize(null), '0 KB')
 })
 
 test('formatPercent 限定在 0 到 100', () => {
@@ -205,4 +209,38 @@ test('formatPercent 限定在 0 到 100', () => {
   assert.equal(formatPercent(90.25), '90.3%')
   assert.equal(formatPercent(120), '100%')
   assert.equal(formatPercent(-1), '0%')
+})
+
+// ── 以下函数为真实模块 statsFormat 所特有，确保测试锁定组件实际依赖的实现 ──
+
+test('normalizeOverview 把 avg_confidence 限制在 0–1（真实模块行为）', () => {
+  const result = normalizeOverview({ voice: { avg_confidence: 2 } })
+  assert.equal(result.voice.avg_confidence, 1)
+  const result2 = normalizeOverview({ voice: { avg_confidence: 0.91 } })
+  assert.equal(result2.voice.avg_confidence, 0.91)
+})
+
+test('formatConfidence 把 0–1 置信度渲染为百分比', () => {
+  assert.equal(formatConfidence(0), '0%')
+  assert.equal(formatConfidence(0.912), '91.2%')
+  assert.equal(formatConfidence(2), '100%')
+  assert.equal(formatConfidence(-1), '0%')
+})
+
+test('asrBackendLabel 映射已知后端，未知原值，空值归未上报', () => {
+  assert.equal(asrBackendLabel('vosk'), 'Vosk 离线识别')
+  assert.equal(asrBackendLabel('faster_whisper'), 'Faster-Whisper')
+  assert.equal(asrBackendLabel('custom'), 'custom')
+  assert.equal(asrBackendLabel(''), '未上报')
+})
+
+test('buildMethodSplit 只以 LLM+规则为分母，零值安全', () => {
+  const split = buildMethodSplit(160, 40)
+  assert.equal(split.total, 200)
+  assert.equal(split.llmPercent, 80)
+  assert.equal(split.rulePercent, 20)
+  const zero = buildMethodSplit(0, 0)
+  assert.equal(zero.total, 0)
+  assert.equal(zero.llmPercent, 0)
+  assert.equal(zero.rulePercent, 0)
 })

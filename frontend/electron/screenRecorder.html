@@ -1,0 +1,120 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; media-src blob:;" />
+  <title>声行屏幕录制</title>
+</head>
+<body>
+  <script>
+    (() => {
+      'use strict'
+      let recorder = null
+      let stream = null
+      let stopping = false
+      let chunkChain = Promise.resolve()
+      let mime = 'video/webm'
+
+      function finish(error, detail) {
+        if (stopping === 'done') return
+        stopping = 'done'
+        try {
+          if (recorder && recorder.state !== 'inactive') recorder.stop()
+        } catch {}
+        if (stream) stream.getTracks().forEach((track) => { try { track.stop() } catch {} })
+        stream = null
+        if (error) {
+          window.screenRecorderHost.error({
+            code: typeof error === 'string' ? error : 'CAPTURE_FAILED',
+            name: detail && detail.name ? String(detail.name).slice(0, 80) : '',
+            message: detail && detail.message ? String(detail.message).slice(0, 240) : '',
+          })
+        }
+      }
+
+      async function start() {
+        if (recorder || stream) return
+        stopping = false
+        try {
+          if (!navigator.mediaDevices || !navigator.mediaDevices.getDisplayMedia) {
+            throw new Error('unsupported')
+          }
+          // 先请求系统声音；不请求麦克风。不支持 loopback 时降级为纯画面。
+          try {
+            stream = await navigator.mediaDevices.getDisplayMedia({
+              video: { frameRate: { ideal: 15, max: 30 } },
+              audio: true,
+            })
+          } catch (audioError) {
+            window.screenRecorderHost.error({
+              code: 'AUDIO_FALLBACK',
+              name: audioError && audioError.name,
+              message: audioError && audioError.message,
+            })
+            stream = await navigator.mediaDevices.getDisplayMedia({
+              video: { frameRate: { ideal: 15, max: 30 } },
+              audio: false,
+            })
+          }
+
+          const candidates = [
+            'video/webm;codecs=vp9,opus',
+            'video/webm;codecs=vp8,opus',
+            'video/webm',
+          ]
+          mime = candidates.find((type) => window.MediaRecorder && MediaRecorder.isTypeSupported(type)) || ''
+          recorder = new MediaRecorder(stream, {
+            ...(mime ? { mimeType: mime } : {}),
+            videoBitsPerSecond: 3500000,
+            audioBitsPerSecond: 128000,
+          })
+          mime = recorder.mimeType || mime || 'video/webm'
+
+          recorder.ondataavailable = (event) => {
+            if (!event.data || !event.data.size) return
+            chunkChain = chunkChain.then(async () => {
+              const buffer = await event.data.arrayBuffer()
+              const result = await window.screenRecorderHost.chunk(new Uint8Array(buffer))
+              if (!result || result.ok !== true) throw new Error('write-failed')
+            }).catch((error) => finish('RECORDER_FAILED'))
+          }
+          recorder.onerror = () => finish('RECORDER_FAILED')
+          recorder.onstop = async () => {
+            try { await chunkChain } catch {}
+            window.screenRecorderHost.finished({ mimeType: mime })
+            finish()
+          }
+          stream.getVideoTracks().forEach((track) => {
+            track.addEventListener('ended', () => {
+              // 用户从系统采集条停止时，仍正常收尾并保存已有视频。
+              if (recorder && recorder.state !== 'inactive' && stopping !== 'done') {
+                stopping = 'user-ended'
+                recorder.stop()
+              }
+            })
+          })
+          recorder.start(1000)
+          window.screenRecorderHost.started({ ok: true, audio: stream.getAudioTracks().length > 0 })
+        } catch (error) {
+          finish('CAPTURE_FAILED', error)
+        }
+      }
+
+      function stop() {
+        if (!recorder || recorder.state === 'inactive') {
+          window.screenRecorderHost.finished({ mimeType: mime })
+          return
+        }
+        stopping = 'stopping'
+        try { recorder.requestData() } catch {}
+        try { recorder.stop() } catch {
+          window.screenRecorderHost.finished({ mimeType: mime })
+        }
+      }
+
+      window.screenRecorderHost.onStart(start)
+      window.screenRecorderHost.onStop(stop)
+    })()
+  </script>
+</body>
+</html>

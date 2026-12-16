@@ -1,4 +1,5 @@
 import { createKeywordSpotter } from '@sherpaw/kws'
+import { getUserMediaWithPreferredMic } from '@/utils/micDevice'
 
 const logEl = document.getElementById('log')
 const statusEl = document.getElementById('status')
@@ -41,7 +42,7 @@ async function main() {
   statusEl.textContent = 'KWS 就绪，正在请求麦克风...'
   log('KWS 初始化完成 ✓')
 
-  const stream = await navigator.mediaDevices.getUserMedia({
+  const stream = await getUserMediaWithPreferredMic({
     audio: { channelCount: 1, echoCancellation: true, noiseSuppression: true },
   })
   const audioContext = new AudioContext({ sampleRate: 16000 })

@@ -10,7 +10,7 @@ from response import ok
 from agenda import build_agenda_report      # 子包对外唯一入口（agenda/__init__.py 暴露）
 from agenda.train_query import query_trains
 from agenda.travel import (
-    station_to_city, _station_of, enumerate_routes, leftticket_url,
+    station_to_city, _station_of, resolve_station, enumerate_routes, leftticket_url,
 )
 
 router = APIRouter(prefix="/api/agenda", tags=["行程分析"])
@@ -79,20 +79,20 @@ def plan_trip(body: PlanTripRequest):
     period = body.period
 
     # ── 解析起止站/城 ──
+    from_code = to_code = ""
     if body.mode == "manual":
         from_station = body.from_station or ""
         to_station   = body.to_station or ""
-        # 站 → 城反查（§12.2）
-        from_city = station_to_city(from_station) or from_station
-        to_city   = station_to_city(to_station)   or to_station
-        # 站码
-        from_code = _station_of(from_city)[1] if from_city else ""
-        to_code   = _station_of(to_city)[1]   if to_city   else ""
+        # 具体车站必须保留自身代码；城市仅用于天气/行程归类。
+        from_station, from_city, from_code = resolve_station(from_station)
+        to_station, to_city, to_code = resolve_station(to_station)
+        from_city = from_city or station_to_city(from_station) or from_station
+        to_city = to_city or station_to_city(to_station) or to_station
     else:
         from_city = body.from_city or ""
         to_city   = body.to_city   or ""
-        from_station, from_code = _station_of(from_city) if from_city else ("", "")
-        to_station, to_code     = _station_of(to_city)   if to_city   else ("", "")
+        from_station, from_city, from_code = resolve_station(from_city) if from_city else ("", "", "")
+        to_station, to_city, to_code = resolve_station(to_city) if to_city else ("", "", "")
 
     if not dates:
         dates = [datetime.now().strftime("%Y-%m-%d")]
@@ -100,8 +100,8 @@ def plan_trip(body: PlanTripRequest):
     # ── ② 查候选车次（并发，真实数据）──
     try:
         train_result = query_trains(
-            from_station=from_city or from_station,
-            to_station=to_city or to_station,
+            from_station=from_code or from_station or from_city,
+            to_station=to_code or to_station or to_city,
             start_date=dates[0],
             end_date=dates[-1] if len(dates) > 1 else dates[0],
         )
@@ -205,6 +205,8 @@ def select_train(body: SelectTrainRequest):
                 trip.get("from_city", ""),
                 trip.get("to_city", ""),
                 date,
+                from_station=trip.get("from_code") or trip.get("from_station", ""),
+                to_station=trip.get("to_code") or trip.get("to_station", ""),
             )
     except Exception as e:
         logger.warning(f"select-train 路线生成失败: {e}")

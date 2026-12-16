@@ -1,7 +1,7 @@
 <template>
   <el-dialog
     :model-value="modelValue"
-    @update:model-value="v => $emit('update:modelValue', v)"
+    @update:model-value="onDialogVisibility"
     title="显示与无障碍设置"
     width="560px"
     :close-on-click-modal="false"
@@ -40,6 +40,30 @@
       </div>
     </div>
 
+    <div v-if="settings.isCare" class="speech-volume-row">
+      <div class="toggle-info">
+        <div class="toggle-title">朗读音量</div>
+        <div class="toggle-desc">只调整人声朗读，不影响提示音和 Windows 总音量；切换模式时保留。使用 NVDA 时由 NVDA 自身音量控制。</div>
+      </div>
+      <div class="volume-control">
+        <el-slider
+          :model-value="settings.speechVolume"
+          :min="0"
+          :max="100"
+          :step="1"
+          :show-tooltip="false"
+          aria-label="朗读音量"
+          @input="changeSpeechVolume"
+        />
+        <span class="volume-value" aria-live="polite">
+          {{ settings.speechVolume }}%<template v-if="settings.speechVolume === 0">（静音）</template>
+        </span>
+        <el-button size="small" :disabled="settings.speechVolume === 0" @click="previewSpeechVolume(settings.speechVolume)">
+          试听
+        </el-button>
+      </div>
+    </div>
+
     <div class="divider">每日简报（独立于模式预设）</div>
     <div class="toggle-row">
       <div class="toggle-info">
@@ -62,21 +86,110 @@
     </div>
     <div class="briefing-hint">想立刻收听：右键桌宠 →「听今日简报」，或对小伴说「今日简报」。</div>
 
+    <div class="divider">每日时事热点（联网搜索 + AI 摘要）</div>
+    <div class="news-settings">
+      <div class="toggle-row">
+        <div class="toggle-info">
+          <div class="toggle-title">定时播报今日时事热点</div>
+          <div class="toggle-desc">每天两档综合要闻，每次最多 5 条；无法与搜索来源核对的内容会被舍弃，因此可能少于 5 条。到点忙碌会延后，120 分钟内空闲时补播；后一档到点后不再补前一档。切换模式保留设置。</div>
+        </div>
+        <el-switch
+          :model-value="settings.newsEnabled"
+          aria-label="定时播报时事热点"
+          @change="flipNews"
+        />
+      </div>
+      <div class="news-times">
+        <label class="news-time-field">
+          <span>第一档</span>
+          <el-time-picker
+            :model-value="settings.newsTimes[0]"
+            format="HH:mm"
+            value-format="HH:mm"
+            :clearable="false"
+            size="small"
+            placeholder="第一档时间"
+            aria-label="时事热点第一档时间"
+            @update:model-value="(value) => changeNewsTime(0, value)"
+          />
+        </label>
+        <label class="news-time-field">
+          <span>第二档</span>
+          <el-time-picker
+            :model-value="settings.newsTimes[1]"
+            format="HH:mm"
+            value-format="HH:mm"
+            :clearable="false"
+            size="small"
+            placeholder="第二档时间"
+            aria-label="时事热点第二档时间"
+            @update:model-value="(value) => changeNewsTime(1, value)"
+          />
+        </label>
+        <el-button
+          type="primary"
+          plain
+          size="small"
+          class="news-preview-button"
+          :loading="newsLoading"
+          @click="previewNews"
+        >
+          {{ newsLoading ? '正在搜索整理…' : '立即播报' }}
+        </el-button>
+      </div>
+      <div class="briefing-hint">
+        需要联网和智谱搜索服务，每档会进行综合、科技两次检索，可能产生接口费用。仅应用运行时自动播报；完全退出后不运行，重新打开时可在补播窗口内补上。NVDA 朗读时由 NVDA 控制音量。
+      </div>
+      <div v-if="newsStatus" class="news-status" :class="{ error: newsError }" role="status" aria-live="polite">
+        {{ newsStatus }}
+      </div>
+      <div v-if="newsItems.length" class="news-sources" aria-label="本次新闻来源">
+        <div class="news-sources-title">本次新闻来源（点击可打开核对）：</div>
+        <ol>
+          <li v-for="(item, index) in newsItems" :key="`${item.url}-${index}`">
+            <a :href="item.url" target="_blank" rel="noopener noreferrer">
+              {{ index + 1 }}. {{ item.title }} — {{ item.source_name || item.media || '查看来源' }}
+            </a>
+          </li>
+        </ol>
+      </div>
+    </div>
+
     <template #footer>
-      <el-button type="primary" @click="$emit('update:modelValue', false)">完成</el-button>
+      <el-button type="primary" @click="closePanel">完成</el-button>
     </template>
   </el-dialog>
 </template>
 
 <script setup>
+import { ref } from 'vue'
 import { useSettingsStore, SETTING_LABELS, TOGGLE_KEYS } from '@/stores/settings'
 import { useCue } from '@/composables/useCue'
+import { useSpeech } from '@/composables/useSpeech'
+import { getNewsHotspots } from '@/api'
 
 defineProps({ modelValue: Boolean })
-defineEmits(['update:modelValue'])
+const emit = defineEmits(['update:modelValue'])
 
 const settings = useSettingsStore()
 const cue = useCue()
+const { speak } = useSpeech()
+
+function changeSpeechVolume(value) {
+  // 拖动和方向键只更新音量并作用于当前朗读，试听由按钮显式触发，避免连续 TTS。
+  settings.setSpeechVolume(value)
+}
+function previewSpeechVolume(value) {
+  if (!Number.isFinite(Number(value)) || Number(value) <= 0) return
+  settings.setSpeechVolume(value)
+  speak('这是朗读音量试听，您可以继续调整。')
+}
+function onDialogVisibility(visible) {
+  emit('update:modelValue', visible)
+}
+function closePanel() {
+  onDialogVisibility(false)
+}
 
 function chooseMode(mode) {
   if (settings.mode === mode) return
@@ -95,6 +208,48 @@ function flipBriefing(enabled) {
 }
 function changeBriefingTime(time) {
   if (time) settings.setBriefing({ time })
+}
+
+const newsLoading = ref(false)
+const newsStatus = ref('')
+const newsError = ref(false)
+const newsItems = ref([])
+let newsRequestId = 0
+
+function flipNews(enabled) {
+  settings.setNews({ enabled: !!enabled })
+  if (settings.auditoryFeedback) cue.tick()
+}
+function changeNewsTime(index, value) {
+  if (!value) return
+  const times = [...settings.newsTimes]
+  times[index] = value
+  settings.setNews({ times })
+}
+async function previewNews() {
+  if (newsLoading.value) return
+  const requestId = ++newsRequestId
+  newsLoading.value = true
+  newsError.value = false
+  newsStatus.value = '正在联网搜索并整理新闻，通常需要十几秒…'
+  newsItems.value = []
+  try {
+    const response = await getNewsHotspots()
+    if (requestId !== newsRequestId) return
+    const data = response?.data || {}
+    if (!data.text) throw new Error('empty news')
+    newsItems.value = Array.isArray(data.items) ? data.items.slice(0, 5) : []
+    newsStatus.value = `已整理 ${newsItems.value.length || '几'} 条，正在朗读。新闻由 AI 根据搜索素材摘要，请打开来源核对。`
+    await speak(data.text)
+  } catch (error) {
+    if (requestId !== newsRequestId) return
+    newsError.value = true
+    newsStatus.value = error?.response?.data?.detail?.message
+      || error?.message
+      || '时事热点暂时不可用，请检查网络和智谱搜索配置后再试。'
+  } finally {
+    if (requestId === newsRequestId) newsLoading.value = false
+  }
 }
 </script>
 
@@ -141,6 +296,33 @@ function changeBriefingTime(time) {
   margin: 16px 0 10px;
 }
 .toggle-list { display: flex; flex-direction: column; gap: 4px; }
+.speech-volume-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 18px;
+  margin-top: 10px;
+  padding: 14px 16px;
+  border: 1px solid #f0d9b5;
+  border-radius: 12px;
+  background: #fffaf2;
+}
+.volume-control {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  width: 230px;
+  flex-shrink: 0;
+}
+.volume-control .el-slider { flex: 1; min-width: 90px; }
+.volume-value {
+  min-width: 70px;
+  color: #8a5a17;
+  font-size: 14px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
 .toggle-row {
   display: flex;
   align-items: center;
@@ -154,8 +336,39 @@ function changeBriefingTime(time) {
 .toggle-desc { font-size: 12.5px; color: #8a94a6; margin-top: 3px; line-height: 1.5; }
 .briefing-controls { display: flex; align-items: center; gap: 10px; flex-shrink: 0; }
 .briefing-hint { margin-top: 8px; font-size: 12.5px; color: #8a94a6; line-height: 1.6; }
+.news-settings {
+  padding: 4px 14px 14px;
+  border: 1px solid #e4ebf5;
+  border-radius: 12px;
+  background: #fbfdff;
+}
+.news-times { display: flex; align-items: center; gap: 14px; flex-wrap: wrap; margin-top: 12px; }
+.news-time-field { display: flex; align-items: center; gap: 8px; color: #526071; font-size: 14px; }
+.news-preview-button { margin-left: auto; }
+.news-status { margin-top: 10px; color: #2b6cb0; font-size: 13px; line-height: 1.6; }
+.news-status.error { color: #c0392b; }
+.news-sources { margin-top: 12px; padding-top: 10px; border-top: 1px solid #e4ebf5; font-size: 13px; }
+.news-sources-title { color: #526071; margin-bottom: 6px; }
+.news-sources ol { margin: 0; padding-left: 22px; }
+.news-sources li { margin: 6px 0; line-height: 1.5; overflow-wrap: anywhere; }
+.news-sources a { color: #1d5fae; }
+:global(body.mode-care .news-time-field),
+:global(body.mode-care .news-status),
+:global(body.mode-care .news-sources) { font-size: 17px; }
+:global(body.mode-care .news-sources-title) { font-size: 18px; }
 @media (max-width: 600px) {
   .toggle-row { flex-wrap: wrap; gap: 10px; }
+  .speech-volume-row { flex-wrap: wrap; gap: 10px; }
+  .volume-control { width: 100%; }
   .briefing-controls { width: 100%; justify-content: flex-end; }
+  .news-times { align-items: flex-start; }
+  .news-time-field { width: 100%; justify-content: space-between; }
+  .news-preview-button { margin-left: 0; width: 100%; }
 }
+/* 注意：必须把完整选择器放进 :global(...)。
+   写成 :global(body.mode-care) .volume-control 时，当前 @vue/compiler-sfc 3.5.35
+   会把后半段类名丢弃，编译成 body.mode-care { width: 280px }，导致安心模式整个页面被压成窄条。 */
+:global(body.mode-care .volume-value) { font-size: 20px; }
+:global(body.mode-care .volume-control) { width: 280px; }
+:global(body.mode-care .speech-volume-row) { border-width: 2px; }
 </style>

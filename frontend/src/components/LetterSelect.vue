@@ -142,6 +142,7 @@ defineExpose({ resetOnOpen })
   display: flex;
   align-items: center;
   justify-content: space-between;
+  box-sizing: border-box;
   height: 24px;
   min-width: 70px;
   padding: 0 8px;
