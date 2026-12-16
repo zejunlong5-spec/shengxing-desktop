@@ -406,12 +406,21 @@
                   </div>
                 </div>
               </div>
+              <div v-if="isManualAirlineBooking(fl)" class="booking-manual-hint muted small">
+                该航司官网暂不支持自动填写，可复制行程后手动选择航线和日期；也可优先使用已带航线、日期的携程查询。
+              </div>
               <div class="leg-actions">
-                <el-button v-if="bookUrl(fl, fl.date)" type="primary" size="small" @click="go(bookUrl(fl, fl.date))">
-                  去 {{ fl.airline || '航司' }}官网预订
+                <el-button v-if="ctripUrl(fl, fl.date)"
+                           :type="isCtripPrimary(fl) ? 'primary' : 'warning'"
+                           :plain="!isCtripPrimary(fl)"
+                           size="small" @click="openCtripFlight(fl)">
+                  去携程查航班并预订
                 </el-button>
-                <el-button v-if="ctripUrl(fl, fl.date)" type="warning" size="small" plain @click="go(ctripUrl(fl, fl.date))">
-                  去携程预订
+                <el-button v-if="airlineSite(fl.flightno)"
+                           :type="isCtripPrimary(fl) ? 'default' : 'primary'"
+                           :plain="isCtripPrimary(fl)"
+                           size="small" @click="openAirlineBooking(fl, fl.date)">
+                  {{ airlineButtonText(fl) }}
                 </el-button>
                 <el-button size="small" type="danger" plain @click="cancelFlight(fl)">取消计划</el-button>
               </div>
@@ -437,6 +446,14 @@ import { useCalendarStore } from '@/stores/calendar'
 import { useSpeech } from '@/composables/useSpeech'
 import { recognizeTripVoice } from '@/api'
 import { catLabel } from '@/config/categories'
+import {
+  airlineSite,
+  flightBookUrl,
+  airlineBookingMode,
+  airlineBookingButtonText,
+  flightRouteText,
+  ctripFlightUrl,
+} from '@/config/flightBooking'
 import LetterSelect from './LetterSelect.vue'
  
 const store = useCalendarStore()
@@ -928,6 +945,10 @@ function addFlightToPlan(date, f) {
     arrive_date_add: f.arrive_date_add,
     costtime: f.costtime,
     stopnum: f.stopnum,
+    from_city: f.from_city || fromAirportCity.value || '',
+    to_city: f.to_city || toAirportCity.value || '',
+    from_station: f.from_station || f.from_airport || fromAirport.value || '',
+    to_station: f.to_station || f.to_airport || toAirport.value || '',
     price: f.minprice,
   }
   manualFlights.value.push(fl)
@@ -1078,7 +1099,7 @@ function openCtrip() {
     ElMessage.warning('请选择出发/到达机场和日期')
     return
   }
-  const url = `https://flights.ctrip.com/online/list/oneway-${from}0-${to}0?depdate=${dt}&cabin=y_s_c_f&adult=1&child=0&infant=0`
+  const url = ctripFlightUrl({ from_code: from, to_code: to }, dt)
   const electron = window['electron']
   if (electron && typeof electron.openCtripWindow === 'function') {
     electron.openCtripWindow({ from, to, date: dt })
@@ -1087,85 +1108,107 @@ function openCtrip() {
   }
 }
 
-/** 航司代码 → 官网（官方购票入口），代码取自航班号前两位 */
-const AIRLINE_SITES = {
-  CA: 'https://www.airchina.com.cn', MU: 'https://www.ceair.com',
-  CZ: 'https://www.csair.com', HU: 'https://www.hnair.com',
-  '3U': 'https://www.sichuanair.com', MF: 'https://www.xiamenair.com',
-  ZH: 'https://www.shenzhenair.com', SC: 'https://www.shandongair.com.cn',
-  FM: 'https://www.ceair.com', KN: 'https://www.cu-air.com',
-  '9C': 'https://www.ch.com', HO: 'https://www.juneyaoair.com',
-  GS: 'https://www.tianjin-air.com', JD: 'https://www.jdair.net',
-  PN: 'https://www.westair.cn', EU: 'https://www.chengduair.cc',
-  G5: 'https://www.chinaexpressair.com', NS: 'https://www.hbhk.com.cn',
-  KY: 'https://www.airkunming.com', TV: 'https://www.tibetairlines.com.cn',
-  GJ: 'https://www.loongair.cn', QW: 'https://www.qdairlines.com',
-  BK: 'https://www.okair.net', DZ: 'https://www.donghaiair.com',
-  Y8: 'https://www.yzr.com.cn', GX: 'https://www.gxairlines.com',
-  SQ: 'https://www.singaporeair.com', CX: 'https://www.cathaypacific.com',
-  JL: 'https://www.jal.co.jp', NH: 'https://www.ana.co.jp',
-  KE: 'https://www.koreanair.com', OZ: 'https://www.flyasiana.com',
-  TG: 'https://www.thaiairways.com', MH: 'https://www.malaysiaairlines.com',
-  UA: 'https://www.united.com', AA: 'https://www.aa.com',
-  DL: 'https://www.delta.com', LH: 'https://www.lufthansa.com',
-  AF: 'https://www.airfrance.com', BA: 'https://www.britishairways.com',
-  EK: 'https://www.emirates.com', QR: 'https://www.qatarairways.com',
+function hasElectronAirlineForm() {
+  return Boolean(window['electron'] && typeof window['electron'].openAirlineBooking === 'function')
 }
-function airlineSite(flightno) {
-  const code = String(flightno || '').slice(0, 2).toUpperCase()
-  return AIRLINE_SITES[code] || ''
+
+function bookingMode(f) {
+  return airlineBookingMode(f, f.date, hasElectronAirlineForm())
 }
-/**
- * 生成航司官网「订票页」跳转链接。
- * 已浏览器实测的航司走路径式预填 deeplink（航线 + 日期直达购票/结果页，刷新仍保留预填）；
- * 其余航司官网不支持 URL 传参（POST 表单 / SPA），返回空串，由调用方回落官网首页。
- * 实测样本：PEK→SHA 2026-12-09，验证日期 2026-12-07。
- */
-function flightBookUrl(f, date) {
-  if (!f) return ''
-  const from = String(f.from_code || '').toUpperCase()
-  const to = String(f.to_code || '').toUpperCase()
-  const dt = String(date || f.date || '')
-  const code = String(f.flightno || '').slice(0, 2).toUpperCase()
-  // 多机场城市 → 城市码；单机场城市 IATA 即城市码（国航/东航用 IATA 机场码，川航/春秋用城市码）
-  const cityOf = (ap) => {
-    if (ap === 'PEK' || ap === 'PKX') return { py: 'bjs', cd: 'BJS' }
-    if (ap === 'SHA' || ap === 'PVG') return { py: 'sha', cd: 'SHA' }
-    if (ap === 'CTU' || ap === 'TFU') return { py: 'ctu', cd: 'CTU' }
-    return { py: ap.toLowerCase(), cd: ap }
+
+function airlineButtonText(f) {
+  return airlineBookingButtonText(f, f.date, hasElectronAirlineForm())
+}
+
+// 所有只能手动填写、或尚未收录官网的航司，统一优先展示带航线日期的携程入口。
+function isCtripPrimary(f) {
+  const mode = bookingMode(f)
+  return (mode === 'manual' || mode === 'none') && Boolean(ctripUrl(f, f.date))
+}
+
+function isManualAirlineBooking(f) {
+  return isCtripPrimary(f) && bookingMode(f) === 'manual'
+}
+
+function openCtripFlight(f) {
+  const url = ctripUrl(f, f.date)
+  if (!url) {
+    ElMessage.warning('缺少有效的机场代码或日期，请在携程手动选择航线和日期')
+    return
   }
-  if (code === 'CA' && from && to && dt)
-    return `https://www.airchina.com.cn/flight/oneway/${from}-${to}/${dt}`
-  // 上航 FM 已并入东航，可在东航官网订票
-  if ((code === 'MU' || code === 'FM') && from && to && dt)
-    return `https://www.ceair.com/zh/cny/shopping/oneway/${from}-${to}/${dt}`
-  if (code === '3U') {
-    const a = cityOf(from), b = cityOf(to)
-    if (a.py && b.py) return `https://flights.sichuanair.com/3uair/ibe/ticket/${a.py}-${b.py}.html`
-  }
-  if (code === '9C' && dt) {
-    const a = cityOf(from), b = cityOf(to)
-    if (a.cd && b.cd) return `https://flights.ch.com/${a.cd}-${b.cd}.html?FDate=${dt}&ANum=1&CNum=0&SType=0&MType=0&IfRet=false`
-  }
-  return ''
-}
-/** 订票跳转：优先预填 deeplink，否则回落航司官网首页 */
-function bookUrl(f, date) {
-  return flightBookUrl(f, date) || airlineSite(f && f.flightno)
-}
-/**
- * 携程机票预填跳转：所有航司通用，航线 + 日期直达航班列表页。
- * 实测样本：PEK→SHA 2026-12-09，刷新后航线/日期保留预填，航班列表正常渲染。
- * 旧版 booking/...DDate1 会日期偏移一天，已弃用。验证日期 2026-12-07。
- */
-// 携程当前有效深链：/online/list/oneway-{机场码小写}0-{机场码小写}0（旧 /oneway/城市码-城市码 已失效会重定向到首页）
-function ctripUrl(f, date) {
-  if (!f) return ''
   const from = String(f.from_code || '').toLowerCase()
   const to = String(f.to_code || '').toLowerCase()
-  const dt = String(date || f.date || '')
-  if (!from || !to || !dt) return ''
-  return `https://flights.ctrip.com/online/list/oneway-${from}0-${to}0?depdate=${dt}&cabin=y_s_c_f&adult=1&child=0&infant=0`
+  const electron = window['electron']
+  if (electron && typeof electron.openCtripWindow === 'function') {
+    electron.openCtripWindow({ from, to, date: f.date })
+  } else {
+    go(url)
+  }
+}
+
+async function openAirlineBooking(f, date) {
+  const direct = flightBookUrl(f, date)
+  if (direct) {
+    go(direct)
+    return
+  }
+  const site = airlineSite(f.flightno)
+  if (!site) return
+
+  if (bookingMode(f) === 'form') {
+    const fromCity = f.from_city || ''
+    const toCity = f.to_city || ''
+    if (!fromCity || !toCity) {
+      const copied = await copyFlightRoute(f, date, false)
+      ElMessage.warning(copied ? '缺少城市名，已复制行程并打开官网；请粘贴后手动选择' : '缺少城市名，请根据计划在官网手动选择')
+      go(site)
+      return
+    }
+    const electron = window['electron']
+    if (electron && typeof electron.openAirlineBooking === 'function') {
+      const result = await electron.openAirlineBooking({
+        code: String(f.flightno).slice(0, 2).toUpperCase(),
+        from: fromCity,
+        to: toCity,
+        fromCode: f.from_code,
+        toCode: f.to_code,
+        date: date || f.date,
+      })
+      if (result?.ok) {
+        ElMessage.success('已填写出发地、目的地和日期，请在官网核对后点击“立即查询”')
+        return
+      }
+      const copied = await copyFlightRoute(f, date, false)
+      ElMessage.warning(copied ? '官网未能自动填入，已复制行程；请粘贴并手动选择航线和日期' : '官网未能自动填入，请根据计划手动选择航线和日期')
+      if (result?.url && /^https:\/\/www\.csair\.com\//.test(result.url)) return
+      go(site)
+      return
+    }
+  }
+
+  const copied = await copyFlightRoute(f, date, false)
+  if (copied) {
+    ElMessage.warning('已复制行程，但官网不会自动填写；请手动选择出发地、目的地和日期，复制内容用于核对')
+  } else {
+    ElMessage.warning('请根据计划在官网手动选择出发地、目的地和日期')
+  }
+  go(site)
+}
+
+async function copyFlightRoute(f, date, notify = true) {
+  const text = flightRouteText(f, date)
+  try {
+    await navigator.clipboard.writeText(text)
+    if (notify) ElMessage.success('已复制完整行程')
+    return true
+  } catch {
+    if (notify) ElMessage.warning('复制失败，请根据计划中的航线和日期手动填写')
+    return false
+  }
+}
+
+function ctripUrl(f, date) {
+  return ctripFlightUrl(f, date)
 }
 function legDeeplink(leg, trip) {
   if (leg?.deeplink) return leg.deeplink
@@ -1320,6 +1363,7 @@ watch(() => store.agendaVisible, (visible) => {
 .leg-head { font-size: 12px; color: #909399; }
 .leg-route { font-weight: 600; margin: 2px 0 6px; }
 .leg-actions { margin-top: 8px; display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+.booking-manual-hint { margin-top: 6px; line-height: 1.5; color: #b26a00; }
 .trip-note { font-size: 12px; color: #909399; margin-top: 4px; }
  
 .trains { margin-top: 4px; }

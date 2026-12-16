@@ -4,6 +4,8 @@ const { contextBridge, ipcRenderer } = require('electron')
 contextBridge.exposeInMainWorld('electron', {
   /** 在应用内打开携程航班列表子窗口（航线 + 日期预填） */
   openCtripWindow: (payload) => ipcRenderer.invoke('open-ctrip-window', payload),
+  /** 在应用内打开航司官网并填写出发/到达/日期；不会自动提交或接触订单信息 */
+  openAirlineBooking: (payload) => ipcRenderer.invoke('open-airline-booking', payload),
   /** 用系统默认浏览器打开任意外链（12306/携程/高德导航等，盲人友好：无需复制链接） */
   openExternalUrl: (url) => ipcRenderer.invoke('open-external-url', url),
 

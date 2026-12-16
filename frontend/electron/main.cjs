@@ -8,6 +8,7 @@ const { spawn, exec } = require('child_process')
 const http = require('http')
 const { toClipboardText, extractHttpUrl } = require('./clipboardText.cjs')
 const { registerComputerControlIpc } = require('./computerIpc.cjs')
+const { normalizeAirlineBooking, buildAirlineFillScript } = require('./airlineBooking.cjs')
 
 // ── 崩溃诊断：定位静默退出 ────────────────────────────────────────
 let crashLog = null
@@ -963,11 +964,11 @@ function notifyPageEntered(url, fromPet) {
 // ── 携程航班：交给系统默认浏览器打开 ──────────────────────────────
 // 说明：携程 whaleguard 风控会拦截 Electron 内嵌窗口（返回白屏 blockId），
 // 反检测也无法稳定绕过，因此直接用系统默认浏览器打开航线+日期预填好的携程列表页，确保能正常查看。
-// 携程当前有效深链：/online/list/oneway-{机场码小写}0-{机场码小写}0（旧 /oneway/城市码-城市码 已失效会重定向到首页）
+// 2026-12-17 实测：带尾缀 0 的旧格式会重定向到首页；连字符格式可正确保留航线和日期。
 function ctripListUrl(from, to, date) {
   const f = String(from || '').toLowerCase()
   const t = String(to || '').toLowerCase()
-  return `https://flights.ctrip.com/online/list/oneway-${f}0-${t}0?depdate=${date}&cabin=y_s_c_f&adult=1&child=0&infant=0`
+  return `https://flights.ctrip.com/online/list/oneway-${f}-${t}?depdate=${date}&cabin=y_s_c_f&adult=1&child=0&infant=0`
 }
 function openCtripWindow({ from, to, date } = {}, fromPet = false) {
   const f = String(from || '').toUpperCase()
@@ -981,6 +982,59 @@ function openCtripWindow({ from, to, date } = {}, fromPet = false) {
 }
 
 ipcMain.handle('open-ctrip-window', (evt, payload) => openCtripWindow(payload, senderIsPet(evt.sender)))
+
+// ── 航司官网查询窗口：只为已验证的官网预填航线/日期，查询与购票仍由用户确认 ──
+let airlineBookingWindow = null
+ipcMain.handle('open-airline-booking', async (_evt, payload) => {
+  const normalized = normalizeAirlineBooking(payload)
+  if (!normalized.ok) return normalized
+
+  try {
+    if (airlineBookingWindow && airlineBookingWindow.isDestroyed()) airlineBookingWindow = null
+    if (!airlineBookingWindow) {
+      const airlineSession = session.fromPartition('persist:airline-booking')
+      airlineSession.setPermissionRequestHandler((_wc, _permission, callback) => callback(false))
+      airlineBookingWindow = new BrowserWindow({
+        width: 1180,
+        height: 860,
+        minWidth: 900,
+        minHeight: 650,
+        title: '声行 · 航空订票查询',
+        autoHideMenuBar: true,
+        backgroundColor: '#ffffff',
+        webPreferences: {
+          contextIsolation: true,
+          nodeIntegration: false,
+          sandbox: true,
+          session: airlineSession,
+        },
+      })
+      airlineBookingWindow.on('closed', () => { airlineBookingWindow = null })
+      airlineBookingWindow.webContents.setWindowOpenHandler(({ url }) => {
+        if (/^https?:\/\//i.test(url) && airlineBookingWindow && !airlineBookingWindow.isDestroyed()) {
+          airlineBookingWindow.loadURL(url).catch(() => {})
+        }
+        return { action: 'deny' }
+      })
+    }
+
+    const win = airlineBookingWindow
+    const contents = win.webContents
+    await contents.loadURL(normalized.url)
+    if (airlineBookingWindow !== win || win.isDestroyed() || win.webContents !== contents) {
+      return { ok: false, error: 'booking window changed' }
+    }
+    win.show()
+    win.focus()
+    const result = await contents.executeJavaScript(buildAirlineFillScript(normalized.payload), true)
+    diag(`[airline-booking] ${normalized.payload.code} filled=${!!result?.filled} url=${contents.getURL()}`)
+    return { ...result, ok: !!result?.filled }
+  } catch (error) {
+    const message = error && error.message ? error.message : String(error)
+    diag(`[airline-booking] FAILED ${normalized.payload.code}: ${message}`)
+    return { ok: false, error: message }
+  }
+})
 
 // ── 通用外链打开：agent 播报里出现的 12306/携程/高德等链接，盲人看不见也复制不了，
 //    直接帮用户用系统默认浏览器打开（查看 / 付款 / 导航都在浏览器或官方 App 完成）。──
