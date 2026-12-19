@@ -1,0 +1,816 @@
+diff --git a/README.md b/README.md
+index c3d53722edf0e80247c4c55b5519aef56bc259ee..03ae2e7fdeb946819ee927a8704770c79ab4f63f 100644
+--- a/README.md
++++ b/README.md
+@@ -74,12 +74,16 @@ TimePlay/
+ ### 开发环境
+ 
+ ```bash
+-# 后端
++# 后端（需要 Python 3.12）
+ cd calendar_backend
+ python -m venv .venv
+ .venv/Scripts/activate
+ pip install -r requirements.txt
+-python -m uvicorn app.main:app --reload --port 8000
++# 若本机 pip 镜像缺少新版本包（如 pywebrtc-audio），改用官方源：
++# pip install -r requirements.txt -i https://pypi.org/simple
++# 跑后端测试还需：
++pip install -r requirements-dev.txt
++python -m uvicorn main:app --host 127.0.0.1 --port 8000
+ 
+ # 前端
+ cd frontend
+diff --git a/calendar_backend/agent/agent.py b/calendar_backend/agent/agent.py
+index 182c6f89d7c8b6f7940c945f6ceaffc2dc276f94..539d12f31cf046aed92a60b8a7232fc8a950819b 100644
+--- a/calendar_backend/agent/agent.py
++++ b/calendar_backend/agent/agent.py
+@@ -2502,6 +2502,8 @@ def reset_session(session_id: str) -> None:
+     except Exception:
+         pass
+     _reset_offline_pending(session_id)
++    # 会话已重置：回收代次记录，避免 _event_confirm_epoch 随会话数无界增长
++    _event_confirm_epoch.pop(session_id, None)
+ 
+ 
+ def clear_task_context(session_id: str) -> None:
+diff --git a/calendar_backend/agent/chat_store.py b/calendar_backend/agent/chat_store.py
+index 016455b29ba1a584853e62110472a9505ec3a8aa..4b363ac8b47cc9cc7778414e057395491a99fa98 100644
+--- a/calendar_backend/agent/chat_store.py
++++ b/calendar_backend/agent/chat_store.py
+@@ -211,13 +211,22 @@ def append_message(session_id: str, msg: Dict[str, Any]) -> bool:
+     content = msg.get("content", "")
+     # 懒创建会话：首条用户消息用来生成标题
+     title_hint = content if role == "user" else None
+-    try:
+-        ensure_session(session_id, title_hint)
+-    except Exception:
+-        pass
+     try:
+         with get_db() as conn:
+             now = _now()
++            # 会话不存在时在同一事务里 INSERT OR IGNORE，
++            # 避免 ensure_session -> session_exists/create_session 额外新建 2 次连接。
++            exists = conn.execute(
++                "SELECT 1 FROM chat_sessions WHERE id = ? LIMIT 1", (session_id,)
++            ).fetchone()
++            if exists is None:
++                _trim_old_sessions(conn)
++                conn.execute(
++                    "INSERT OR IGNORE INTO chat_sessions "
++                    "(id, title, created_at, updated_at) VALUES (?, ?, ?, ?)",
++                    (session_id, (title_hint or "新对话")[:TITLE_MAX] or "新对话",
++                     now, now),
++                )
+             conn.execute(
+                 "INSERT INTO chat_messages (session_id, role, content, meta, created_at) "
+                 "VALUES (?, ?, ?, ?, ?)",
+diff --git a/calendar_backend/agent/llm.py b/calendar_backend/agent/llm.py
+index 814d762b3c3e826ff4cb71c60b52c408e010adcd..c77ee2b817ac404eb2bceebdc6339bf336a939dc 100644
+--- a/calendar_backend/agent/llm.py
++++ b/calendar_backend/agent/llm.py
+@@ -38,6 +38,8 @@ from typing import Any, AsyncIterator, Callable, Optional
+ from loguru import logger
+ from openai import AsyncOpenAI
+ 
++from config import LLM_TIMEOUT
++
+ # ──────────────────────────────────────────────────────────────
+ # 供应商注册表：每家 = base_url + api_key 环境变量名 + 默认 model
+ # 新增供应商只改这里，不动调用逻辑。
+@@ -183,7 +185,7 @@ def _build_client(provider: Provider) -> AsyncOpenAI:
+     return AsyncOpenAI(
+         api_key=provider.api_key,
+         base_url=provider.base_url,
+-        timeout=60.0,
++        timeout=LLM_TIMEOUT,
+         max_retries=2,
+     )
+ 
+@@ -266,7 +268,7 @@ async def chat(
+     )
+     try:
+         # 可选 per-request 覆盖（如日程简报要求短超时、不重试）；
+-        # None 时沿用客户端默认（60s / 2 次重试），不影响 agent 主链路。
++        # None 时沿用客户端默认（LLM_TIMEOUT，默认 30s / 2 次重试），不影响 agent 主链路。
+         req_client = client
+         if timeout is not None or max_retries is not None:
+             opts: dict[str, Any] = {}
+diff --git a/calendar_backend/cloud_asr.py b/calendar_backend/cloud_asr.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..241f7df55e3f4bd590be51c5cf3f5d724fcf230f
+--- /dev/null
++++ b/calendar_backend/cloud_asr.py
+@@ -0,0 +1,296 @@
++"""阿里云在线语音识别（NLS 一句话识别）。
++
++本模块同时提供各 ASR 后端共用的两样东西：
++- AsrResult：统一的识别结果结构（text / confidence / raw_text）；
++- _to_pcm：把前端上传的任意音频转成 16kHz/16bit/单声道 PCM。
++
++_to_pcm 的转换顺序（逐级降级，绝不把压缩字节冒充 PCM 送进 VAD/Whisper）：
++1. 16k/16bit/单声道 WAV：直接用标准库 wave 提取，不启动任何外部进程；
++2. 其它音频（8k WAV、OGG、MP3、WebM 等）：优先用 PyAV 在进程内解码并重采样；
++3. PyAV 失败：回退 ffmpeg（imageio-ffmpeg 自带的二进制或系统 PATH）；
++4. 连 ffmpeg 都没有：抛 AudioConversionError，由上层提示/回退本地后端。
++
++阿里云通道仅在 ASR_BACKEND=aliyun 时由 asr_service 加载，需要：
++- ALI_NLS_APP_KEY：智能语音交互控制台的项目 Appkey；
++- ALIBABA_ACCESS_KEY_ID / ALIBABA_ACCESS_KEY_SECRET：用于换取 NLS Token。
++缺少凭据或未安装可选 SDK 时抛 EnvironmentError，上层会回退 Vosk。
++注意：该在线通道依赖外网，当前 Linux 沙箱无法做真实联网验证。
++"""
++
++import io
++import json
++import os
++import shutil
++import subprocess
++import threading
++import time
++import wave
++from dataclasses import dataclass
++
++from loguru import logger
++
++# 统一输出格式：16kHz / 16bit / 单声道
++_TARGET_RATE = 16000
++_TARGET_WIDTH = 2
++_TARGET_CHANNELS = 1
++
++# 阿里云 NLS 一句话识别默认参数
++_NLS_URL = os.getenv("ALI_NLS_URL", "wss://nls-gateway.cn-shanghai.aliyuncs.com/ws/v1")
++_NLS_TIMEOUT = float(os.getenv("ALI_NLS_TIMEOUT", "10"))
++_NLS_CHUNK_BYTES = 3200 * 2   # 每包 200ms，避免单条 websocket 消息过大
++
++
++class AudioConversionError(RuntimeError):
++    """音频无法忠实转换为 16k/16bit/单声道 PCM。"""
++
++
++@dataclass
++class AsrResult:
++    """所有 ASR 后端统一的返回结构。"""
++    text: str
++    confidence: float = 0.0
++    raw_text: str = ""
++
++
++def _find_ffmpeg():
++    """按 FFMPEG_BINARY → PATH → imageio-ffmpeg 的顺序查找 ffmpeg。"""
++    override = (os.getenv("FFMPEG_BINARY") or "").strip()
++    if override:
++        return override
++    found = shutil.which("ffmpeg")
++    if found:
++        return found
++    try:
++        import imageio_ffmpeg
++        return imageio_ffmpeg.get_ffmpeg_exe()
++    except Exception:
++        return None
++
++
++def _wav_to_pcm(audio_bytes: bytes):
++    """16k/16bit/单声道 WAV 直接提帧；不是该格式返回 None 交给后续解码。"""
++    try:
++        with wave.open(io.BytesIO(audio_bytes), "rb") as wav_file:
++            if (
++                wav_file.getnchannels() == _TARGET_CHANNELS
++                and wav_file.getsampwidth() == _TARGET_WIDTH
++                and wav_file.getframerate() == _TARGET_RATE
++            ):
++                return wav_file.readframes(wav_file.getnframes())
++    except (wave.Error, EOFError, OSError):
++        pass
++    return None
++
++
++def _pyav_to_pcm(audio_bytes: bytes):
++    """用 PyAV 在进程内解码并重采样为 16k PCM；失败返回 None。"""
++    try:
++        import av
++        from av.audio.resampler import AudioResampler
++    except Exception:
++        return None
++    try:
++        with av.open(io.BytesIO(audio_bytes)) as container:
++            stream = next(
++                (s for s in container.streams if s.type == "audio"), None
++            )
++            if stream is None:
++                return None
++            resampler = AudioResampler(
++                format="s16", layout="mono", rate=_TARGET_RATE
++            )
++            chunks = []
++
++            def _collect(frames):
++                if frames is None:
++                    return
++                if not isinstance(frames, (list, tuple)):
++                    frames = [frames]
++                for frame in frames:
++                    chunks.append(frame.to_ndarray().tobytes())
++
++            for frame in container.decode(stream):
++                _collect(resampler.resample(frame))
++            # 冲刷重采样器里剩余的样本，保证尾部不被截断
++            _collect(resampler.resample(None))
++            return b"".join(chunks)
++    except Exception:
++        return None
++
++
++def _ffmpeg_to_pcm(audio_bytes: bytes, ffmpeg: str = None) -> bytes:
++    """用 ffmpeg 管道解码为 16k/16bit/单声道 PCM。"""
++    ffmpeg = ffmpeg or _find_ffmpeg()
++    if not ffmpeg:
++        raise AudioConversionError(
++            "未找到 ffmpeg，无法解码非 16k WAV 音频；"
++            "请安装 imageio-ffmpeg 或设置 FFMPEG_BINARY"
++        )
++    cmd = [
++        ffmpeg, "-hide_banner", "-loglevel", "error",
++        "-i", "pipe:0",
++        "-vn", "-f", "s16le", "-acodec", "pcm_s16le",
++        "-ac", str(_TARGET_CHANNELS), "-ar", str(_TARGET_RATE),
++        "pipe:1",
++    ]
++    try:
++        proc = subprocess.run(
++            cmd, input=audio_bytes,
++            stdout=subprocess.PIPE, stderr=subprocess.PIPE,
++            timeout=30, check=False,
++        )
++    except (OSError, subprocess.SubprocessError) as exc:
++        raise AudioConversionError(f"ffmpeg 解码失败: {exc}") from exc
++    if proc.returncode != 0:
++        detail = (proc.stderr or b"").decode("utf-8", "ignore").strip()[:200]
++        raise AudioConversionError(
++            f"ffmpeg 解码失败（returncode={proc.returncode}）: {detail}"
++        )
++    return proc.stdout or b""
++
++
++def _to_pcm(audio_bytes: bytes) -> bytes:
++    """任意音频字节 → 16k/16bit/单声道小端 PCM。
++
++    绝不在解码失败时返回原始压缩字节（那会被 VAD/Whisper 当成噪声 PCM）。
++    """
++    if not audio_bytes:
++        return b""
++    pcm = _wav_to_pcm(audio_bytes)
++    if pcm is not None:
++        return pcm
++    pcm = _pyav_to_pcm(audio_bytes)
++    if pcm is not None:
++        return pcm
++    return _ffmpeg_to_pcm(audio_bytes)
++
++
++# ── 阿里云 NLS Token 缓存 ─────────────────────────────────────────
++# CreateToken 走阿里云 POP 外网；缓存到过期前 60 秒，避免每次识别都换票。
++_TOKEN = None
++_TOKEN_EXPIRES_AT = 0.0
++_TOKEN_LOCK = threading.Lock()
++
++
++def _get_token() -> str:
++    """获取（并缓存）NLS Token；双检锁保证并发首次访问只换一次票。"""
++    global _TOKEN, _TOKEN_EXPIRES_AT
++    ak_id = (os.getenv("ALIBABA_ACCESS_KEY_ID") or "").strip()
++    ak_secret = (os.getenv("ALIBABA_ACCESS_KEY_SECRET") or "").strip()
++    if not ak_id or not ak_secret:
++        raise EnvironmentError(
++            "未配置 ALIBABA_ACCESS_KEY_ID / ALIBABA_ACCESS_KEY_SECRET，跳过阿里云 ASR"
++        )
++    now = time.time()
++    if _TOKEN and now < _TOKEN_EXPIRES_AT - 60:
++        return _TOKEN
++    with _TOKEN_LOCK:
++        now = time.time()
++        if _TOKEN and now < _TOKEN_EXPIRES_AT - 60:
++            return _TOKEN
++        try:
++            from aliyunsdkcore.client import AcsClient
++            from aliyunsdkcore.request import CommonRequest
++        except ImportError as exc:
++            raise EnvironmentError(
++                "未安装阿里云 SDK，请执行 "
++                "pip install alibabacloud-nls-python-sdk aliyun-python-sdk-core"
++            ) from exc
++
++        client = AcsClient(ak_id, ak_secret, "cn-shanghai")
++        request = CommonRequest()
++        request.set_method("POST")
++        request.set_domain("nls-meta.cn-shanghai.aliyuncs.com")
++        request.set_version("2019-02-28")
++        request.set_action_name("CreateToken")
++        try:
++            payload = json.loads(client.do_action_with_exception(request))
++        except Exception as exc:
++            # 不记录密钥，只暴露异常类型，交由上层熔断/回退
++            raise RuntimeError(f"阿里云 Token 获取失败: {type(exc).__name__}") from exc
++        token_info = payload.get("Token") or {}
++        token = token_info.get("Id")
++        if not token:
++            raise RuntimeError("阿里云 Token 响应缺少 Id 字段")
++        _TOKEN = token
++        _TOKEN_EXPIRES_AT = float(token_info.get("ExpireTime") or (now + 3600))
++        return token
++
++
++def recognize_audio(audio_bytes: bytes) -> AsrResult:
++    """阿里云 NLS 一句话识别：音频字节 → 文本。
++
++    依赖外网，未在离线沙箱验证；缺少配置/SDK 时抛错，由 asr_service 回退 Vosk。
++    """
++    appkey = (os.getenv("ALI_NLS_APP_KEY") or "").strip()
++    if not appkey:
++        raise EnvironmentError("未配置 ALI_NLS_APP_KEY，跳过阿里云 ASR")
++    if not audio_bytes:
++        return AsrResult(text="", confidence=0.0, raw_text="")
++
++    pcm = _to_pcm(audio_bytes)
++    if not pcm:
++        return AsrResult(text="", confidence=0.0, raw_text="")
++
++    try:
++        import nls
++    except ImportError as exc:
++        raise EnvironmentError(
++            "未安装阿里云 NLS SDK，请执行 "
++            "pip install alibabacloud-nls-python-sdk aliyun-python-sdk-core"
++        ) from exc
++
++    token = _get_token()
++    state = {}
++    done = threading.Event()
++
++    def _on_completed(message, *args):
++        state["completed"] = message
++        done.set()
++
++    def _on_error(message, *args):
++        state["error"] = message
++        done.set()
++
++    recognizer = nls.NlsSpeechRecognizer(
++        url=_NLS_URL,
++        token=token,
++        appkey=appkey,
++        on_completed=_on_completed,
++        on_error=_on_error,
++    )
++    try:
++        recognizer.start(
++            aformat="pcm",
++            sample_rate=_TARGET_RATE,
++            ch=_TARGET_CHANNELS,
++            enable_punctuation_prediction=True,
++            enable_inverse_text_normalization=True,
++            timeout=_NLS_TIMEOUT,
++        )
++        for i in range(0, len(pcm), _NLS_CHUNK_BYTES):
++            recognizer.send_audio(pcm[i: i + _NLS_CHUNK_BYTES])
++        recognizer.stop(timeout=_NLS_TIMEOUT)
++        done.wait(timeout=_NLS_TIMEOUT)
++    finally:
++        try:
++            recognizer.shutdown()
++        except Exception:
++            pass
++
++    if "error" in state:
++        raise RuntimeError(f"阿里云 ASR 失败: {str(state['error'])[:160]}")
++
++    try:
++        message = json.loads(state.get("completed") or "{}")
++        payload = message.get("payload") or {}
++        text = str(payload.get("result") or "").strip()
++        confidence = float(payload.get("confidence") or 0.0)
++    except (TypeError, ValueError, json.JSONDecodeError):
++        raise RuntimeError("阿里云 ASR 返回无法解析的结果")
++
++    if not text:
++        logger.info("阿里云 ASR 返回空文本")
++        return AsrResult(text="", confidence=0.0, raw_text="")
++    logger.info(f"阿里云 ASR 识别: {text!r}")
++    return AsrResult(text=text, confidence=confidence, raw_text=text)
+diff --git a/calendar_backend/db.py b/calendar_backend/db.py
+index 7e99aaecab9c7f44d3d5cde05eab78f9c994b05f..17bd1c9279a0466d78361ecc4f7ac262c1c7617c 100644
+--- a/calendar_backend/db.py
++++ b/calendar_backend/db.py
+@@ -4,6 +4,8 @@ from contextlib import contextmanager
+ from pathlib import Path
+ from loguru import logger
+ 
++from config import DB_TIMEOUT
++
+ DB_PATH = Path(os.getenv("DB_PATH", Path(__file__).parent / "calendar.db"))
+ 
+ _DDL = """
+@@ -120,7 +122,8 @@ def init_db():
+ 
+ @contextmanager
+ def get_db():
+-    conn = sqlite3.connect(str(DB_PATH))
++    # timeout 是 SQLite 的忙等上限（秒），避免并发写入时立即抛 database is locked
++    conn = sqlite3.connect(str(DB_PATH), timeout=DB_TIMEOUT)
+     conn.row_factory = sqlite3.Row
+     # foreign_keys 是非持久化的，必须每连接开启；WAL 已在 init_db() 设过一次（持久化）。
+     conn.execute("PRAGMA foreign_keys=ON")
+diff --git a/calendar_backend/requirements.txt b/calendar_backend/requirements.txt
+index 304056bf52cbb970611c2d65ca9d1b0ab2fbfdef..39d657ffc80e755a4366cfe70ad5bf4f0a474b4e 100644
+--- a/calendar_backend/requirements.txt
++++ b/calendar_backend/requirements.txt
+@@ -5,10 +5,16 @@ pydantic==2.11.7
+ python-multipart==0.0.20
+ sse-starlette==2.1.3
+ 
++# HTTP / 数值计算（多处顶层 import）
++requests==2.34.2              # 智谱 ASR、飞猪、航班动态的 HTTP 客户端
++httpx==0.28.1                 # tts.py 与 openai SDK 共用
++numpy==2.5.3                  # Whisper / WebRTC 预处理的 PCM 数组运算
++
+ # 语音识别（默认本地离线，无需云服务）
+ vosk==0.3.45
+ pydub==0.25.1                  # 音频预校验/转码
+-imageio-ffmpeg==0.8.2          # 自带 ffmpeg，WebM/Opus → PCM（无需用户另装系统 ffmpeg）
++imageio-ffmpeg==0.6.0         # 自带 ffmpeg，WebM/Opus → PCM（无需用户另装系统 ffmpeg）
++av==17.1.0                    # cloud_asr 用 PyAV 解码/重采样；faster-whisper 也依赖
+ faster-whisper==1.2.1         # 本地高精度 ASR（默认后端，ASR_BACKEND=whisper；模型放 models/faster-whisper-small）
+ pywebrtc-audio==0.2.0         # WebRTC 音频前端处理（NS/AGC，AUDIO_PREPROCESS=1 开启）
+ zhconv==1.4.3                 # whisper 输出繁体→简体归一化
+@@ -25,8 +31,13 @@ python-dotenv==1.0.1           # .env 加载（main.py / agent 自测均依赖
+ dateparser==1.2.0              # 时间解析 fallback
+ borax==4.1.3                   # 节日解析 fallback
+ hassil==3.13.1                 # 确定性意图快速通道（LLM 前置分类，匹配失败回退 LLM；见 intent_parser.py）
++pypinyin==0.55.0               # 车站/城市拼音首字母与排序（crud.py）
++
++# 出行接口加密
++cryptography==49.0.0           # 飞猪接口 AES-GCM 加密（fliggy_client.py 顶层 import）
+ 
+-# 提醒播报
++# 语音合成
++edge-tts==7.4.2                # 在线 TTS（tts.py 顶层 import）
+ pyttsx3==2.98
+ 
+ # 日志
+diff --git a/calendar_backend/routes/agent.py b/calendar_backend/routes/agent.py
+index 8504a0b1489cfe1d5f0ef76fa3889cdca318294e..dd89cd54771a4e5283f37e2e305ca478e4fc33f7 100644
+--- a/calendar_backend/routes/agent.py
++++ b/calendar_backend/routes/agent.py
+@@ -192,6 +192,7 @@ def create_session(body: NewSessionReq):
+ def delete_session(session_id: str):
+     """删除会话及其全部消息，同时清后端内存上下文与定位锚定。"""
+     reset_session(session_id)          # 清内存 _SESSIONS + session_store 定位
++    _session_locks.pop(session_id, None)   # 回收该会话的串行锁，避免字典无界增长
+     try:
+         # False 仅表示会话本来不存在；重复删除可幂等成功。异常则不能报成功。
+         chat_store.delete_session(session_id)
+diff --git a/calendar_backend/tests/test_tts.py b/calendar_backend/tests/test_tts.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..bbafe894a476cef23e3b64152d193af626744323
+--- /dev/null
++++ b/calendar_backend/tests/test_tts.py
+@@ -0,0 +1,153 @@
++"""TTS 三级降级边界与超长文本截断回归。
++
++全部后端都在测试内替换成假实现，不联网、不出声：
++edge-tts → DashScope → SAPI，任一级失败都继续降级，全部失败才抛错。
++"""
++
++import base64
++
++import pytest
++
++import tts
++
++
++@pytest.fixture(autouse=True)
++def _reset_edge_circuit(monkeypatch):
++    """每个用例前关闭 edge 熔断，避免用例间相互影响。"""
++    monkeypatch.setattr(tts, "_edge_circuit_open_until", 0.0)
++
++
++def _boom(*_args, **_kwargs):
++    raise RuntimeError("edge 不可用")
++
++
++class _FakeResponse:
++    def __init__(self, status_code=200, payload=None):
++        self.status_code = status_code
++        self._payload = payload if payload is not None else {}
++
++    def json(self):
++        return self._payload
++
++
++class _FakeClient:
++    """模拟 httpx.Client 的上下文管理器与 post。"""
++
++    def __init__(self, response):
++        self.response = response
++        self.posted = []
++
++    def __enter__(self):
++        return self
++
++    def __exit__(self, *_args):
++        return False
++
++    def post(self, url, json=None, headers=None):
++        self.posted.append({"url": url, "json": json, "headers": headers})
++        return self.response
++
++    def get(self, url):
++        raise AssertionError(f"不应走音频 URL 下载分支: {url}")
++
++
++def test_edge_success_does_not_touch_fallback(monkeypatch):
++    monkeypatch.setattr(tts, "_synthesize_edge", lambda *_a: b"edge-audio")
++    monkeypatch.setattr(tts, "DASHSCOPE_API_KEY", "test-key")
++
++    def _sapi(*_a, **_kw):
++        raise AssertionError("edge 成功时不应调用 SAPI")
++
++    monkeypatch.setattr(tts, "_synthesize_sapi", _sapi)
++
++    assert tts.synthesize("明天下午三点提醒我开会") == b"edge-audio"
++
++
++def test_edge_failure_falls_back_to_dashscope(monkeypatch):
++    monkeypatch.setattr(tts, "_synthesize_edge", _boom)
++    monkeypatch.setattr(tts, "DASHSCOPE_API_KEY", "test-key")
++    payload = {
++        "output": {
++            "audio": {"data": base64.b64encode(b"dashscope-audio").decode()}
++        }
++    }
++    fake_client = _FakeClient(_FakeResponse(200, payload))
++    monkeypatch.setattr(tts.httpx, "Client", lambda *_a, **_kw: fake_client)
++    monkeypatch.setattr(
++        tts, "_synthesize_sapi",
++        lambda *_a, **_kw: (_ for _ in ()).throw(
++            AssertionError("DashScope 成功时不应调用 SAPI")
++        ),
++    )
++
++    assert tts.synthesize("明天下午三点提醒我开会") == b"dashscope-audio"
++    assert fake_client.posted and fake_client.posted[0]["json"]["input"]["text"]
++
++
++def test_dashscope_failure_falls_back_to_sapi(monkeypatch):
++    monkeypatch.setattr(tts, "_synthesize_edge", _boom)
++    monkeypatch.setattr(tts, "DASHSCOPE_API_KEY", "test-key")
++    fake_client = _FakeClient(_FakeResponse(500, {"message": "quota"}))
++    monkeypatch.setattr(tts.httpx, "Client", lambda *_a, **_kw: fake_client)
++    monkeypatch.setattr(tts, "_synthesize_sapi", lambda *_a, **_kw: b"W" * 2048)
++
++    assert tts.synthesize("明天下午三点提醒我开会") == b"W" * 2048
++
++
++def test_missing_dashscope_key_goes_straight_to_sapi(monkeypatch):
++    monkeypatch.setattr(tts, "_synthesize_edge", _boom)
++    monkeypatch.setattr(tts, "DASHSCOPE_API_KEY", "")
++
++    def _no_http(*_a, **_kw):
++        raise AssertionError("未配置 Key 时不应创建 DashScope 请求")
++
++    monkeypatch.setattr(tts.httpx, "Client", _no_http)
++    monkeypatch.setattr(tts, "_synthesize_sapi", lambda *_a, **_kw: b"W" * 2048)
++
++    assert tts.synthesize("明天下午三点提醒我开会") == b"W" * 2048
++
++
++def test_all_backends_fail_raises(monkeypatch):
++    monkeypatch.setattr(tts, "_synthesize_edge", _boom)
++    monkeypatch.setattr(tts, "DASHSCOPE_API_KEY", "")
++    # SAPI 只写出 WAV 头（约 46 字节）时视为失败
++    monkeypatch.setattr(tts, "_synthesize_sapi", lambda *_a, **_kw: b"RIFF" + b"\x00" * 42)
++
++    with pytest.raises(RuntimeError, match="无可用后端"):
++        tts.synthesize("明天下午三点提醒我开会")
++
++
++def test_long_text_truncates_at_sentence_end(monkeypatch):
++    """超过 1200 字时应在句末回退，不能把最后一句话切断。"""
++    s1 = "甲" * 398 + "。"
++    s2 = "乙" * 398 + "。"
++    s3 = "丙" * 298 + "。"
++    s4 = "丁" * 398 + "！"
++    text = s1 + s2 + s3 + s4
++    captured = {}
++
++    def _edge(payload, *_a):
++        captured["text"] = payload
++        return b"edge-audio"
++
++    monkeypatch.setattr(tts, "_synthesize_edge", _edge)
++
++    assert tts.synthesize(text) == b"edge-audio"
++    sent = captured["text"]
++    assert sent == s1 + s2 + s3
++    assert len(sent) <= 1200
++    assert sent.endswith("。")
++
++
++def test_long_text_without_punctuation_hard_cuts(monkeypatch):
++    """找不到句末标点时退回硬截断，长度不超过 1200。"""
++    captured = {}
++
++    def _edge(payload, *_a):
++        captured["text"] = payload
++        return b"edge-audio"
++
++    monkeypatch.setattr(tts, "_synthesize_edge", _edge)
++
++    assert tts.synthesize("啊" * 1300) == b"edge-audio"
++    assert len(captured["text"]) == 1200
+diff --git a/calendar_backend/tts.py b/calendar_backend/tts.py
+index f1d2f68303599dd19549b24a8d7de7abbf86d539..b82d1f783030a2a11723e13bc0723175df18877d 100644
+--- a/calendar_backend/tts.py
++++ b/calendar_backend/tts.py
+@@ -13,7 +13,7 @@ from loguru import logger
+ import httpx
+ import edge_tts
+ 
+-from config import DASHSCOPE_API_KEY, TTS_MODEL, TTS_VOICE, TTS_FORMAT
++from config import DASHSCOPE_API_KEY, TTS_MODEL, TTS_VOICE
+ 
+ DASHSCOPE_TTS_URL = "https://dashscope.aliyuncs.com/api/v1/services/aigc/multimodal-generation/generation"
+ 
+@@ -209,7 +209,6 @@ def synthesize(
+     text: str,
+     voice: str = TTS_VOICE,
+     model: str = TTS_MODEL,
+-    fmt: str = TTS_FORMAT,
+     rate: float = 1.0,
+     volume: int = 50,
+ ) -> bytes:
+@@ -220,7 +219,6 @@ def synthesize(
+         text:   要合成的文本（最长 1000 字符）
+         voice:  音色名称，默认 longxiaochun
+         model:  TTS 模型名
+-        fmt:    音频格式 (mp3 / wav / pcm)
+         rate:   语速 0.5–2.0，默认 1.0
+         volume: 音量 0–100，默认 50
+ 
+@@ -233,7 +231,18 @@ def synthesize(
+     if not text or not text.strip():
+         raise ValueError("合成文本不能为空")
+ 
+-    text = text.strip()[:1000]  # 限制长度
++    text = text.strip()
++    # 超长回复只保留前 1200 字，并尽量在句末回退，避免把一句话切成半句
++    if len(text) > 1200:
++        head = text[:1200]
++        cut = max(head.rfind(ch) for ch in "。！？；!?;")
++        if cut >= 0:
++            head = head[:cut + 1]
++        logger.info(
++            f"TTS 文本超长，已从 {len(text)} 字截断到 {len(head)} 字"
++            f"（句末回退={'是' if cut >= 0 else '否'}）"
++        )
++        text = head
+ 
+     # 纯标点/问号/emoji/Markdown 符号没有可发音字符，所有引擎都只会返回空音频。
+     # 立即失败，避免 edge 重试十余秒后用户仍听不到任何声音。
+@@ -319,7 +328,6 @@ def synthesize_safe(
+     text: str,
+     voice: str = TTS_VOICE,
+     model: str = TTS_MODEL,
+-    fmt: str = TTS_FORMAT,
+ ) -> Optional[bytes]:
+     """
+     synthesize 的安全包装，不抛异常，失败返回 None。
+@@ -327,7 +335,7 @@ def synthesize_safe(
+     适用于不阻塞主流程的语音反馈场景。
+     """
+     try:
+-        return synthesize(text, voice=voice, model=model, fmt=fmt)
++        return synthesize(text, voice=voice, model=model)
+     except Exception as e:
+         logger.error(f"TTS 失败（已忽略）: {e}")
+         return None
+diff --git a/calendar_backend/whisper_asr.py b/calendar_backend/whisper_asr.py
+index 0ec5451383b1d4396dca3bd72e6e4cb20c994c30..2a97758549db4652cdc300323ae7f8ec8ed4c7dc 100644
+--- a/calendar_backend/whisper_asr.py
++++ b/calendar_backend/whisper_asr.py
+@@ -529,6 +529,13 @@ def _decode_once(model, audio: np.ndarray, *, hotwords: str, initial_prompt: str
+             max_new_tokens=_decode_token_limit(audio.size / _SAMPLE_RATE),
+             # 预检成功时已在模型外裁剪，避免重复 VAD；预检未运行/异常时保留内置 VAD。
+             vad_filter=vad_detected is None,
++            # 与 _trim_by_vad 预检保持同一组阈值，避免两条 VAD 路径判定不一致
++            vad_parameters=dict(
++                threshold=_VAD_THRESHOLD,
++                min_speech_duration_ms=_VAD_MIN_SPEECH_MS,
++                min_silence_duration_ms=_VAD_MIN_SILENCE_MS,
++                speech_pad_ms=_VAD_PAD_MS,
++            ) if vad_detected is None else None,
+             condition_on_previous_text=False,  # 短句不串台、减少幻觉
+             initial_prompt=initial_prompt,     # 解码前缀：引导领域用词/标点
+             hotwords=hotwords,                 # 领域词加权，beam search 偏向这些词
+diff --git a/frontend/electron/main.cjs b/frontend/electron/main.cjs
+index a1e94fec046e9f2165657fb4890d1e43bc231c86..81e356a68d133a0dc4a0f43a76057684d9383798 100644
+--- a/frontend/electron/main.cjs
++++ b/frontend/electron/main.cjs
+@@ -990,6 +990,7 @@ function startMenuCloseWatch() {
+ let petMouseOver = false
+ let petMenuOpen = false
+ let petDragging = false
++let petDragFuse = null          // 拖动保险丝：mouseup 丢失时兜底复位，避免永久不穿透/拖不动
+ let petHitRects = []            // 渲染层上报的交互区矩形（CSS px，相对窗口客户区）：头像/气泡/菜单
+ let petHitPoll = null           // 主进程命中轮询定时器
+ let lastPetIgnore = null        // 去重：状态没变就不重复调 setIgnoreMouseEvents，避免抖动
+@@ -1019,7 +1020,22 @@ function updatePetHitTest() {
+     }
+   } catch (e) { diag('pet hit-test err ' + e) }
+ }
++// 拖动开始：8s 后强制收尾。Alt+Tab、系统浮层、窗口隐藏都可能让渲染层收不到 mouseup，
++// petDragging 一旦永久为 true，桌宠会一直吃鼠标且不再做命中判定。
++function armPetDragFuse() {
++  if (petDragFuse) clearTimeout(petDragFuse)
++  petDragFuse = setTimeout(() => { petDragFuse = null; endPetDrag('超时保险丝') }, 8000)
++}
++function endPetDrag(source) {
++  if (petDragFuse) { clearTimeout(petDragFuse); petDragFuse = null }
++  if (!petDragging) return
++  petDragging = false
++  updatePetHitTest()
++  applyPetClickThrough()
++  diag(`拖动强制结束（${source}）`)
++}
+ function resetPetInteractionState() {
++  if (petDragFuse) { clearTimeout(petDragFuse); petDragFuse = null }
+   petMouseOver = false
+   petMenuOpen = false
+   petDragging = false
+@@ -1165,6 +1181,9 @@ function createPetWindow() {
+   })
+   petWindow.webContents.on('crashed', (_e, killed) => diag('pet wc crashed killed=' + killed))
+   petWindow.on('closed', () => { speechArbiter.releaseOwner('pet'); diag('petWindow closed'); stopPetHitPoll(); stopPetTopmostWatch(); petWindow = null })
++  // 拖动中窗口被隐藏/最小化时渲染层收不到 mouseup，这里同步收尾，避免拖动状态卡死。
++  petWindow.on('hide', () => endPetDrag('窗口隐藏'))
++  petWindow.on('minimize', () => endPetDrag('窗口最小化'))
+ }
+ 
+ // ── 进入服务页自动问候 + 导航态：12306 / 携程 / 飞猪 / 去哪儿 / 高德 ──
+@@ -1671,8 +1690,11 @@ ipcMain.on('pet:rects', (_evt, rects) => {
+   }
+ })
+ // 桌宠 → 主进程：拖动开始/结束。拖动期间强制接收鼠标，避免光标移出头像矩形时被切回穿透导致拖动中断
+-ipcMain.on('pet:drag-start', () => { petDragging = true; applyPetClickThrough() })
++ipcMain.on('pet:drag-start', () => { petDragging = true; armPetDragFuse(); applyPetClickThrough() })
+ ipcMain.on('pet:drag-end', () => {
++  // 迟到的/重复的 drag-end（保险丝已收尾、窗口已隐藏）不再二次吸附，避免无拖动时窗口跳位。
++  if (!petDragging) return
++  if (petDragFuse) { clearTimeout(petDragFuse); petDragFuse = null }
+   petDragging = false
+   updatePetHitTest()
+   applyPetClickThrough()
+diff --git a/frontend/src/components/AgentChat.vue b/frontend/src/components/AgentChat.vue
+index 195cfb26a6d60d496a5345012eb14c922c4166c6..0abefd86bc39b1b993549af5d8fe21df419bc7c4 100644
+--- a/frontend/src/components/AgentChat.vue
++++ b/frontend/src/components/AgentChat.vue
+@@ -1054,6 +1054,10 @@ async function handleVoiceResult(data, round = activeVoiceRound) {
+ }
+ 
+ async function beginVoiceRecording() {
++  // 开麦前先停掉主窗口正在播放的 TTS：否则麦克风会把播报尾音当成用户说话，
++  // 产生自回声误识别（尤其「别说了」这类停止口令）。只在确实在播报时才停，
++  // 避免无谓的 stop 打乱其它朗读状态。
++  if (speaking.value) stopSpeak()
+   const round = ++voiceRoundSeq
+   activeVoiceRound = round
+   // 生成中允许开麦，但这一轮只用于说“停止/停止生成”，并绑定当前请求世代。
+@@ -1267,6 +1271,8 @@ onBeforeUnmount(() => {
+   try { cancelRecording() } catch { /* ignore */ }   // 释放麦克风，避免卸载后 MediaRecorder 占麦
+   if (_progressTimer) { clearTimeout(_progressTimer); _progressTimer = null }
+   try { pageReader.deactivate() } catch { /* ignore */ }
++  // 卸载时收起流式气泡：只清定时器不够，桌宠会停在最后一段流式文字上。
++  clearStreamingPetBubble()
+   stopSpeak()
+ })
+ </script>
+diff --git a/frontend/src/pet/main.js b/frontend/src/pet/main.js
+index a5ff810369bff3fbe48fe1c4708f145d84c9b358..05e5274ed512073ecb3969d6087124f7e2fdaae3 100644
+--- a/frontend/src/pet/main.js
++++ b/frontend/src/pet/main.js
+@@ -826,7 +826,13 @@ function bindMouse(){
+     if(dragged && !rafScheduled){ rafScheduled = true; requestAnimationFrame(flushMove) }
+   }
+   function onUp(ev){
+-    if(ev.button !== 0 || !down) return
++    if(ev.button !== 0) return
++    if(!down){
++      // 本地状态已被隐藏/重置兜底清掉，但主进程可能仍以为在拖；
++      // 左键抬起时补发一次 drag-end，和主进程超时保险丝一起把拖动状态收干净。
++      window.electron?.petDragEnd?.()
++      return
++    }
+     down = false
+     window.electron?.petDragEnd?.()
+     document.removeEventListener('mousemove', onMove)
