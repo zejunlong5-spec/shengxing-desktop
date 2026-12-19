@@ -192,6 +192,7 @@ def create_session(body: NewSessionReq):
 def delete_session(session_id: str):
     """删除会话及其全部消息，同时清后端内存上下文与定位锚定。"""
     reset_session(session_id)          # 清内存 _SESSIONS + session_store 定位
+    _session_locks.pop(session_id, None)   # 回收该会话的串行锁，避免字典无界增长
     try:
         # False 仅表示会话本来不存在；重复删除可幂等成功。异常则不能报成功。
         chat_store.delete_session(session_id)

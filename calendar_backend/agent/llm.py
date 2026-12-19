@@ -38,6 +38,8 @@ from typing import Any, AsyncIterator, Callable, Optional
 from loguru import logger
 from openai import AsyncOpenAI
 
+from config import LLM_TIMEOUT
+
 # ──────────────────────────────────────────────────────────────
 # 供应商注册表：每家 = base_url + api_key 环境变量名 + 默认 model
 # 新增供应商只改这里，不动调用逻辑。
@@ -183,7 +185,7 @@ def _build_client(provider: Provider) -> AsyncOpenAI:
     return AsyncOpenAI(
         api_key=provider.api_key,
         base_url=provider.base_url,
-        timeout=60.0,
+        timeout=LLM_TIMEOUT,
         max_retries=2,
     )
 
@@ -266,7 +268,7 @@ async def chat(
     )
     try:
         # 可选 per-request 覆盖（如日程简报要求短超时、不重试）；
-        # None 时沿用客户端默认（60s / 2 次重试），不影响 agent 主链路。
+        # None 时沿用客户端默认（LLM_TIMEOUT，默认 30s / 2 次重试），不影响 agent 主链路。
         req_client = client
         if timeout is not None or max_retries is not None:
             opts: dict[str, Any] = {}

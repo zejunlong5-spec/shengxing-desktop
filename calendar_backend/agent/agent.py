@@ -2502,6 +2502,8 @@ def reset_session(session_id: str) -> None:
     except Exception:
         pass
     _reset_offline_pending(session_id)
+    # 会话已重置：回收代次记录，避免 _event_confirm_epoch 随会话数无界增长
+    _event_confirm_epoch.pop(session_id, None)
 
 
 def clear_task_context(session_id: str) -> None:

@@ -13,7 +13,7 @@ from loguru import logger
 import httpx
 import edge_tts
 
-from config import DASHSCOPE_API_KEY, TTS_MODEL, TTS_VOICE, TTS_FORMAT
+from config import DASHSCOPE_API_KEY, TTS_MODEL, TTS_VOICE
 
 DASHSCOPE_TTS_URL = "https://dashscope.aliyuncs.com/api/v1/services/aigc/multimodal-generation/generation"
 
@@ -209,7 +209,6 @@ def synthesize(
     text: str,
     voice: str = TTS_VOICE,
     model: str = TTS_MODEL,
-    fmt: str = TTS_FORMAT,
     rate: float = 1.0,
     volume: int = 50,
 ) -> bytes:
@@ -220,7 +219,6 @@ def synthesize(
         text:   要合成的文本（最长 1000 字符）
         voice:  音色名称，默认 longxiaochun
         model:  TTS 模型名
-        fmt:    音频格式 (mp3 / wav / pcm)
         rate:   语速 0.5–2.0，默认 1.0
         volume: 音量 0–100，默认 50
 
@@ -319,7 +317,6 @@ def synthesize_safe(
     text: str,
     voice: str = TTS_VOICE,
     model: str = TTS_MODEL,
-    fmt: str = TTS_FORMAT,
 ) -> Optional[bytes]:
     """
     synthesize 的安全包装，不抛异常，失败返回 None。
@@ -327,7 +324,7 @@ def synthesize_safe(
     适用于不阻塞主流程的语音反馈场景。
     """
     try:
-        return synthesize(text, voice=voice, model=model, fmt=fmt)
+        return synthesize(text, voice=voice, model=model)
     except Exception as e:
         logger.error(f"TTS 失败（已忽略）: {e}")
         return None
