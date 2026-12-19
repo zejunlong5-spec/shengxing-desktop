@@ -826,7 +826,13 @@ function bindMouse(){
     if(dragged && !rafScheduled){ rafScheduled = true; requestAnimationFrame(flushMove) }
   }
   function onUp(ev){
-    if(ev.button !== 0 || !down) return
+    if(ev.button !== 0) return
+    if(!down){
+      // 本地状态已被隐藏/重置兜底清掉，但主进程可能仍以为在拖；
+      // 左键抬起时补发一次 drag-end，和主进程超时保险丝一起把拖动状态收干净。
+      window.electron?.petDragEnd?.()
+      return
+    }
     down = false
     window.electron?.petDragEnd?.()
     document.removeEventListener('mousemove', onMove)

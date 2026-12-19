@@ -1054,6 +1054,10 @@ async function handleVoiceResult(data, round = activeVoiceRound) {
 }
 
 async function beginVoiceRecording() {
+  // 开麦前先停掉主窗口正在播放的 TTS：否则麦克风会把播报尾音当成用户说话，
+  // 产生自回声误识别（尤其「别说了」这类停止口令）。只在确实在播报时才停，
+  // 避免无谓的 stop 打乱其它朗读状态。
+  if (speaking.value) stopSpeak()
   const round = ++voiceRoundSeq
   activeVoiceRound = round
   // 生成中允许开麦，但这一轮只用于说“停止/停止生成”，并绑定当前请求世代。
@@ -1267,6 +1271,8 @@ onBeforeUnmount(() => {
   try { cancelRecording() } catch { /* ignore */ }   // 释放麦克风，避免卸载后 MediaRecorder 占麦
   if (_progressTimer) { clearTimeout(_progressTimer); _progressTimer = null }
   try { pageReader.deactivate() } catch { /* ignore */ }
+  // 卸载时收起流式气泡：只清定时器不够，桌宠会停在最后一段流式文字上。
+  clearStreamingPetBubble()
   stopSpeak()
 })
 </script>

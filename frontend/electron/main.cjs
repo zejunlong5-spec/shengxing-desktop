@@ -990,6 +990,7 @@ function startMenuCloseWatch() {
 let petMouseOver = false
 let petMenuOpen = false
 let petDragging = false
+let petDragFuse = null          // 拖动保险丝：mouseup 丢失时兜底复位，避免永久不穿透/拖不动
 let petHitRects = []            // 渲染层上报的交互区矩形（CSS px，相对窗口客户区）：头像/气泡/菜单
 let petHitPoll = null           // 主进程命中轮询定时器
 let lastPetIgnore = null        // 去重：状态没变就不重复调 setIgnoreMouseEvents，避免抖动
@@ -1019,7 +1020,22 @@ function updatePetHitTest() {
     }
   } catch (e) { diag('pet hit-test err ' + e) }
 }
+// 拖动开始：8s 后强制收尾。Alt+Tab、系统浮层、窗口隐藏都可能让渲染层收不到 mouseup，
+// petDragging 一旦永久为 true，桌宠会一直吃鼠标且不再做命中判定。
+function armPetDragFuse() {
+  if (petDragFuse) clearTimeout(petDragFuse)
+  petDragFuse = setTimeout(() => { petDragFuse = null; endPetDrag('超时保险丝') }, 8000)
+}
+function endPetDrag(source) {
+  if (petDragFuse) { clearTimeout(petDragFuse); petDragFuse = null }
+  if (!petDragging) return
+  petDragging = false
+  updatePetHitTest()
+  applyPetClickThrough()
+  diag(`拖动强制结束（${source}）`)
+}
 function resetPetInteractionState() {
+  if (petDragFuse) { clearTimeout(petDragFuse); petDragFuse = null }
   petMouseOver = false
   petMenuOpen = false
   petDragging = false
@@ -1165,6 +1181,9 @@ function createPetWindow() {
   })
   petWindow.webContents.on('crashed', (_e, killed) => diag('pet wc crashed killed=' + killed))
   petWindow.on('closed', () => { speechArbiter.releaseOwner('pet'); diag('petWindow closed'); stopPetHitPoll(); stopPetTopmostWatch(); petWindow = null })
+  // 拖动中窗口被隐藏/最小化时渲染层收不到 mouseup，这里同步收尾，避免拖动状态卡死。
+  petWindow.on('hide', () => endPetDrag('窗口隐藏'))
+  petWindow.on('minimize', () => endPetDrag('窗口最小化'))
 }
 
 // ── 进入服务页自动问候 + 导航态：12306 / 携程 / 飞猪 / 去哪儿 / 高德 ──
@@ -1671,8 +1690,11 @@ ipcMain.on('pet:rects', (_evt, rects) => {
   }
 })
 // 桌宠 → 主进程：拖动开始/结束。拖动期间强制接收鼠标，避免光标移出头像矩形时被切回穿透导致拖动中断
-ipcMain.on('pet:drag-start', () => { petDragging = true; applyPetClickThrough() })
+ipcMain.on('pet:drag-start', () => { petDragging = true; armPetDragFuse(); applyPetClickThrough() })
 ipcMain.on('pet:drag-end', () => {
+  // 迟到的/重复的 drag-end（保险丝已收尾、窗口已隐藏）不再二次吸附，避免无拖动时窗口跳位。
+  if (!petDragging) return
+  if (petDragFuse) { clearTimeout(petDragFuse); petDragFuse = null }
   petDragging = false
   updatePetHitTest()
   applyPetClickThrough()
