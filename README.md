@@ -74,12 +74,16 @@ TimePlay/
 ### 开发环境
 
 ```bash
-# 后端
+# 后端（需要 Python 3.12）
 cd calendar_backend
 python -m venv .venv
 .venv/Scripts/activate
 pip install -r requirements.txt
-python -m uvicorn app.main:app --reload --port 8000
+# 若本机 pip 镜像缺少新版本包（如 pywebrtc-audio），改用官方源：
+# pip install -r requirements.txt -i https://pypi.org/simple
+# 跑后端测试还需：
+pip install -r requirements-dev.txt
+python -m uvicorn main:app --host 127.0.0.1 --port 8000
 
 # 前端
 cd frontend

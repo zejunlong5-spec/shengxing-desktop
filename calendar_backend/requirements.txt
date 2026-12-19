@@ -5,10 +5,16 @@ pydantic==2.11.7
 python-multipart==0.0.20
 sse-starlette==2.1.3
 
+# HTTP / 数值计算（多处顶层 import）
+requests==2.34.2              # 智谱 ASR、飞猪、航班动态的 HTTP 客户端
+httpx==0.28.1                 # tts.py 与 openai SDK 共用
+numpy==2.5.3                  # Whisper / WebRTC 预处理的 PCM 数组运算
+
 # 语音识别（默认本地离线，无需云服务）
 vosk==0.3.45
 pydub==0.25.1                  # 音频预校验/转码
-imageio-ffmpeg==0.8.2          # 自带 ffmpeg，WebM/Opus → PCM（无需用户另装系统 ffmpeg）
+imageio-ffmpeg==0.6.0         # 自带 ffmpeg，WebM/Opus → PCM（无需用户另装系统 ffmpeg）
+av==17.1.0                    # cloud_asr 用 PyAV 解码/重采样；faster-whisper 也依赖
 faster-whisper==1.2.1         # 本地高精度 ASR（默认后端，ASR_BACKEND=whisper；模型放 models/faster-whisper-small）
 pywebrtc-audio==0.2.0         # WebRTC 音频前端处理（NS/AGC，AUDIO_PREPROCESS=1 开启）
 zhconv==1.4.3                 # whisper 输出繁体→简体归一化
@@ -25,8 +31,13 @@ python-dotenv==1.0.1           # .env 加载（main.py / agent 自测均依赖�
 dateparser==1.2.0              # 时间解析 fallback
 borax==4.1.3                   # 节日解析 fallback
 hassil==3.13.1                 # 确定性意图快速通道（LLM 前置分类，匹配失败回退 LLM；见 intent_parser.py）
+pypinyin==0.55.0               # 车站/城市拼音首字母与排序（crud.py）
 
-# 提醒播报
+# 出行接口加密
+cryptography==49.0.0           # 飞猪接口 AES-GCM 加密（fliggy_client.py 顶层 import）
+
+# 语音合成
+edge-tts==7.4.2                # 在线 TTS（tts.py 顶层 import）
 pyttsx3==2.98
 
 # 日志
