@@ -33,8 +33,18 @@ try {
 } catch (e) {}
 function diag(s) { try { if (crashLog) crashLog.write(`[${new Date().toISOString()}] ${s}\n`) } catch (e) {} }
 diag('==== main 启动 ====')
+diag('argv: ' + JSON.stringify(process.argv.slice(1)))
+diag('cwd: ' + process.cwd() + ' pid=' + process.pid + ' ppid=' + process.ppid + ' arch=' + process.arch + ' platform=' + process.platform)
+diag('electron: ' + (process.versions && process.versions.electron || '?') + ' node: ' + process.version)
+// 退出原因诊断（保留，用于未来排查真实崩溃场景）
 process.on('uncaughtException', (e) => diag('uncaughtException: ' + (e && e.stack ? e.stack : e)))
 process.on('unhandledRejection', (e) => diag('unhandledRejection: ' + (e && e.stack ? e.stack : e)))
+process.on('SIGINT', () => { diag('SIGINT received'); process.exit(130) })
+process.on('SIGTERM', () => { diag('SIGTERM received'); process.exit(143) })
+process.on('SIGHUP', () => { diag('SIGHUP received'); process.exit(129) })
+process.on('beforeExit', (code) => diag('beforeExit code=' + code))
+process.on('exit', (code) => diag('process exit code=' + code))
+app.on('before-quit', (e) => diag('app before-quit'))
 // 开发终端关闭/管道断开时，stdout 写入会异步抛 EPIPE；它与渲染崩溃无关，
 // 但未处理时会在日志里形成异常刷屏。文件日志 diag() 不受影响。
 for (const s of [process.stdout, process.stderr]) {
@@ -88,21 +98,45 @@ app.commandLine.appendSwitch('disable-gpu')
 // 自动 reload 让页面复活（带冷却防崩溃-重载死循环）。主进程若也被 TDR 拖垮则由外部重启兜底。
 const _reloadCooldown = {}
 function attachCrashRecovery(win, name) {
+  // 兜底：reload 带冷却，防止崩溃-重载死循环。崩溃/冻住都走同一套。
+  const _tryReload = (reason) => {
+    if (!win || win.isDestroyed()) return
+    const now = Date.now()
+    const last = _reloadCooldown[name] || 0
+    if (now - last > 8000) {
+      _reloadCooldown[name] = now
+      diag(`${name} 渲染进程${reason}，8s 冷却内首次 → 自动 reload 恢复`)
+      try { win.webContents.reload() } catch (e) { diag(`${name} reload 失败: ${e}`) }
+    } else {
+      diag(`${name} 渲染进程${reason}过于频繁（距上次 < 8s），跳过 reload 防死循环`)
+    }
+  }
+
   win.webContents.on('render-process-gone', (_e, details) => {
     let url = '', pid = 0
     try { url = win.webContents.getURL(); pid = win.webContents.getProcessId() } catch (_) {}
     diag(`${name} wc render-gone: ` + JSON.stringify(details) + ` pid=${pid} url=${url}`)
     if (details && details.reason === 'crashed' && win && !win.isDestroyed()) {
-      const now = Date.now()
-      const last = _reloadCooldown[name] || 0
-      if (now - last > 8000) {
-        _reloadCooldown[name] = now
-        diag(`${name} 渲染进程崩溃，8s 冷却内首次 → 自动 reload 恢复`)
-        try { win.webContents.reload() } catch (e) { diag(`${name} reload 失败: ${e}`) }
-      } else {
-        diag(`${name} 渲染进程崩溃过于频繁（距上次 < 8s），跳过 reload 防死循环`)
-      }
+      _tryReload('崩溃')
     }
+  })
+
+  // 冻住自愈：AudioContext / getUserMedia 在某些机器上会让渲染线程卡主不崩，
+  // Windows 上 disable-gpu 已开但还是偶发。卡主超过 5s 自动 reload。
+  let freezeTimer = null
+  win.webContents.on('unresponsive', () => {
+    diag(`${name} wc unresponsive（冻结），5s 后自动 reload`)
+    if (freezeTimer) clearTimeout(freezeTimer)
+    freezeTimer = setTimeout(() => {
+      // 确认还没 responsive 回来才 reload
+      if (win && !win.isDestroyed()) {
+        _tryReload('冻结')
+      }
+    }, 5000)
+  })
+  win.webContents.on('responsive', () => {
+    diag(`${name} wc responsive（恢复）`)
+    if (freezeTimer) { clearTimeout(freezeTimer); freezeTimer = null }
   })
 }
 
@@ -598,6 +632,24 @@ async function startBackendOnce(generation) {
   backendProc.stdout.on('data', logBackend)
   backendProc.stderr.on('data', logBackend)
   writeWatchdogState()   // 把后端 pid 同步给 watchdog，主进程崩后好清理残留
+  // Node ChildProcess 有两条独立失败路径：exit（进程已退）和 error（spawn 失败 / IPC 管道异常）。
+  // error 如果不监听，Node.js 默认当 uncaughtException 处理 → 直接带崩主进程。
+  backendProc.on('error', (err) => {
+    diag(`backendProc error: ${err && err.message || err}`)
+    logBackend(`后端进程 error: ${err && err.message || err}\n`)
+    // 模拟 exit handler 路径：nullify + schedule restart，但不要重复 scheduleRestart
+    if (backendProc) { backendProc = null }
+    if (backendStopping || isQuitting) return
+    backendSupervisor.invalidateStarting()
+    backendRestartCount += 1
+    const scheduled = backendSupervisor.scheduleRestart(800, async () => {
+      if (backendStopping || isQuitting) return false
+      const ok = await startBackend()
+      if (ok) { backendRestartCount = 0; backendSupervisor.resetFailures() }
+      return ok
+    })
+    if (!scheduled) logBackend('后端 error 后重启已达频率上限\n')
+  })
   backendProc.on('exit', (code) => {
     logBackend(`后端进程退出，code=${code}\n`)
     backendProc = null
@@ -818,6 +870,19 @@ function loadKoffiForMainProcess() {
 try {
   const koffi = loadKoffiForMainProcess()
   diag('koffi loaded: ' + koffiLoadedFrom)
+  // ── 立即释放控制台，彻底免疫 ConsoleCtrlEvent ──
+  // ToDesk 远程桌面重连/断开会给控制台群发 CTRL_CLOSE_EVENT/CTRL_LOGOFF_EVENT，
+  // Node.js 默认不处理 → TerminateProcess 整个进程树。FreeConsole() 后脱离控制台，
+  // 就不会再收到这些事件了。Electron GUI 不受影响，console.log 也已被 stdout EPIPE 保护。
+  {
+    const kernel32 = koffi.load('kernel32.dll')
+    const FreeConsole = kernel32.func('bool __stdcall FreeConsole()')
+    const ok = FreeConsole()
+    diag('FreeConsole 释放控制台 result=' + ok + ' (之后控制台事件不会再杀进程)')
+  }
+  // ── 额外：SIGBREAK（Windows Ctrl+Break 或控制台 Ctrl+Break）──
+  process.on('SIGBREAK', () => diag('★ SIGBREAK received (Windows Ctrl+Break)'))
+
   const user32 = koffi.load('user32.dll')
   const GetWindowLongPtrW = user32.func('GetWindowLongPtrW', 'int64', ['intptr', 'int'])
   const SetWindowLongPtrW = user32.func('SetWindowLongPtrW', 'int64', ['intptr', 'int', 'int64'])
@@ -1022,10 +1087,11 @@ function stopPetTopmostWatch() {
 function createPetWindow() {
   const DIST = path.join(__dirname, '..', 'dist')
   petWindow = new BrowserWindow({
-    width: 210,
-    height: 290,
+    width: PET_W,
+    height: PET_NORMAL_H,
     frame: false,
     transparent: true,
+    backgroundColor: '#00000000',  // 透明窗口必须显式设全透明背景，否则 Electron 默认灰色不透明
     alwaysOnTop: true,
     skipTaskbar: true,
     // 桌面宠物不抢焦点：点小伴/右键菜单时不抢走用户正在输入的窗口焦点；
@@ -1051,7 +1117,7 @@ function createPetWindow() {
     const { width: sw, height: sh } = screen.getPrimaryDisplay().workAreaSize
     petCurH = PET_NORMAL_H
     petWindow.setBounds({ width: PET_W, height: PET_NORMAL_H })
-    const [px, py] = clampPetToScreen(sw - 230, sh - 330)
+    const [px, py] = clampPetToScreen(sw - PET_W - 10, sh - PET_NORMAL_H - 10)
     petWindow.setPosition(px, py)
     diag(`pet init pos=(${px},${py}) size locked ${PET_W}x${PET_NORMAL_H} wa=${sw}x${sh}`)
   } catch (e) { /* ignore */ }
@@ -1147,20 +1213,34 @@ function notifyPageEntered(url, fromPet) {
 // 反检测也无法稳定绕过，因此直接用系统默认浏览器打开航线+日期预填好的携程列表页，确保能正常查看。
 // 携程当前有效深链（实测 2026-12-12）：/online/list/oneway-{机场码小写}-{机场码小写}
 // 带尾缀 0（wuh0-tfu0）与斜杠式 /oneway/wuh0-tfu0 都会重定向到首页并显示无关默认机场
-function ctripListUrl(from, to, date) {
-  const f = String(from || '').toLowerCase()
-  const t = String(to || '').toLowerCase()
-  return `https://flights.ctrip.com/online/list/oneway-${f}-${t}?depdate=${date}&cabin=y_s_c_f&adult=1&child=0&infant=0`
+function _validCtripDate(value) {
+  const date = String(value || '').trim()
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(date)) return false
+  const parsed = new Date(`${date}T00:00:00Z`)
+  return !Number.isNaN(parsed.getTime()) && parsed.toISOString().slice(0, 10) === date
+}
+function _validAirportCode(value) {
+  const v = String(value || '').trim().toUpperCase()
+  return /^[A-Z0-9]{3}$/.test(v)
+}
+function ctripListUrl(fromCode, toCode, date) {
+  return `https://flights.ctrip.com/online/list/oneway-${fromCode.toLowerCase()}-${toCode.toLowerCase()}?depdate=${date}&cabin=y_s_c_f&adult=1&child=0&infant=0`
 }
 function openCtripWindow({ from, to, date } = {}, fromPet = false) {
-  const f = String(from || '').toUpperCase()
-  const t = String(to || '').toUpperCase()
-  const d = String(date || '')
-  if (!f || !t || !d) return false
-  const url = ctripListUrl(f, t, d)
+  const fromCode = String(from || '').trim().toUpperCase()
+  const toCode = String(to || '').trim().toUpperCase()
+  const d = String(date || '').trim()
+
+  // 与 normalizeAirlineBooking 对齐的严格校验
+  if (!_validAirportCode(fromCode)) return { ok: false, error: 'invalid from airport code (expected 3 letters/digits)' }
+  if (!_validAirportCode(toCode))   return { ok: false, error: 'invalid to airport code (expected 3 letters/digits)' }
+  if (fromCode === toCode)          return { ok: false, error: 'same origin and destination' }
+  if (!_validCtripDate(d))          return { ok: false, error: 'invalid departure date (expected YYYY-MM-DD)' }
+
+  const url = ctripListUrl(fromCode, toCode, d)
   shell.openExternal(url)
   notifyPageEntered(url, fromPet)   // 进入订票页 → 桌宠自动问候 / 进入页面模式
-  return true
+  return { ok: true, url, fromCode, toCode, date: d }
 }
 
 ipcMain.handle('open-ctrip-window', (evt, payload) => openCtripWindow(payload, senderIsPet(evt.sender)))
@@ -1365,20 +1445,25 @@ ipcMain.handle('read:close', () => {
 ipcMain.handle('app:get-hotkey', () => ({ ok: true, hotkey: registeredHotkey || '' }))
 
 // ── 剪贴板：盲人复制网址后说「读一下」，前端取剪贴板里的 URL，不用念网址 ──
-ipcMain.handle('clipboard:read-text', () => {
-  try { return { ok: true, text: toClipboardText(clipboard.readText()) } } catch (e) { return { ok: false, error: String(e) } }
+// Electron 45 起主进程 clipboard.readText() 返回 Promise<string>（W3C 风格），必须 await；
+// 直接塞进 String() 会变成 "[object Promise]"，导致剪贴板网址朗读与监听全部失效。
+ipcMain.handle('clipboard:read-text', async () => {
+  try { return { ok: true, text: toClipboardText(await clipboard.readText()) } } catch (e) { return { ok: false, error: String(e) } }
 })
 
 // 剪贴板监听：盲人复制了网址，桌宠主动语音提醒「说读一下即可」，
 // 把「记得要先复制」的心智负担降到最低（老人/新手也能用）。
 let _clipWatchTimer = null
+let _clipPolling = false     // 上一次异步 readText 尚未返回时跳过本轮，避免并发重入
 let _lastClipUrl = ''        // 已提醒过的网址（去重，同一网址不反复提醒）
 let _lastClipNotifyAt = 0    // 上次提醒时间戳（连复制多个不同网址时，最小间隔 8s 避免吵）
 function startClipboardWatch() {
   if (_clipWatchTimer) return
-  _clipWatchTimer = setInterval(() => {
+  _clipWatchTimer = setInterval(async () => {
+    if (_clipPolling) return
+    _clipPolling = true
     try {
-      const url = extractHttpUrl(clipboard.readText())
+      const url = extractHttpUrl(await clipboard.readText())
       // 空或与上次已提醒的相同 → 跳过；_lastClipUrl 只在真正推送后更新，
       // 这样桌宠隐藏时复制的网址，等桌宠重新显示后仍会补提醒一次。
       if (!url || url === _lastClipUrl) return
@@ -1390,6 +1475,7 @@ function startClipboardWatch() {
       petWindow.webContents.send('pet:clipboard-url', { url })
       diag('clipboard url detected -> pet: ' + url.slice(0, 60))
     } catch (e) { diag('clipboard watch err: ' + e) }
+    finally { _clipPolling = false }
   }, 1500)
 }
 
@@ -1428,6 +1514,7 @@ registerComputerControlIpc({ app, diag })
 
 // ── 桌宠状态转发：主窗口语音状态 → pet 切形象状态 ─────────────────
 ipcMain.on('pet:set-state', (_evt, state) => {
+  petCurrentState = state  // 主进程也存一份，动态 clamp 用
   if (petWindow && !petWindow.isDestroyed()) petWindow.webContents.send('pet:state', state)
 })
 // 桌宠被点击 → 通知主窗口触发语音唤醒
@@ -1442,25 +1529,67 @@ ipcMain.on('pet:clicked', () => {
 //      窗口真被拉宽到上千 px → 头像在宽窗口里居中、#menu(right:2px) 跑到窗口最右端，
 //      于是「右键菜单离头像很远」+「拖不到最右」两个症状同时出现。
 // 现统一用固定常量，主进程自己维护当前高度（bubble-hover 切换时更新），彻底斩断漂移反馈回路。
-const PET_W = 210
-const PET_NORMAL_H = 290
-const PET_EXPANDED_H = 480
+const PET_W = 240   // avatar 容器 150px 居中，窗口留空间给气泡/菜单
+const PET_NORMAL_H = 320
+const PET_EXPANDED_H = 520
 let petCurH = PET_NORMAL_H   // 主进程维护的当前窗口高度
+let petBubbleActive = false   // 气泡显示中：clamp 留空间给气泡，不让气泡溢出屏幕顶
+let petCurrentState = 'idle'  // 当前桌宠状态（渲染层同步过来）
+
+// 每张 PNG contain 缩到 150 容器后的精确透明 padding
+// 动态 clamp 根据当前 state 精确补偿，让机器人内容刚好贴屏幕边
+const STATE_PADDING = {
+  'confirm': {padLeft:25, padRight:28},
+  'dragging': {padLeft:36, padRight:39},
+  'error': {padLeft:33, padRight:35},
+  'gesture': {padLeft:15, padRight:13},
+  'goodbye': {padLeft:17, padRight:18},
+  'hover': {padLeft:32, padRight:24},
+  'idle': {padLeft:34, padRight:31},
+  'listening': {padLeft:34, padRight:26},
+  'located': {padLeft:34, padRight:33},
+  'navigate': {padLeft:35, padRight:20},
+  'puzzled': {padLeft:15, padRight:23},
+  'recording': {padLeft:30, padRight:25},
+  'reminder': {padLeft:0, padRight:0},
+  'speaking': {padLeft:14, padRight:15},
+  'thinking': {padLeft:33, padRight:31},
+  'welcome': {padLeft:21, padRight:28},
+}
+const BUBBLE_AVATAR_GAP = 88  // avatar 上方要留够气泡高度(≈80px) + gap(8px)
 
 // 桌宠窗口位置钳制：拖动/伸缩时始终留在当前显示器工作区内
+// 但要留足"avatar 能拖到屏幕最顶"的空间——avatar 在窗口底部（CSS bottom:0），
+// avatar 相对窗口顶 = h - avatar_h = h - 150。要让 avatar 绝对顶到 screenY=0，
+// 窗口 Y 最低要允许到 -(h - 150)，即 minY = wa.y - (h - 150)。
+// 但如果气泡在 avatar 上方显示，气泡顶 = windowY + h - 150 - 88，
+// avatar 到顶时气泡顶会溢出屏幕 88px。所以气泡显示时要往上推 avatar 88px。
 function clampPetToScreen(x, y, h = petCurH) {
   try {
     const w = PET_W
     const display = screen.getDisplayNearestPoint({ x: Math.round(x + w / 2), y: Math.round(y + h / 2) })
     const wa = display.workArea
-    const minX = wa.x
-    const maxX = wa.x + wa.width - w
-    const minY = wa.y
+    // avatar 在窗口内居中（left:50% + translateX(-50%)）= 宽 150px，窗口宽 240px → 左右各留 45px 透明边。
+    // 让窗口能向左/右各溢出 45px，avatar 就能真正贴到屏幕 workArea 的左右边缘，而不是永远留一截空白。
+    // 机器人内容（PNG 非透明部分）需要完整可见 + 能贴屏幕边缘
+    // === 动态 clamp：根据当前 state 精确补偿透明 padding ===
+    // 窗口透明边 45px + 当前 state 的 padding → 机器人内容刚好贴屏幕边缘
+    // 同时：窗口总溢出量必须 <= 当前 state 的 padding（保证机器人不消失）
+    const pad = STATE_PADDING[petCurrentState] || {padLeft:0, padRight:0}
+    // 窗口最多能溢出到：左边 pad.padLeft 让机器人贴左，右边 pad.padRight 让机器人贴右
+    const LEFT_OFFSET = Math.round((PET_W - 150) / 2) + pad.padLeft    // 45 + state.padLeft
+    const RIGHT_OFFSET = Math.round((PET_W - 150) / 2) + pad.padRight  // 45 + state.padRight
+    const minX = wa.x - LEFT_OFFSET
+    const maxX = wa.x + wa.width - w + RIGHT_OFFSET
+    diag(`clamp[${petCurrentState}] bounds: minX=${minX} maxX=${maxX} pad=(${pad.padLeft},${pad.padRight})`)
+    const avatarOffsetFromWindowTop = h - 150   // avatar 贴窗口底部 → 相对窗口顶偏移
+    let minY = wa.y - avatarOffsetFromWindowTop   // avatar 能到 screenY=0
+    if (petBubbleActive) minY += BUBBLE_AVATAR_GAP   // 有气泡时 avatar 上方留空间
     const maxY = wa.y + wa.height - h
     const ox = x, oy = y
     x = Math.max(minX, Math.min(maxX, x))
     y = Math.max(minY, Math.min(maxY, y))
-    diag(`clamp in=(${Math.round(ox)},${Math.round(oy)}) ${w}x${h} wa.w=${wa.width} wa.h=${wa.height} sf=${display.scaleFactor} → out=(${Math.round(x)},${Math.round(y)})`)
+    diag(`clamp in=(${Math.round(ox)},${Math.round(oy)}) ${w}x${h} bubble=${petBubbleActive} wa.w=${wa.width} wa.h=${wa.height} sf=${display.scaleFactor} → out=(${Math.round(x)},${Math.round(y)})`)
   } catch (e) { diag('clampPetToScreen err: ' + e) }
   return [Math.round(x), Math.round(y)]
 }
@@ -1469,7 +1598,6 @@ ipcMain.on('pet:move', (_evt, dx, dy) => {
   if (petWindow && !petWindow.isDestroyed()) {
     const [x, y] = petWindow.getPosition()
     const [nx, ny] = clampPetToScreen(x + (dx || 0), y + (dy || 0))
-    diag(`pet:move dx=${dx} dy=${dy} cur=(${x},${y}) → set(${nx},${ny})`)
     // 漂移防御：高 DPI 下 getSize 可能持续漂大，一旦实际尺寸偏离固定值 >2px 就掰回，
     // 避免越拖窗口越大（旧 bug 就是这样把窗口拉到上千 px 宽的）。
     let aw = PET_W, ah = petCurH
@@ -1479,6 +1607,15 @@ ipcMain.on('pet:move', (_evt, dx, dy) => {
     } else {
       petWindow.setPosition(nx, ny)
     }
+    // 验证：Electron transparent 窗口可能被 DWM 钳到正坐标，读回来确认
+    try {
+      const [rx, ry] = petWindow.getPosition()
+      if (rx !== nx || ry !== ny) {
+        diag(`⚠️ pet:move DWM 钳位！请求 (${nx},${ny}) 实际 (${rx},${ry})`)
+      } else {
+        diag(`pet:move dx=${dx} dy=${dy} cur=(${x},${y}) → set(${nx},${ny}) ✓`)
+      }
+    } catch {}
   }
 })
 // 桌宠 → 主进程：气泡悬停看长文时，把窗口向上临时加高（底部锚定，头像不动）；离开缩回
@@ -1491,6 +1628,17 @@ ipcMain.on('pet:bubble-hover', (_evt, active) => {
   petCurH = targetH
   const [nx, ny] = clampPetToScreen(x, bottom - targetH, targetH)
   petWindow.setBounds({ x: nx, y: ny, width: PET_W, height: targetH })   // 宽度固定，绝不写漂移值
+})
+// 桌宠 → 主进程：气泡显示/隐藏，通知 clamp 调整 minY（避免气泡溢出屏幕顶部）
+// 如果气泡显示时窗口已靠上，clamp 会自动往下推 avatar 留够空间。
+ipcMain.on('pet:bubble-show', (_evt, active) => {
+  petBubbleActive = !!active
+  if (petWindow && !petWindow.isDestroyed()) {
+    const [x, y] = petWindow.getPosition()
+    const [nx, ny] = clampPetToScreen(x, y)
+    if (nx !== x || ny !== y) petWindow.setPosition(nx, ny)
+    diag(`petBubbleActive=${petBubbleActive} clamp adjust=(${x},${y})→(${nx},${ny})`)
+  }
 })
 // 主窗口 → 桌宠：显示气泡文本（聊天朗读同步），token 用于播报结束时精确收起
 ipcMain.on('pet:show-bubble', (_evt, text, token) => {
@@ -1528,6 +1676,19 @@ ipcMain.on('pet:drag-end', () => {
   petDragging = false
   updatePetHitTest()
   applyPetClickThrough()
+  // === 释放鼠标后强制吸附到最贴边位置 ===
+  // 用户鼠标拖不到 clamp 边界（鼠标先到屏幕边缘），所以主动贴边
+  // 但只在窗口靠近某一边时才吸附，不抢用户中间位置
+  try {
+    const [cx, cy] = petWindow.getPosition()
+    const [ax, ay] = clampPetToScreen(cx, cy)
+    // 如果 clamp 位置和当前位置差距 < 80px，说明用户想贴边，直接移过去
+    const dx = ax - cx, dy = ay - cy
+    if (Math.abs(dx) < 80 && Math.abs(dy) < 80 && (Math.abs(dx) > 0 || Math.abs(dy) > 0)) {
+      petWindow.setPosition(ax, ay)
+      diag(`drag-end: 吸附贴边 (${cx},${cy}) → (${ax},${ay})`)
+    }
+  } catch(e) { diag('drag-end snap err: ' + e) }
 })
 // 桌宠 → 主进程：右键菜单已显示 / 已关闭 → 启停「点窗口外自动关菜单」监视
 // 菜单打开期间强制接收鼠标（否则穿透会让菜单点不到），关闭后恢复按悬停判定
@@ -1625,9 +1786,97 @@ ipcMain.on('settings:request', (evt) => {
   broadcastToOthers(evt.sender, 'settings:request', null)
 })
 
-// ── 单实例锁：重复启动只聚焦已有窗口 ───────────────────────────────
-const gotLock = app.requestSingleInstanceLock()
-if (!gotLock) {
+// ── 单实例锁：僵尸锁自检 + 重复启动聚焦已有窗口 ────────────────────
+// Windows 上主进程崩溃后，命名互斥量（SingleInstanceLock）和 lockfile
+// 可能被残留僵尸进程或后端 Python 持有，导致新实例永远拿不到锁。
+// 这里先读 watchdog state.json 的 parentPid，核实"持有者"是否真在活。
+function isProcessAlive(pid) {
+  if (!pid || typeof pid !== 'number') return false
+  try { process.kill(pid, 0); return true }
+  catch (e) { return e.code === 'EPERM' }  // 权限不足 = 进程仍在
+}
+function tryClearZombieLock() {
+  try {
+    const dir = path.join(app.getPath('userData'), 'watchdog')
+    const sf = path.join(dir, 'state.json')
+    let parentPid = 0
+    try {
+      if (fs.existsSync(sf)) {
+        const st = JSON.parse(fs.readFileSync(sf, 'utf8'))
+        parentPid = st.parentPid || 0
+      }
+    } catch (_) {}
+    // 没有记录或记录 PID 已死 → 锁是僵尸的
+    // 特例：PID 活着但没主窗口（僵尸进程占锁，不响应 second-instance）→ 也当僵尸处理
+    let isZombieHolder = false
+    if (parentPid && isProcessAlive(parentPid)) {
+      let hasWindow = false
+      try {
+        const { execSync } = require('child_process')
+        // PowerShell: 查 PID 是否有 MainWindowTitle（空=僵尸）
+        const psOut = execSync(
+          `powershell -NoProfile -Command "try { \$p = Get-Process -Id ${parentPid} -ErrorAction Stop; if (\$p.MainWindowTitle -and \$p.MainWindowTitle.Length -gt 0) { 'HAS_WINDOW' } else { 'NO_WINDOW' } } catch { 'GONE' }"`,
+          { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], timeout: 3000 }
+        ).trim()
+        hasWindow = psOut.includes('HAS_WINDOW')
+      } catch (_) { /* ignore ps 异常，按有窗口处理保守点 */ hasWindow = true }
+      if (hasWindow) {
+        diag(`单实例锁持有者 parentPid=${parentPid} 有主窗口，是真实例，不自愈`)
+        return false
+      } else {
+        diag(`单实例锁持有者 parentPid=${parentPid} 活着但无窗口（僵尸进程），强制自愈`)
+        isZombieHolder = true
+      }
+    }
+    diag(`单实例锁疑似僵尸锁（parentPid=${parentPid} 已死或无记录），尝试自愈`)
+    // 1) 清残留声行.exe 进程 + 后端 python（主进程崩溃后 lockfile 句柄可能被后端继承）
+    try {
+      const { execSync } = require('child_process')
+      // 1a) 杀残留声行.exe
+      const out = execSync('tasklist /FO CSV /V 2>nul', { encoding: 'utf8' })
+      for (const line of out.split(/\r?\n/)) {
+        const m = line.match(/^"(.+?)","(\d+)"/)
+        if (!m) continue
+        const img = m[1].toLowerCase(), pid = parseInt(m[2], 10)
+        if ((img.includes('声行') || img.includes('shengxing')) && pid !== process.pid) {
+          diag(`强杀残留声行进程 pid=${pid} image=${m[1]}`)
+          try { execSync(`taskkill /PID ${pid} /F`, { stdio: 'ignore' }) } catch (_) {}
+        }
+      }
+      // 1b) 杀 calendar_backend 后端 python（用 wmic 拿 ExecutablePath 精确匹配，不碰 LLaMA-Factory）
+      try {
+        const wmic = execSync('wmic process where "name=\'python.exe\'" get ProcessId,ExecutablePath /FORMAT:CSV 2>nul', { encoding: 'utf8' })
+        for (const line of wmic.split(/\r?\n/)) {
+          const m = line.match(/^"?(\d+)"?,"(.+?)"?$/)
+          if (!m) continue
+          const pid = parseInt(m[1], 10)
+          const ep = (m[2] || '').toLowerCase()
+          if (ep.includes('calendar_backend') || (ep.includes('shengxing') && ep.includes('python'))) {
+            diag(`强杀残留后端 python pid=${pid} path=${m[2]}`)
+            try { execSync(`taskkill /PID ${pid} /F`, { stdio: 'ignore' }) } catch (_) {}
+          }
+        }
+      } catch (_) {}
+    } catch (e) { diag('扫残留进程异常: ' + e) }
+    // 2) 等互斥量/句柄释放，再删 lockfile
+    for (let i = 0; i < 5; i++) {
+      try { fs.unlinkSync(path.join(app.getPath('userData'), 'lockfile')); break } catch (_) {}
+      require('child_process').execSync('ping 127.0.0.1 -n 2 >nul', { stdio: 'ignore' })
+    }
+    return true
+  } catch (e) {
+    diag('僵尸锁自检异常: ' + e)
+    return false
+  }
+}
+
+let _gotLock = app.requestSingleInstanceLock()
+if (!_gotLock && tryClearZombieLock()) {
+  diag('已清僵尸锁，重试 requestSingleInstanceLock')
+  _gotLock = app.requestSingleInstanceLock()
+}
+if (!_gotLock) {
+  diag('最终仍拿不到单实例锁，退出（或被用户手动关了另一个实例再试）')
   app.quit()
 } else {
   app.on('second-instance', () => {

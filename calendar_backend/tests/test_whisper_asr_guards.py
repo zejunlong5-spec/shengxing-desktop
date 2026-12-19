@@ -210,6 +210,22 @@ def test_degenerate_repetition_rejected_as_hallucination():
     assert not wa._is_repeated_wake_or_short("明天下午三点提醒我开会，然后查一下后天去北京的火车")
 
 
+def test_invalid_symbols_and_orphan_single_chars_are_rejected():
+    """真实事故：# 和「天，我说完了」不得进入 Agent。"""
+    assert wa._is_invalid_short_asr_text("#")
+    assert wa._is_invalid_short_asr_text("。。。")
+    assert wa._is_invalid_short_asr_text("天，我说完了。")
+    assert wa._is_invalid_short_asr_text(" 我输完了 ")
+    assert wa._is_hallucination("#", no_speech_prob=0.1, avg_logprob=-0.2)
+
+    # 确认/停止等短指令和正常内容必须保留；手动打字不经过此规则。
+    for text in ("对", "是", "好", "确认", "停", "删", "查", "打开微信", "今天有什么安排"):
+        assert not wa._is_invalid_short_asr_text(text), text
+    assert not wa._is_invalid_short_asr_text("天太冷了，提醒我加衣服")
+    assert not wa._is_invalid_short_asr_text("OK")
+    assert not wa._is_invalid_short_asr_text("1")
+
+
 def test_asr_service_final_outlet_covers_non_whisper_backends(monkeypatch):
     import asr_service
     from cloud_asr import AsrResult
@@ -219,6 +235,18 @@ def test_asr_service_final_outlet_covers_non_whisper_backends(monkeypatch):
     result = asr_service.recognize_audio(b"fake")
     assert result.text == ""
     assert result.confidence == 0.0
+
+    monkeypatch.setattr(asr_service, "_PRIMARY", lambda _bytes: AsrResult(
+        text="#", confidence=0.9, raw_text="#"))
+    assert asr_service.recognize_audio(b"fake").text == ""
+
+    monkeypatch.setattr(asr_service, "_PRIMARY", lambda _bytes: AsrResult(
+        text="天，我说完了。", confidence=0.9, raw_text="天，我说完了。"))
+    assert asr_service.recognize_audio(b"fake").text == ""
+
+    monkeypatch.setattr(asr_service, "_PRIMARY", lambda _bytes: AsrResult(
+        text="确认", confidence=0.9, raw_text="确认"))
+    assert asr_service.recognize_audio(b"fake").text == "确认"
 
     monkeypatch.setattr(asr_service, "_PRIMARY", lambda _bytes: AsrResult(
         text="今天有什么安排", confidence=0.9, raw_text="今天有什么安排"))

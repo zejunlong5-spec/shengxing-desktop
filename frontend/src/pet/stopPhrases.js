@@ -34,6 +34,26 @@ export function normTail(s) {
   return String(s || '').replace(/[\s，。！？、﹑,.!?~～…]+$/u, '')
 }
 
+// 有明确语义的单字语音回答/控制词，不能按“无效单字”误杀。
+const VALID_SINGLE_CHAR_VOICE_COMMANDS = new Set([
+  '对', '是', '嗯', '好', '行', '不', '否', '停', '删', '改',
+  '开', '关', '查', '读', '去', '听', '确认',
+])
+
+// 语音专用：纯符号，或剥掉末尾“我说完了”后只剩无意义单个汉字时，
+// 不允许作为用户消息进入 Agent。手动键盘输入不调用此函数。
+export function isInvalidVoiceCommandText(text) {
+  let value = String(text || '').trim()
+  if (!value) return false
+  value = stripTrailingStopPhrase(value)
+  // 不能用 JS 的 \W：它只保留 ASCII 字母数字，会把中文全部删掉。
+  const norm = value.replace(/[\s\p{P}\p{S}_]+/gu, '')
+  if (!norm) return true
+  return norm.length === 1
+    && /[\u4e00-\u9fff]/u.test(norm)
+    && !VALID_SINGLE_CHAR_VOICE_COMMANDS.has(norm)
+}
+
 // 明确的“停止/退出持续对话”命令。只接受短句，避免“不要停止播放音乐”被误判。
 export function isExitControlText(text) {
   const value = normTail(text).replace(/[\s，。！？、﹑,.!?~～…]/gu, '')

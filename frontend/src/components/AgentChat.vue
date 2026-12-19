@@ -244,7 +244,7 @@ import { wgs84ToGcj02 } from '@/utils/geo'
 import { extractUrls, stripUrls, stripMarkdownLinkTargets, replaceUrls, decodePct, humanReadableText, needsPreciseLocation, markersToSpeech, stripMarkers } from '@/utils/text'
 import { usePageReader } from '@/composables/usePageReader'
 import { useRecorder } from '@/composables/useRecorder'
-import { isStopGenerationText, stripTrailingStopPhrase } from '@/pet/stopPhrases'
+import { isStopGenerationText, stripTrailingStopPhrase, isInvalidVoiceCommandText } from '@/pet/stopPhrases'
 import assistantAvatar from '@/assets/assistant-avatar.png'
 import { useConversationsStore } from '@/stores/conversations'
 import { useCalendarStore } from '@/stores/calendar'
@@ -1025,6 +1025,15 @@ async function handleVoiceResult(data, round = activeVoiceRound) {
     if (wasStopCommand && loading.value && props.modelValue) {
       ElMessage.info('没听清停止口令，可以再说一次“停止生成”，或点击下方停止按钮')
     }
+    return
+  }
+
+  // 纯符号或“天，我说完了”这类噪声单字不得变成用户气泡/Agent 请求。
+  // 只作用于语音结果；键盘 sendText 仍按用户输入原样发送。
+  if (isInvalidVoiceCommandText(text)) {
+    console.info('[voice] 丢弃无效语音指令:', JSON.stringify(text))
+    ElMessage.info('没有识别到有效内容，请再说一次')
+    releaseVoice()
     return
   }
 

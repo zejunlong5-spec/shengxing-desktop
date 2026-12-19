@@ -462,13 +462,30 @@ window.electron?.onChatMessageAppended?.((p) => convStore.onRemoteMessage(p))
 window.electron?.onChatActiveSessionChanged?.((id) => convStore.onRemoteActiveChanged(id))
 window.electron?.onChatSessionsChanged?.(() => convStore.onRemoteSessionsChanged())
 
+// 后端冷启动需要 ~10s（Python FastAPI + 模型加载）。启动播报在后端 ready 前
+// 会 fallback 到浏览器 SAPI → 机器人声（Windows 默认中文语音），体验极差。
+// 这里等后端起来再播，确保走 edge-tts Xiaoxiao 高质量音色。
+async function waitForBackend(maxWaitMs = 15000) {
+  const start = Date.now()
+  while (Date.now() - start < maxWaitMs) {
+    try {
+      const r = await fetch('/api/health', { method: 'GET' })
+      if (r.ok) return true
+    } catch { /* 后端还没 listen，等下一轮 */ }
+    await new Promise(res => setTimeout(res, 500))
+  }
+  return false   // 超时：继续走，后续 synthesize 会 fallback
+}
+
 onMounted(async () => {
   // 应用初始模式对应的全局样式
   document.body.classList.toggle('mode-care', !!settings.isCare)
   document.addEventListener('keydown', onGlobalKeydown)
 
-  // 启动时若已开启「我在哪」（安心模式默认开），不等后端云同步，先用本地数据播报一次。
+  // 启动时若已开启「我在哪」（安心模式默认开），等后端 ready 再播——
+  // 避免后端冷启动期间 fallback 到浏览器 SAPI（机器人声）。
   if (settings.contextVoice) {
+    await waitForBackend()   // 15s 超时，不阻塞后续流程
     requestContextVoice({ refreshHome: view.value === 'calendar' })
   }
 

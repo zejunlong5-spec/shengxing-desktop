@@ -208,6 +208,41 @@ _CONFIRM_WORDS = {
 }
 _CLAUSE_SPLIT_RE = re.compile(r"[，。！？、,.!?~～…﹑;；\n]+")
 
+# 结束短语是录音控制信号，判断“剩下的内容是否只是噪声单字”前先剥离。
+_FINISH_PHRASE_RE = re.compile(
+    r"(?:我说完了|我输完了|我讲完了|说完了|讲完了|就这些吧|就这些|"
+    r"没有别的了|没别的了|好了就这样|就这样吧|就这样)"
+    r"[\s，。！？、,.!?~～…﹑;；:：\"'“”‘’()（）\[\]【】_-]*$"
+)
+# 单字回答/控制词有明确语义，不能按“无效单字”误杀。
+_VALID_SINGLE_CHAR_COMMANDS = {
+    "对", "是", "嗯", "好", "行", "不", "否", "停", "删", "改",
+    "开", "关", "查", "读", "去", "听", "确认",
+}
+
+
+def _is_invalid_short_asr_text(text: str) -> bool:
+    """丢弃纯符号，以及去掉结束短语后只剩无意义单个汉字的结果。
+
+    真实事故：智谱把环境声识别为 ``#``，又把用户的“确认”识别为
+    ``天，我说完了``；前端剥离结束语后会把“天”当成用户消息发给 Agent。
+    这里只拦单个非常用指令汉字，不拦截正常短句、数字或拉丁字母。
+    """
+    raw = (text or "").strip()
+    if not raw:
+        return False
+    core = _FINISH_PHRASE_RE.sub("", raw)
+    norm = _PUNCT_RE.sub("", core)
+    if not norm:
+        return True
+    if (
+        len(norm) == 1
+        and "\u4e00" <= norm <= "\u9fff"
+        and norm not in _VALID_SINGLE_CHAR_COMMANDS
+    ):
+        return True
+    return False
+
 
 def _is_repeated_wake_or_short(text: str) -> bool:
     """拦截只有唤醒词，或同一短句被标点隔开重复的识别结果。
@@ -280,6 +315,8 @@ def _is_hallucination(text: str, no_speech_prob: float, avg_logprob: float) -> b
     if not text:
         return True
     if not _PUNCT_RE.sub("", text):
+        return True
+    if _is_invalid_short_asr_text(text):
         return True
     if _is_repeated_wake_or_short(text) or _is_degenerate_repetition(text):
         return True
@@ -356,6 +393,19 @@ def _create_model():
     from faster_whisper import WhisperModel
 
     model_ref = _resolve_model_ref()
+
+    # model.bin 完整性预检 —— 损坏文件会让 CTranslate2 native loader segfault
+    # （Python except 接不住 native signal，进程直接退）。
+    if os.path.isdir(model_ref):
+        bin_path = os.path.join(model_ref, "model.bin")
+        try:
+            size = os.path.getsize(bin_path)
+            if size < 1024 * 1024:  # <1MB 不可能是完整模型（small 至少 ~150MB）
+                raise RuntimeError(f"model.bin 过小 ({size} bytes)，可能已损坏")
+            logger.info(f"model.bin size={size/1024/1024:.0f}MB 预检通过")
+        except OSError as e:
+            raise RuntimeError(f"model.bin 不可访问 {bin_path}: {e}") from e
+
     kwargs = {"device": WHISPER_DEVICE, "compute_type": WHISPER_COMPUTE_TYPE}
     if WHISPER_CPU_THREADS > 0:
         kwargs["cpu_threads"] = WHISPER_CPU_THREADS
@@ -363,7 +413,20 @@ def _create_model():
         f"加载 faster-whisper 模型: {model_ref} "
         f"({WHISPER_DEVICE}/{WHISPER_COMPUTE_TYPE}, cpu_threads={WHISPER_CPU_THREADS or 'default'})"
     )
-    model = WhisperModel(model_ref, **kwargs)
+    try:
+        model = WhisperModel(model_ref, **kwargs)
+    except Exception as e:
+        # native segfault 这里跑不到（进程直接退），但能接住：
+        # - model.bin 真正损坏但 size 过了预检（CTranslate2 抛 ImportError/ValueError）
+        # - device/compute_type 组合非法
+        # - OOM
+        logger.error(f"WhisperModel 加载失败: {e}")
+        # 清 _POOL_MODELS / _MODEL 的 None 保持未加载态，下次重试
+        global _MODEL
+        _MODEL = None
+        for i in range(_POOL_SIZE):
+            _POOL_MODELS[i] = None
+        raise
     logger.info("faster-whisper 模型加载完成")
     return model
 
@@ -457,18 +520,24 @@ def _empty_result(reason: str, stats: dict, speech_s: float = 0.0) -> AsrResult:
 def _decode_once(model, audio: np.ndarray, *, hotwords: str, initial_prompt: str,
                  vad_detected: Optional[bool]):
     """执行一次解码并应用与线上一致的分段防线。"""
-    segs, info = model.transcribe(
-        audio,
-        language=WHISPER_LANGUAGE,
-        beam_size=5,
-        temperature=_TEMPERATURE,
-        max_new_tokens=_decode_token_limit(audio.size / _SAMPLE_RATE),
-        # 预检成功时已在模型外裁剪，避免重复 VAD；预检未运行/异常时保留内置 VAD。
-        vad_filter=vad_detected is None,
-        condition_on_previous_text=False,  # 短句不串台、减少幻觉
-        initial_prompt=initial_prompt,     # 解码前缀：引导领域用词/标点
-        hotwords=hotwords,                 # 领域词加权，beam search 偏向这些词
-    )
+    try:
+        segs, info = model.transcribe(
+            audio,
+            language=WHISPER_LANGUAGE,
+            beam_size=5,
+            temperature=_TEMPERATURE,
+            max_new_tokens=_decode_token_limit(audio.size / _SAMPLE_RATE),
+            # 预检成功时已在模型外裁剪，避免重复 VAD；预检未运行/异常时保留内置 VAD。
+            vad_filter=vad_detected is None,
+            condition_on_previous_text=False,  # 短句不串台、减少幻觉
+            initial_prompt=initial_prompt,     # 解码前缀：引导领域用词/标点
+            hotwords=hotwords,                 # 领域词加权，beam search 偏向这些词
+        )
+    except Exception as e:
+        # native segfault 跑不到这里（进程直接退），但能接住 PyAV/ffmpeg Python 层异常、
+        # 模型 OOM、ONNXRuntime Tensor 尺寸不合法等 Python-level 错误，防止后端硬崩。
+        logger.error(f"whisper transcribe 失败: {e} audio_shape={audio.shape} audio_dtype={audio.dtype}")
+        raise
     segs = list(segs)
     kept = []
     rejected = []

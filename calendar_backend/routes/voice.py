@@ -38,6 +38,55 @@ from nvda_bridge import (
 
 router = APIRouter(prefix="/api/voice", tags=["语音"])
 
+# ── multipart 安全硬限（防 native crash / OOM）──
+# 最大音频：50 MB（正常录音 10 分钟 16kHz/16bit WAV ≈ 19 MB，50 MB 留足余量）
+_MAX_AUDIO_SIZE = 50 * 1024 * 1024
+
+# 合法音频格式 magic bytes（严格集合：只有文件头匹配才放行）
+# 这些是 PyAV/ffmpeg 都能正确识别的最小集合，去掉了 webm/speex/AMR 等非标准头
+# 或 EBML body 中才出现的字符串（开头不会出现）。
+_VALID_AUDIO_MAGIC = (
+    b"RIFF",                 # WAV (16k/16bit/mono 直接 wave 提取，不走 ffmpeg/PyAV)
+    b"OggS",                 # OGG / OPUS
+    b"fLaC",                 # FLAC
+    b"\xff\xfb",             # MP3 MPEG1 layer 3
+    b"\xff\xf3",             # MP3 MPEG2 layer 3
+    b"\xff\xf2",             # MP3 MPEG2.5 layer 3
+    b"\x00\x00\x00\x18ftyp", # MP4/M4A (ftyp box 短 size)
+    b"\x00\x00\x00\x20ftyp", # MP4 (ftyp box 长 size)
+    b"\x1a\x45\xdf\xa3",     # WebM/WEBA/MKV EBML header (开头就是 EBML magic)
+    b"\x30\x26\xb2\x75",     # WMA ASF header
+)
+
+
+def _validate_multipart(audio_bytes: bytes, endpoint: str) -> None:
+    """multipart 入口硬校验（strict 模式）。
+
+    ❌ 空文件 → 400
+    ❌ >50 MB → 413 （防 OOM + 拒绝 DoS）
+    ❌ magic bytes 不匹配 → 415（严格拦畸形输入，不穿透到 native 层）
+
+    为什么 strict？faster-whisper C++ / PyAV / ffmpeg 原生扩展
+    对畸形格式头（哪怕只有 magic bytes 伪装对了但 body 是垃圾）
+    都会直接 segfault/abort——Python except Exception 接不住 native signal。
+    入口多拦一层 = 后端多活一次。
+    """
+    if not audio_bytes:
+        raise HTTPException(status_code=400, detail=f"{endpoint}: 空音频")
+    n = len(audio_bytes)
+    if n > _MAX_AUDIO_SIZE:
+        raise HTTPException(
+            status_code=413,
+            detail=f"{endpoint}: 音频过大 {n/1024/1024:.1f}MB > 50MB",
+        )
+    # strict magic bytes —— 前 8 字节匹配任一已知格式
+    head = audio_bytes[:8]
+    if not any(head.startswith(m) for m in _VALID_AUDIO_MAGIC):
+        raise HTTPException(
+            status_code=415,
+            detail=f"{endpoint}: 未识别音频格式 head={head!r} size={n}",
+        )
+
 
 # ── TTS 请求模型 ──────────────────────────────────────────────────
 class SynthesizeRequest(BaseModel):
@@ -549,6 +598,7 @@ async def voice_asr(file: UploadFile = File(...)):
     """
     started = time.perf_counter()
     audio_bytes = await file.read()
+    _validate_multipart(audio_bytes, "/api/voice/asr")
     try:
         asr = await asyncio.to_thread(recognize_audio, audio_bytes)
     except Exception as e:
@@ -581,6 +631,7 @@ async def voice_asr_partial(file: UploadFile = File(...), detect_stop: bool = Fa
     - 前端发 16kHz/16bit/单声道 WAV，_to_pcm 走内置 wave 直提，无需 ffmpeg。
     """
     audio_bytes = await file.read()
+    _validate_multipart(audio_bytes, "/api/voice/asr-partial")
     try:
         from local_asr import recognize_partial
         result = await asyncio.to_thread(recognize_partial, audio_bytes, detect_stop)
@@ -649,6 +700,7 @@ async def voice_recognize(file: UploadFile = File(...)):
     # ── Step 1：ASR ───────────────────────────────────────────────
     started = time.perf_counter()
     audio_bytes = await file.read()
+    _validate_multipart(audio_bytes, "/api/voice/recognize")
     try:
         asr = await asyncio.to_thread(recognize_audio, audio_bytes)
     except Exception as e:
@@ -863,6 +915,7 @@ async def voice_recognize_trip(
     # ── Step 1：ASR ──
     started = time.perf_counter()
     audio_bytes = await file.read()
+    _validate_multipart(audio_bytes, "/api/voice/recognize-trip")
     try:
         asr = await asyncio.to_thread(recognize_audio, audio_bytes)
     except Exception as e:

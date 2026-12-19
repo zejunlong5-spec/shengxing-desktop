@@ -17,8 +17,8 @@ from typing import Any
 from loguru import logger
 
 _SEARCH_URL = "https://open.bigmodel.cn/api/paas/v4/web_search"
-_SEARCH_TIMEOUT = 20.0
-_SEARCH_COUNT = 20
+_SEARCH_TIMEOUT = 10.0
+_SEARCH_COUNT = 10
 _MAX_SOURCES = 18
 _AUTHORITATIVE_MEDIA = (
     "新华社", "新华网", "人民日报", "人民网", "央视", "中央广播电视", "中国新闻网", "中新网",
@@ -27,12 +27,15 @@ _AUTHORITATIVE_MEDIA = (
 )
 _REPUTABLE_TECH_MEDIA = ("36氪", "极客公园", "量子位", "机器之心", "IT之家", "快科技", "中关村在线")
 _MAX_ITEMS = 5
-_MAX_CONTENT_CHARS = 900
+_MAX_CONTENT_CHARS = 2000
 
 _SYSTEM_PROMPT = """你是面向老人与视障用户的中文新闻编辑。只能依据用户给出的搜索素材筛选和改写新闻，不得使用素材之外的事实，不得编造日期、数字、人物或来源。
-请挑选最多 5 条最重要、适合口语收听的综合热点，兼顾国内、国际、社会民生与科技；同一事件只保留一条。每条摘要用 1—2 句自然中文讲清发生了什么，避免标题党、评论、猜测、Markdown 和 URL。
-严格只输出 JSON，不要代码围栏或解释：
-{"items":[{"title":"不超过24字的标题","summary":"不超过100字的口语摘要","source_index":1}]}
+规则：
+1. 挑选最多 5 条最重要、适合口语收听的综合热点，兼顾国内、国际、社会民生与科技；同一事件只保留一条。绝对不要两条新闻讲相同或相似的事件。
+2. 每条先用 12—24 字点明标题，再用 80—200 字写详细摘要。摘要必须足够长——讲清事件是什么、发生在何时何地、有什么关键数字或人物、为什么值得关注，必要时带一点背景语境。**不要只写一句话**。
+3. 避免标题党、评论腔、猜测、Markdown 和 URL。
+4. 严格只输出 JSON，不要代码围栏或解释：
+{"items":[{"title":"不超过30字的标题","summary":"80-200字的详细口语摘要","source_index":1}]}
 source_index 必须是下方素材的真实序号（从 1 开始）。"""
 
 
@@ -127,9 +130,26 @@ def _source_rank(item: dict[str, Any]) -> int:
         return 0
     if any(name in media for name in _REPUTABLE_TECH_MEDIA):
         return 1
-    if re.search(r"简报|早报|晚报|60秒|微报|读报|新闻看点|知天下", title):
-        return 3
+    if re.search(r"简报|早报|晚报|60秒|微报|读报|新闻看点|知天下|分钟速读", title):
+        return 9  # 简报模板类排最底，summarize 时过滤
     return 2
+
+
+def _is_newsletter_template(item: dict[str, Any]) -> bool:
+    """检测简报/模板/一分钟速读等伪新闻源。"""
+    media = item.get("media", "")
+    title = item.get("title", "")
+    summary = item.get("summary", "")
+    # 标题含模板关键词
+    if re.search(r"简报|早报|晚报|60秒|微报|读报|新闻看点|知天下|分钟速读|每日速递|今日要闻|快讯|速览", title):
+        return True
+    # 媒体含模板关键词
+    if re.search(r"简报|微报|速读|快报|速递|快讯|融媒|发布", media):
+        return True
+    # 摘要非常短（模板类每条一般只有 10-30 字）
+    if len(summary) > 0 and len(summary) < 40:
+        return True
+    return False
 
 
 def _request_search(query: str, now: datetime, api_key: str, suffix: str) -> dict[str, Any]:
@@ -180,8 +200,8 @@ def _search_web(now: datetime) -> list[dict[str, Any]]:
 
     date_text = f"{now:%Y年%m月%d日}"
     queries = [
-        f"{date_text} 今日要闻 国内 国际 社会 新华社 人民网 央视",
-        f"{date_text} 今日科技 人工智能 科研 产业 新闻",
+        f"{date_text} 今日要闻 国内 国际 社会民生 新华社 人民日报",
+        f"{date_text} 今日科技 人工智能 科研 产业",
     ]
     merged: list[dict[str, Any]] = []
     errors = 0
@@ -208,6 +228,11 @@ def _search_web(now: datetime) -> list[dict[str, Any]]:
         seen.add(title_key)
         unique.append(item)
     unique.sort(key=_source_rank)
+    # 过滤掉简报/模板类伪新闻（它们的摘要极短、来源单一，LLM 会照着模板瞎编）
+    before_filter = [(i+1, s['media'], len(s['summary']), _source_rank(s)) for i,s in enumerate(unique[:10])]
+    logger.info("news sources before template filter (top 10): {}", before_filter)
+    unique = [item for item in unique if not _is_newsletter_template(item)]
+    logger.info("news sources after template filter (count={}): {}", len(unique), [(i+1, s['media'], len(s['summary']), _source_rank(s)) for i,s in enumerate(unique[:10])])
     if not unique:
         raise NewsError("暂时没有检索到可核查的新闻，请稍后再试。")
     return unique[:_MAX_SOURCES]
@@ -319,9 +344,9 @@ def summarize_news(sources: list[dict[str, Any]], llm_chat=None) -> list[dict[st
         response = llm_chat(
             [{"role": "user", "content": json.dumps(source_input, ensure_ascii=False)}],
             system=_SYSTEM_PROMPT,
-            max_tokens=1000,
-            temperature=0.2,
-            timeout=24.0,
+            max_tokens=2500,
+            temperature=0.5,
+            timeout=40.0,
             max_retries=0,
         )
     except Exception as exc:
@@ -331,11 +356,12 @@ def summarize_news(sources: list[dict[str, Any]], llm_chat=None) -> list[dict[st
     parsed = _extract_json_object(getattr(response, "content", "") or "")
     selected: list[dict[str, Any]] = []
     seen_titles: set[str] = set()
+    seen_events: set[str] = set()  # 按事件去重（标题相似 + 来源不同 → 同事件）
     for raw in parsed["items"]:
         if not isinstance(raw, dict):
             continue
         title = _clean(raw.get("title"), 60)
-        summary = _clean(raw.get("summary"), 240)
+        summary = _clean(raw.get("summary"), 500)
         try:
             source_index = int(raw.get("source_index"))
         except (TypeError, ValueError):

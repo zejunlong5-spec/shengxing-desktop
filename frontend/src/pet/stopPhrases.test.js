@@ -7,6 +7,7 @@ import {
   updateStopConfirmation,
   isWakeWordOnly,
   isRepeatedShortUtterance,
+  isInvalidVoiceCommandText,
   isExitControlText,
   isStopGenerationText,
   isAffirmativeConfirmation,
@@ -50,6 +51,22 @@ describe('结束短语严格匹配与清理', () => {
       .toBe('RKQ')
     expect(stripTrailingStopPhrase('他说完了。后来我们一起回家。'))
       .toBe('他说完了。后来我们一起回家')
+  })
+})
+
+describe('无效语音短指令过滤', () => {
+  test('真实事故中的 # 与「天，我说完了」被拦截', () => {
+    expect(isInvalidVoiceCommandText('#')).toBe(true)
+    expect(isInvalidVoiceCommandText('。。。')).toBe(true)
+    expect(isInvalidVoiceCommandText('天，我说完了。')).toBe(true)
+    expect(isInvalidVoiceCommandText('我输完了')).toBe(true)
+  })
+
+  test('确认词、停止词、正常句子和非中文短输入不被误杀', () => {
+    for (const text of ['对', '是', '好', '确认', '停', '删', '查', '打开微信', '今天有什么安排', 'OK', '1']) {
+      expect(isInvalidVoiceCommandText(text), text).toBe(false)
+    }
+    expect(isInvalidVoiceCommandText('天太冷了，提醒我加衣服')).toBe(false)
   })
 })
 

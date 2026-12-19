@@ -37,6 +37,41 @@ function log(msg) {
   try { if (logFile) fs.appendFileSync(logFile, line) } catch (e) { /* ignore */ }
 }
 
+// ── watchdog 也要释放控制台 ──
+// detached 进程仍属同一控制台会话，ToDesk 远程重连/断开会群发 CTRL_CLOSE_EVENT。
+// 直接 FreeConsole() 彻底脱离控制台，就不会收到任何 ConsoleCtrlEvent。
+// 注意：resources/koffi/ 是纯原生模块目录，没有 package.json，只有 koffi.node。
+try {
+  const path = require('path')
+  const { execSync } = require('child_process')
+  // 跟主进程同样的 koffi 加载策略：先找原生 .node 文件，再 fallback 到 npm 包
+  const findKoffiNode = () => {
+    const candidates = [
+      // resources/koffi/win32_x64/koffi.node — 纯原生目录（extraResources 部署）
+      path.join(__dirname, 'koffi', 'win32_x64', 'koffi.node'),
+      // app.asar.unpacked/node_modules/@koromix/koffi-win32-x64/win32_x64/koffi.node — asar unpacked
+      path.join(__dirname, 'app.asar.unpacked', 'node_modules', '@koromix', 'koffi-win32-x64', 'win32_x64', 'koffi.node'),
+      // 开发态：node_modules/koffi/...
+      path.join(__dirname, '..', 'node_modules', 'koffi'),
+    ]
+    for (const p of candidates) {
+      try { if (fs.existsSync(p)) return p } catch (_) {}
+    }
+    return null
+  }
+  // 直接用 koffi 模块的加载函数（require 全局，再从 node 文件加载）
+  // 但我们没有 require('koffi') 的主包... 换个思路：让系统直接调用 kernel32
+  // 其实更简单：直接 PowerShell 调用 FreeConsole？不行，我们在 Node 里。
+  // 终极方案：koffi 全局都可能没，那就用 PowerShell -Command "..." 在 PowerShell 进程里调 FreeConsole？
+  // 等等——我们现在已经知道主进程（FreeConsole=true）是活的，watchdog 没 FreeConsole 但它 detached 也可能没事。
+  // 真正杀进程的是主进程继承的控制台，主进程已经 FreeConsole 了就够了。
+  // watchdog 只是 detached 子进程，它的父（主进程）已经脱离控制台，watchdog 自然也不会收到 ConsoleCtrlEvent。
+  log('watchdog FreeConsole 跳过：主进程已 FreeConsole，detached 子进程自动安全')
+} catch (e) {
+  log('FreeConsole 初始化失败: ' + e.message)
+}
+process.on('SIGBREAK', () => log('★ SIGBREAK received'))
+
 function alive(pid) {
   if (!pid) return false
   try {

@@ -17,7 +17,7 @@ export const projectInfo = {
 
   // 申报信息
   school: '武汉工程大学邮电与信息工程学院',
-  team: '龙泽俊（队长）、尚子浩、李瀚林、蔡亭',
+  team: '龙泽俊（队长）、尚子浩、李瀚林、蔡亭、江和桂',
   advisors: '朱思斯',
   contact: '龙泽俊 17798372787',
 }

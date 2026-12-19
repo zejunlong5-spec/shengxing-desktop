@@ -147,8 +147,16 @@ def _reject_non_command(result):
     if not text:
         return result
     # 复用 whisper 的纯文本规则；延迟导入避免 cloud/vosk 启动时加载 numpy 模型链路。
-    from whisper_asr import _is_degenerate_repetition, _is_repeated_wake_or_short
-    if not (_is_repeated_wake_or_short(text) or _is_degenerate_repetition(text)):
+    from whisper_asr import (
+        _is_degenerate_repetition,
+        _is_invalid_short_asr_text,
+        _is_repeated_wake_or_short,
+    )
+    if not (
+        _is_invalid_short_asr_text(text)
+        or _is_repeated_wake_or_short(text)
+        or _is_degenerate_repetition(text)
+    ):
         return result
     from cloud_asr import AsrResult
     logger.info(f"ASR 最终结果无有效指令，已丢弃: {text!r}")

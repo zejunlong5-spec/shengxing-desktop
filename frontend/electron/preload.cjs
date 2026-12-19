@@ -83,6 +83,8 @@ contextBridge.exposeInMainWorld('electron', {
   onPetHideMenu: (cb) => ipcRenderer.on('pet:hide-menu', () => cb()),
   /** 桌宠 → 主进程：气泡悬停看长文时把窗口向上临时加高，离开缩回（底部锚定，头像不动） */
   petBubbleHover: (active) => ipcRenderer.send('pet:bubble-hover', !!active),
+  /** 桌宠 → 主进程：气泡显示/隐藏，调整 clamp 留空间防溢出屏幕顶部 */
+  petBubbleShow: (active) => ipcRenderer.send('pet:bubble-show', !!active),
   /** 桌宠 → 主进程：鼠标是否悬停在小伴交互区（头像/气泡/菜单）→ 切换整窗鼠标穿透（快速通道） */
   petMouseOver: (over) => ipcRenderer.send('pet:mouse-over', !!over),
   /** 桌宠 → 主进程：上报交互区矩形（头像/气泡/菜单），主进程全局鼠标轮询据此判定穿透（不依赖转发事件） */

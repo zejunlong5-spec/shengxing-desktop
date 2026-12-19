@@ -30,7 +30,7 @@ import {
 import { applyEventChanges } from '../utils/eventChanges'
 import {
   stripTrailingStopPhrase, updateStopConfirmation,
-  isWakeWordOnly, isRepeatedShortUtterance, isExitControlText,
+  isWakeWordOnly, isRepeatedShortUtterance, isInvalidVoiceCommandText, isExitControlText,
   isAffirmativeConfirmation, isNegativeConfirmation,
 } from './stopPhrases'
 import { createEnergyVad } from './energyVad'
@@ -475,6 +475,8 @@ function setState(name){
   currentState = name
   curImg.src = IMGS[name]
   curImg.dataset.state = name
+  // 通知主进程当前 state，动态 clamp 用精确 padding 补偿
+  window.electronAPI?.sendPetState?.(name) || window.ipcRenderer?.send?.('pet:set-state', name)
   curImg.classList.remove(...ALL_ANIM)
   const anim = STATE_ANIM[name]
   if(anim) curImg.classList.add(anim)
@@ -542,6 +544,7 @@ function showBubble(text, ms, sources = null, token = null){
   }
   bubbleEl.classList.add('show')
   bubbleEl.scrollTop = 0
+  window.electron?.petBubbleShow?.(true)   // 通知主进程：气泡显示，调整 clamp 留空间防溢出
   clearTimeout(bubbleTimer)
   clearTimeout(bubbleWatchdogTimer)
   if(ms && ms > 0) bubbleTimer = setTimeout(()=>{ if(seq === bubbleSeq) hideBubble() }, ms)
@@ -566,6 +569,7 @@ function hideBubble(seq = null){
   activeBubbleToken = null
   bubbleHovering = false
   if(bubbleEl){ bubbleEl.classList.remove('show','expand'); bubbleEl.scrollTop = 0; window.electron?.petBubbleHover?.(false) }
+  window.electron?.petBubbleShow?.(false)   // 气泡隐藏，clamp 恢复允许 avatar 到屏顶
 }
 // 播报结束后短暂保留气泡；若期间已有新回复/新朗读，则旧定时器不得干预。
 function scheduleBubbleHide(seq, delay = 800, finalState = null){
@@ -611,14 +615,22 @@ function buildMenu(){
 }
 // 上报头像/气泡/菜单的矩形（CSS px 相对窗口客户区）给主进程，主进程用全局鼠标位置轮询命中，
 // 不依赖渲染层 forward 的 mousemove——控制中心等系统浮层出现后转发事件会停摆，主进程轮询可自愈。
+// 【关键设计】avatar 的 hit rect 用 shrink 收缩 20px：让鼠标只有真的贴到头像主体才会触发不穿透，
+// 窗口透明区域（哪怕就在头像旁边 10px）都穿透到桌面，绝不挡其他软件。
 function reportHitRects(){
   const rects = []
-  const push = (el) => {
+  const push = (el, shrinkX = 0, shrinkY = 0) => {
     if(!el) return
     const r = el.getBoundingClientRect()
-    if(r.width > 0 && r.height > 0) rects.push({ x: r.x, y: r.y, width: r.width, height: r.height })
+    if(r.width > 0 && r.height > 0){
+      // shrink：从四边各收一点（avatar 要收，bubble/menu 不收）
+      const sx = Math.min(shrinkX, r.width / 3)
+      const sy = Math.min(shrinkY, r.height / 3)
+      rects.push({ x: r.x + sx, y: r.y + sy, width: r.width - 2*sx, height: r.height - 2*sy })
+    }
   }
-  push(avatar); push(bubbleEl)
+  push(avatar, 20, 20)       // avatar hit 收缩 20px → 150×150 实际命中 110×110，必须很近才行
+  push(bubbleEl)              // bubble 不收缩（气泡点击区本来就小）
   if(menuEl && menuEl.classList.contains('show')) push(menuEl)
   window.electron?.petRects?.(rects)
 }
@@ -699,12 +711,20 @@ function bindMouse(){
   document.addEventListener('mouseleave', resetHover)
   window.addEventListener('mouseleave', resetHover)
   document.addEventListener('mousemove', (e) => {
-    const el = document.elementFromPoint(e.clientX, e.clientY)
-    const over = !!el && (
-      (avatar && avatar.contains(el)) ||
-      (bubbleEl && bubbleEl.contains(el)) ||
-      (menuEl && menuEl.contains(el))
-    )
+    // avatar 命中用收缩后的矩形（四边各收 20px），鼠标只有真的贴到头像中心才命中；
+    // bubble / menu 保持 contains，点击区本来就小。
+    let over = false
+    const insideEl = (el, shrink = 0) => {
+      if (!el) return false
+      const r = el.getBoundingClientRect()
+      const sx = Math.min(shrink, r.width / 3)
+      const sy = Math.min(shrink, r.height / 3)
+      return e.clientX >= r.x + sx && e.clientX < r.x + r.width - sx &&
+             e.clientY >= r.y + sy && e.clientY < r.y + r.height - sy
+    }
+    if (insideEl(avatar, 20)) over = true
+    else if (bubbleEl && bubbleEl.contains(e.target)) over = true
+    else if (menuEl && menuEl.contains(e.target)) over = true
     if (hoverReporter.update(over)) {
       // 穿透态下元素 mouseenter/mouseleave 可能不触发，这里兜底切换悬停形象
       if (over) { if (!voiceBusy && currentState === 'idle') setState('hover') }
@@ -716,12 +736,22 @@ function bindMouse(){
     let hoverTimer = null
     let scrollSnapTimer = null
     const doExpand = ()=>{
-      // 只比较正文，不比较 bubbleEl.scrollHeight：小尾巴、关闭按钮和边框
-      // 会让短气泡也被误判为溢出，导致窗口无故加高、文字定位跳动。
+      // 溢出检测只量内容，不能直接比 bubbleEl.scrollHeight/clientHeight：
+      // 气泡小尾巴 ::after 向下探出约 7px，会让「好的」这种单行短气泡也被判为溢出，
+      // 悬停时窗口无故加高、文字跳动。分两部分：
+      //   1. 正文本身（textEl）被 max-height:108px 截断
+      //   2. 来源按钮（.news-bubble-sources）超出气泡可视区下边界（textEl 检测不到）
       const textEl = bubbleEl.querySelector('.bubble-text')
-      const overflowing = textEl
-        ? textEl.scrollHeight > textEl.clientHeight + 1
-        : false
+      const textOverflowing = textEl && textEl.scrollHeight > textEl.clientHeight + 1
+      const sourcesEl = bubbleEl.querySelector('.news-bubble-sources')
+      let sourcesOverflowing = false
+      if(sourcesEl){
+        const bubbleRect = bubbleEl.getBoundingClientRect()
+        // #bubble 下边框是 6px 透明 border，滚动区可视下边界取 border 内侧
+        const visibleBottom = bubbleRect.bottom - 6
+        sourcesOverflowing = sourcesEl.getBoundingClientRect().bottom > visibleBottom + 1
+      }
+      const overflowing = textOverflowing || sourcesOverflowing
       if(overflowing){
         bubbleHovering = true
         bubbleEl.classList.add('expand')
@@ -1147,8 +1177,8 @@ async function startVoiceFlow(options = {}){
     // 剥掉末尾的结束短语（「我说完了」等是控制信号，不是内容），再走后续流程
     const cleaned = stripTrailingStopPhrase(text)
     if(cleaned !== text){ log('剥掉结束短语:', JSON.stringify(text), '→', JSON.stringify(cleaned)); text = cleaned }
-    if(text && (isWakeWordOnly(text) || isRepeatedShortUtterance(text))){
-      log('丢弃唤醒词/重复幻觉文本:', JSON.stringify(text), 'confidence=', asr.confidence)
+    if(text && (isWakeWordOnly(text) || isRepeatedShortUtterance(text) || isInvalidVoiceCommandText(text))){
+      log('丢弃唤醒词/重复/无效短指令文本:', JSON.stringify(text), 'confidence=', asr.confidence)
       text = ''
     }
     if(!text){ showBubble('没听清，再说一次？', 2200); setState('puzzled'); setTimeout(()=>{ if(currentState==='puzzled') setState('idle') }, 2200); return }
@@ -1583,12 +1613,18 @@ async function answerNewsHotspots(){
   if (voiceBusy || briefingScheduler.getState().running || newsScheduler?.isRunning?.()) return
   hideMenu()
   avatar.classList.remove('hover')
+  // 取数前先给用户视觉反馈，避免"点了没反应"
+  setState('thinking')
+  showBubble('查一下今天的热点…', 0)
   try {
     const result = await newsScheduler.triggerManual()
     if (result?.status === 'busy') showBubble('我现在有点忙，稍后再试', 2500)
+    // 忙碌/取数失败时没有播报流程负责收尾，避免形象一直停在 thinking
+    if (currentState === 'thinking') setState('idle')
   } catch (error) {
     log('manual news error', error)
     showBubble('时事热点暂时不可用，请稍后再试', 3200)
+    if (currentState === 'thinking') setState('idle')
   }
 }
 
@@ -1606,11 +1642,18 @@ async function answerDailyBriefing({ fromVoice = false } = {}){
   briefingFromVoice = fromVoice
   hideMenu()
   avatar.classList.remove('hover')
+  // 取数前先给用户视觉反馈（从语音进来的路径已有上游 setState，跳过避免双闪）
+  if (!fromVoice) {
+    setState('thinking')
+    showBubble('整理一下今天的安排…', 0)
+  }
   try {
     const result = await briefingScheduler.triggerManual()
     if (result?.status === 'busy' && !fromVoice) {
       showBubble('我现在有点忙，稍后再试', 2500)
     }
+    // 忙碌/取消时没有播报流程负责收尾，避免形象一直停在 thinking
+    if (!fromVoice && currentState === 'thinking') setState('idle')
   } catch (e) {
     log('manual briefing error', e)
     showBubble('今日简报暂时不可用，请稍后再试', 3000)
@@ -1906,8 +1949,10 @@ async function doAsr(blob){
   if(_injectedAsr.length){ const o = _injectedAsr.shift(); _tlog('doAsr 免麦注入:', o); return o }
   const fd = new FormData()
   fd.append('file', blob, 'wake.webm')
+  const ctrl = new AbortController()
+  const timer = setTimeout(() => ctrl.abort(), 30000)   // 30s timeout，后端重启恢复也够
   try{
-    const r = await fetch(API + '/voice/asr', { method: 'POST', body: fd })
+    const r = await fetch(API + '/voice/asr', { method: 'POST', body: fd, signal: ctrl.signal })
     const j = await r.json().catch(()=>({}))
     const d = (j && j.data) || {}
     const text = (d.text || '').trim()
@@ -1915,6 +1960,7 @@ async function doAsr(blob){
     const confidence = typeof d.confidence === 'number' ? d.confidence : (text ? 1 : 0)
     return { text, confidence }
   }catch(e){ log('asr err', e); return { text: '', confidence: 0 } }
+  finally{ clearTimeout(timer) }
 }
 
 // ── 统一会话：桌宠与智能助手共用主进程持有的 activeSessionId ──────────────
