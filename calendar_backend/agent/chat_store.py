@@ -212,12 +212,21 @@ def append_message(session_id: str, msg: Dict[str, Any]) -> bool:
     # 懒创建会话：首条用户消息用来生成标题
     title_hint = content if role == "user" else None
     try:
-        ensure_session(session_id, title_hint)
-    except Exception:
-        pass
-    try:
         with get_db() as conn:
             now = _now()
+            # 会话不存在时在同一事务里 INSERT OR IGNORE，
+            # 避免 ensure_session -> session_exists/create_session 额外新建 2 次连接。
+            exists = conn.execute(
+                "SELECT 1 FROM chat_sessions WHERE id = ? LIMIT 1", (session_id,)
+            ).fetchone()
+            if exists is None:
+                _trim_old_sessions(conn)
+                conn.execute(
+                    "INSERT OR IGNORE INTO chat_sessions "
+                    "(id, title, created_at, updated_at) VALUES (?, ?, ?, ?)",
+                    (session_id, (title_hint or "新对话")[:TITLE_MAX] or "新对话",
+                     now, now),
+                )
             conn.execute(
                 "INSERT INTO chat_messages (session_id, role, content, meta, created_at) "
                 "VALUES (?, ?, ?, ?, ?)",

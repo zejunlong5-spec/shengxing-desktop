@@ -231,7 +231,18 @@ def synthesize(
     if not text or not text.strip():
         raise ValueError("合成文本不能为空")
 
-    text = text.strip()[:1000]  # 限制长度
+    text = text.strip()
+    # 超长回复只保留前 1200 字，并尽量在句末回退，避免把一句话切成半句
+    if len(text) > 1200:
+        head = text[:1200]
+        cut = max(head.rfind(ch) for ch in "。！？；!?;")
+        if cut >= 0:
+            head = head[:cut + 1]
+        logger.info(
+            f"TTS 文本超长，已从 {len(text)} 字截断到 {len(head)} 字"
+            f"（句末回退={'是' if cut >= 0 else '否'}）"
+        )
+        text = head
 
     # 纯标点/问号/emoji/Markdown 符号没有可发音字符，所有引擎都只会返回空音频。
     # 立即失败，避免 edge 重试十余秒后用户仍听不到任何声音。

@@ -529,6 +529,13 @@ def _decode_once(model, audio: np.ndarray, *, hotwords: str, initial_prompt: str
             max_new_tokens=_decode_token_limit(audio.size / _SAMPLE_RATE),
             # 预检成功时已在模型外裁剪，避免重复 VAD；预检未运行/异常时保留内置 VAD。
             vad_filter=vad_detected is None,
+            # 与 _trim_by_vad 预检保持同一组阈值，避免两条 VAD 路径判定不一致
+            vad_parameters=dict(
+                threshold=_VAD_THRESHOLD,
+                min_speech_duration_ms=_VAD_MIN_SPEECH_MS,
+                min_silence_duration_ms=_VAD_MIN_SILENCE_MS,
+                speech_pad_ms=_VAD_PAD_MS,
+            ) if vad_detected is None else None,
             condition_on_previous_text=False,  # 短句不串台、减少幻觉
             initial_prompt=initial_prompt,     # 解码前缀：引导领域用词/标点
             hotwords=hotwords,                 # 领域词加权，beam search 偏向这些词
