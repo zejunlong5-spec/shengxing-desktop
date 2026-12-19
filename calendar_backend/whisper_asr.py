@@ -76,6 +76,15 @@ _VAD_MIN_SILENCE_MS = int(os.getenv("WHISPER_VAD_MIN_SILENCE_MS", "500"))
 _VAD_PAD_MS = int(os.getenv("WHISPER_VAD_PAD_MS", "300"))
 # 短于此长度的音频不做「无人声直接拒绝」，防止极短指令被 VAD 误杀。
 _VAD_MIN_AUDIO_S = float(os.getenv("WHISPER_VAD_MIN_AUDIO_S", "0.8"))
+# 预检未运行/异常时走 model.transcribe 内置 VAD，把同一组阈值显式传下去。
+# 否则内置 VAD 会用 faster-whisper 默认值（0.5 / 2000ms），与上面的预检
+# （0.6 / 500ms）不一致：同一段音频在两条路径上切分不同，识别结果也不一致。
+_VAD_PARAMETERS = {
+    "threshold": _VAD_THRESHOLD,
+    "min_speech_duration_ms": _VAD_MIN_SPEECH_MS,
+    "min_silence_duration_ms": _VAD_MIN_SILENCE_MS,
+    "speech_pad_ms": _VAD_PAD_MS,
+}
 # no_speech_prob 过滤：faster-whisper 内置规则还要求 avg_logprob < -1.0，
 # 导致 nsp=0.87、alp=-0.73 的噪声假指令（甚至照抄提示词）被保留。
 _NSP_REJECT = float(os.getenv("WHISPER_NSP_REJECT", "0.6"))
@@ -529,6 +538,7 @@ def _decode_once(model, audio: np.ndarray, *, hotwords: str, initial_prompt: str
             max_new_tokens=_decode_token_limit(audio.size / _SAMPLE_RATE),
             # 预检成功时已在模型外裁剪，避免重复 VAD；预检未运行/异常时保留内置 VAD。
             vad_filter=vad_detected is None,
+            vad_parameters=_VAD_PARAMETERS,   # 与预检同一组阈值，避免两条路径行为不一致
             condition_on_previous_text=False,  # 短句不串台、减少幻觉
             initial_prompt=initial_prompt,     # 解码前缀：引导领域用词/标点
             hotwords=hotwords,                 # 领域词加权，beam search 偏向这些词

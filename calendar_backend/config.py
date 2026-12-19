@@ -25,7 +25,9 @@ REMINDER_SCAN_WINDOW   = int(os.getenv("REMINDER_SCAN_WINDOW", "90"))
 
 # ── LLM ───────────────────────────────────────────────────────────
 LLM_MODEL      = os.getenv("LLM_MODEL", "claude-sonnet-4-20250514")
-LLM_TIMEOUT    = float(os.getenv("LLM_TIMEOUT", "30.0"))
+# 单次 LLM 请求超时：agent/llm.py 的客户端直接用这个值。
+# 默认 60s 与原硬编码一致，改这里才会真正影响线上行为。
+LLM_TIMEOUT    = float(os.getenv("LLM_TIMEOUT", "60.0"))
 LLM_MAX_TOKENS = int(os.getenv("LLM_MAX_TOKENS", "512"))
 
 # ── 语音识别 ──────────────────────────────────────────────────────

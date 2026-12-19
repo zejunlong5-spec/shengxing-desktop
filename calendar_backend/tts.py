@@ -13,7 +13,7 @@ from loguru import logger
 import httpx
 import edge_tts
 
-from config import DASHSCOPE_API_KEY, TTS_MODEL, TTS_VOICE, TTS_FORMAT
+from config import DASHSCOPE_API_KEY, TTS_MODEL, TTS_VOICE
 
 DASHSCOPE_TTS_URL = "https://dashscope.aliyuncs.com/api/v1/services/aigc/multimodal-generation/generation"
 
@@ -67,6 +67,23 @@ def _has_speakable_content(text: str) -> bool:
         if unicodedata.category(ch)[0] in ("L", "N"):  # Letter / Number（含汉字）
             return True
     return False
+
+
+# 各引擎对单次合成文本都有长度上限（DashScope 为 1000 字符）
+_TTS_MAX_CHARS = 1000
+
+
+def _truncate_for_tts(text: str) -> str:
+    """超长文本按句末标点截断，避免在句子中间切断成半句话。"""
+    if len(text) <= _TTS_MAX_CHARS:
+        return text
+    head = text[:_TTS_MAX_CHARS]
+    cut = max(head.rfind(p) for p in "。！？；!?;")
+    # 句末标点太靠前时（一大句超过上限）仍保留上限长度，不用几乎清空的方式截断
+    if cut >= _TTS_MAX_CHARS // 2:
+        head = head[:cut + 1]
+    logger.info(f"TTS 文本超长已截断: {len(text)} -> {len(head)} 字")
+    return head
 
 
 def _wav_duration_ms(data: bytes) -> int:
@@ -209,7 +226,6 @@ def synthesize(
     text: str,
     voice: str = TTS_VOICE,
     model: str = TTS_MODEL,
-    fmt: str = TTS_FORMAT,
     rate: float = 1.0,
     volume: int = 50,
 ) -> bytes:
@@ -217,10 +233,9 @@ def synthesize(
     调用 DashScope TTS 将文本转为语音音频。
 
     Args:
-        text:   要合成的文本（最长 1000 字符）
+        text:   要合成的文本（最长 1000 字符，超出按句末截断）
         voice:  音色名称，默认 longxiaochun
         model:  TTS 模型名
-        fmt:    音频格式 (mp3 / wav / pcm)
         rate:   语速 0.5–2.0，默认 1.0
         volume: 音量 0–100，默认 50
 
@@ -233,7 +248,7 @@ def synthesize(
     if not text or not text.strip():
         raise ValueError("合成文本不能为空")
 
-    text = text.strip()[:1000]  # 限制长度
+    text = _truncate_for_tts(text.strip())  # 限制长度（不切断句子）
 
     # 纯标点/问号/emoji/Markdown 符号没有可发音字符，所有引擎都只会返回空音频。
     # 立即失败，避免 edge 重试十余秒后用户仍听不到任何声音。
@@ -319,7 +334,6 @@ def synthesize_safe(
     text: str,
     voice: str = TTS_VOICE,
     model: str = TTS_MODEL,
-    fmt: str = TTS_FORMAT,
 ) -> Optional[bytes]:
     """
     synthesize 的安全包装，不抛异常，失败返回 None。
@@ -327,7 +341,7 @@ def synthesize_safe(
     适用于不阻塞主流程的语音反馈场景。
     """
     try:
-        return synthesize(text, voice=voice, model=model, fmt=fmt)
+        return synthesize(text, voice=voice, model=model)
     except Exception as e:
         logger.error(f"TTS 失败（已忽略）: {e}")
         return None

@@ -990,6 +990,8 @@ function startMenuCloseWatch() {
 let petMouseOver = false
 let petMenuOpen = false
 let petDragging = false
+let petDragTimer = null         // 拖动保险丝：mouseup 丢失时兜底复位，避免永久不穿透
+const PET_DRAG_MAX_MS = 10000   // 正常拖动远小于 10s；超时基本可判定 mouseup 已丢失
 let petHitRects = []            // 渲染层上报的交互区矩形（CSS px，相对窗口客户区）：头像/气泡/菜单
 let petHitPoll = null           // 主进程命中轮询定时器
 let lastPetIgnore = null        // 去重：状态没变就不重复调 setIgnoreMouseEvents，避免抖动
@@ -1023,6 +1025,7 @@ function resetPetInteractionState() {
   petMouseOver = false
   petMenuOpen = false
   petDragging = false
+  if (petDragTimer) { clearTimeout(petDragTimer); petDragTimer = null }
   lastPetIgnore = null
   stopMenuCloseWatch()
 }
@@ -1671,8 +1674,24 @@ ipcMain.on('pet:rects', (_evt, rects) => {
   }
 })
 // 桌宠 → 主进程：拖动开始/结束。拖动期间强制接收鼠标，避免光标移出头像矩形时被切回穿透导致拖动中断
-ipcMain.on('pet:drag-start', () => { petDragging = true; applyPetClickThrough() })
+ipcMain.on('pet:drag-start', () => {
+  petDragging = true
+  // 窗口 focusable:false 时，光标拖出窗口后在别处松手可能收不到 mouseup，
+  // petDragging 会一直是 true → 命中轮询全程跳过 → 透明矩形永久挡住桌面点击。
+  // 这里加一个兜底定时器，超时即视为拖动结束。
+  if (petDragTimer) clearTimeout(petDragTimer)
+  petDragTimer = setTimeout(() => {
+    petDragTimer = null
+    if (!petDragging) return
+    petDragging = false
+    updatePetHitTest()
+    applyPetClickThrough()
+    diag('pet drag 超时复位（疑似 mouseup 丢失）')
+  }, PET_DRAG_MAX_MS)
+  applyPetClickThrough()
+})
 ipcMain.on('pet:drag-end', () => {
+  if (petDragTimer) { clearTimeout(petDragTimer); petDragTimer = null }
   petDragging = false
   updatePetHitTest()
   applyPetClickThrough()

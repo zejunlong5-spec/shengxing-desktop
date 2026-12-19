@@ -212,12 +212,21 @@ def append_message(session_id: str, msg: Dict[str, Any]) -> bool:
     # 懒创建会话：首条用户消息用来生成标题
     title_hint = content if role == "user" else None
     try:
-        ensure_session(session_id, title_hint)
-    except Exception:
-        pass
-    try:
         with get_db() as conn:
             now = _now()
+            # 会话懒创建放在同一事务里：原先 ensure_session() 会先开连接查存在性、
+            # 再开一个连接建会话，最后这里再开第三个连接，一轮工具调用下来
+            # 光建连就有几十次。这里改成一次连接内完成，语义保持不变。
+            exists = conn.execute(
+                "SELECT 1 FROM chat_sessions WHERE id = ? LIMIT 1", (session_id,)
+            ).fetchone()
+            if not exists:
+                _trim_old_sessions(conn)   # 与 create_session 一致：先淘汰最旧再建新
+                conn.execute(
+                    "INSERT OR IGNORE INTO chat_sessions (id, title, created_at, updated_at) "
+                    "VALUES (?, ?, ?, ?)",
+                    (session_id, (title_hint or "新对话")[:TITLE_MAX] or "新对话", now, now),
+                )
             conn.execute(
                 "INSERT INTO chat_messages (session_id, role, content, meta, created_at) "
                 "VALUES (?, ?, ?, ?, ?)",
@@ -229,7 +238,7 @@ def append_message(session_id: str, msg: Dict[str, Any]) -> bool:
             )
             # 首条用户消息 → 若标题仍是默认「新对话」，用它做标题
             if role == "user":
-                cur = conn.execute(
+                conn.execute(
                     "UPDATE chat_sessions SET title = ? WHERE id = ? AND title = '新对话'",
                     ((content or "新对话")[:TITLE_MAX] or "新对话", session_id),
                 )

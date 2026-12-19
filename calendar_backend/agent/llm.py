@@ -38,6 +38,8 @@ from typing import Any, AsyncIterator, Callable, Optional
 from loguru import logger
 from openai import AsyncOpenAI
 
+from config import LLM_TIMEOUT
+
 # ──────────────────────────────────────────────────────────────
 # 供应商注册表：每家 = base_url + api_key 环境变量名 + 默认 model
 # 新增供应商只改这里，不动调用逻辑。
@@ -183,7 +185,9 @@ def _build_client(provider: Provider) -> AsyncOpenAI:
     return AsyncOpenAI(
         api_key=provider.api_key,
         base_url=provider.base_url,
-        timeout=60.0,
+        # 超时走 config.LLM_TIMEOUT（默认 60s，与原硬编码一致），
+        # 这样 .env 里的 LLM_TIMEOUT 才真正生效。
+        timeout=LLM_TIMEOUT,
         max_retries=2,
     )
 

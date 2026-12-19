@@ -4,6 +4,8 @@ from contextlib import contextmanager
 from pathlib import Path
 from loguru import logger
 
+from config import DB_TIMEOUT
+
 DB_PATH = Path(os.getenv("DB_PATH", Path(__file__).parent / "calendar.db"))
 
 _DDL = """
@@ -120,7 +122,9 @@ def init_db():
 
 @contextmanager
 def get_db():
-    conn = sqlite3.connect(str(DB_PATH))
+    # timeout=DB_TIMEOUT：WAL 下写-写仍互斥，等锁超时会抛 database is locked；
+    # 用配置值（默认 5s）而不是默认参数，.env 里的 DB_TIMEOUT 才真正生效。
+    conn = sqlite3.connect(str(DB_PATH), timeout=DB_TIMEOUT)
     conn.row_factory = sqlite3.Row
     # foreign_keys 是非持久化的，必须每连接开启；WAL 已在 init_db() 设过一次（持久化）。
     conn.execute("PRAGMA foreign_keys=ON")

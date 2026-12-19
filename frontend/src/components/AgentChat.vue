@@ -1054,6 +1054,9 @@ async function handleVoiceResult(data, round = activeVoiceRound) {
 }
 
 async function beginVoiceRecording() {
+  // 正在播报时开麦，先把播报停掉：否则麦克风会把小伴自己的声音录进去，
+  // 可能被识别成一条"用户真的说了"的假指令（外放音量越大越容易）。
+  if (speaking.value) stopSpeak()
   const round = ++voiceRoundSeq
   activeVoiceRound = round
   // 生成中允许开麦，但这一轮只用于说“停止/停止生成”，并绑定当前请求世代。
@@ -1266,6 +1269,8 @@ onBeforeUnmount(() => {
   if (currentAbort) { try { currentAbort.abort() } catch { /* ignore */ } currentAbort = null }
   try { cancelRecording() } catch { /* ignore */ }   // 释放麦克风，避免卸载后 MediaRecorder 占麦
   if (_progressTimer) { clearTimeout(_progressTimer); _progressTimer = null }
+  // 流式气泡定时器同样要清，否则卸载后 150ms 还会给桌宠推一次气泡
+  clearStreamingPetBubble()
   try { pageReader.deactivate() } catch { /* ignore */ }
   stopSpeak()
 })
