@@ -1,0 +1,5 @@
+{
+  "https://www.modelscope.cn": "OK status=200",
+  "https://dashscope.aliyuncs.com": "FAIL HTTPError: HTTP Error 404: Not Found",
+  "https://download.pytorch.org": "FAIL HTTPError: HTTP Error 403: Forbidden"
+}
