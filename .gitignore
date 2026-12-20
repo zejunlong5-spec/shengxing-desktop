@@ -62,3 +62,4 @@ calendar_backend/training/*.txt
 
 # Local debugging / investigation notes (not source)
 debug-*.md
+*.db.bak

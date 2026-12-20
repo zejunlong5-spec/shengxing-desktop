@@ -1041,12 +1041,13 @@ _SCHEMAS: List[Dict] = [
             "parameters": {
                 "type": "object",
                 "properties": {
-                    "from_station": {"type": "string", "description": "出发城市或站名，如「北京」「北京南」。必填。用户说了具体站名（含「XX站」「XX东/南/西/北」「XX虹桥」）必须原样保留，禁止简化成城市名。"},
-                    "to_station": {"type": "string", "description": "到达城市或站名。必填。用户说了具体站名必须原样保留，禁止简化成城市名。"},
-                    "start_date": {"type": "string", "description": "出发日期 YYYY-MM-DD，必填。用户说今天/明天/后天时按本轮真实日期换算；完全没说日期必须先追问，不得默认今天或展开成七天。只查某一天时传这一个字段即可。"},
+                    "from_station": {"type": "string", "description": "出发城市或站名，如「北京」「北京南」。必填；但如果上一轮对话（用户说“改成高铁”“想坐飞机”“还是那趟”等）已明确提过出发地，可省略并从历史继承。"},
+                    "to_station": {"type": "string", "description": "到达城市或站名。必填；但如果上一轮对话已明确提过，可省略并从历史继承。"},
+                    "start_date": {"type": "string", "description": "出发日期 YYYY-MM-DD。必填；用户说今天/明天/后天时按本轮真实日期换算；如果上一轮对话已明确提过日期，可省略并从历史继承。完全没说过才追问。"},
                     "end_date": {"type": "string", "description": "结束日期 YYYY-MM-DD，查多天时传。"},
                     "train_type": {"type": "string", "description": "可选车型筛选：高铁/动车/普速。"},
-                    "departure_time": {"type": "string", "description": "可选出发时段：凌晨/早上/上午/中午/下午/傍晚/晚上/夜间。"},
+                    "departure_time": {"type": "string", "description": "可选，但用户输入里说的时段（早上/早晨/上午→上午，中午，下午/傍晚→下午，晚上/夜间/今晚→晚上）必须提取填入此字段；不要追问用户时段——用户说过的就要用上。"},
+                    "period": {"type": "string", "description": "（同上 departure_time，二选一，兼容旧 schema）可选时段：凌晨/早上/上午/中午/下午/傍晚/晚上/夜间。用户说了必须提取填，不要追问。"},
                 },
                 "required": ["from_station", "to_station", "start_date"],
             },
@@ -1060,9 +1061,10 @@ _SCHEMAS: List[Dict] = [
             "parameters": {
                 "type": "object",
                 "properties": {
-                    "from_city": {"type": "string", "description": "出发城市或机场，如「武汉」「武汉天河机场」「WUH」。必填。"},
-                    "to_city": {"type": "string", "description": "到达城市或机场，如「成都天府机场」「TFU」。必填。"},
-                    "date": {"type": "string", "description": "出发日期 YYYY-MM-DD。必填；用户说今天/明天/后天时先按本轮真实日期换算，未说日期必须追问，不得默认明天。"},
+                    "from_city": {"type": "string", "description": "出发城市或机场，如「武汉」「武汉天河机场」「WUH」。必填；但如果上一轮对话已明确提过出发地，可省略并从历史继承。"},
+                    "to_city": {"type": "string", "description": "到达城市或机场，如「成都天府机场」「TFU」。必填；但如果上一轮对话已明确提过，可省略并从历史继承。"},
+                    "date": {"type": "string", "description": "出发日期 YYYY-MM-DD。必填；用户说今天/明天/后天时先按本轮真实日期换算；如果上一轮对话已明确提过日期，可省略并从历史继承。完全没说过才追问。"},
+                    "departure_time": {"type": "string", "description": "可选，但用户输入里说的时段（早上/早晨/上午→上午，中午，下午/傍晚→下午，晚上/夜间/今晚→晚上）必须提取填入此字段；不要追问用户时段——用户说过的就要用上。"},
                 },
                 "required": ["from_city", "to_city", "date"],
             },

@@ -1670,6 +1670,74 @@ ipcMain.on('pet:rects', (_evt, rects) => {
     updatePetHitTest()
   }
 })
+// 桌宠 → 主进程：诊断日志（绕开 console-message 直接写 crash.log）
+ipcMain.on('pet:diag', (_evt, msg) => { diag('[pet-diag] ' + msg) })
+// 桌宠 → 主进程：静默播放 base64 音频（绕开渲染进程音频栈，完全不弹窗）
+ipcMain.handle('pet:play-audio', async (_evt, base64, ext) => {
+  const { spawn } = require('child_process')
+  const tmp = require('os').tmpdir()
+  const id = Math.random().toString(36).slice(2, 10)
+  const filepath = path.join(tmp, `sx-pet-${id}.${ext || 'mp3'}`)
+  try {
+    fs.writeFileSync(filepath, Buffer.from(base64, 'base64'))
+    const size = Buffer.byteLength(base64, 'base64')
+    diag(`[pet-play] 写入临时文件 size=${size}`)
+    
+    // 用 PowerShell MediaPlayer COM——完全静默不弹窗
+    // 去掉之前死循环的 while(-not $p.mediaCollection)（那个属性永远是 null）
+    const psScript = `
+$ErrorActionPreference = 'SilentlyContinue'
+$path = '${filepath.replace(/\\/g, '\\')}'
+try {
+  $player = New-Object -ComObject MediaPlayer.MediaPlayer
+  $player.settings.autoStart = $false
+  $player.open($path)
+  $player.Play()
+  # 等播放自然结束（最多 30 秒）
+  $deadline = (Get-Date).AddSeconds(30)
+  while ((Get-Date) -lt $deadline) {
+    # playState 1=Stopped, 2=Paused, 3=Playing, 6=Buffering
+    if ($player.playState -eq 1 -and $player.controls.currentPosition -gt 0) { break }
+    Start-Sleep -Milliseconds 200
+  }
+  Start-Sleep -Milliseconds 300
+  $player.close()
+  [void][System.Runtime.Interopservices.Marshal]::ReleaseComObject($player)
+  Write-Host 'DONE_OK'
+} catch {
+  Write-Host ('DONE_ERR:' + $_.Exception.Message)
+}
+`
+    await new Promise((resolve) => {
+      let output = ''
+      const proc = spawn('powershell', ['-NoProfile', '-WindowStyle', 'Hidden', '-Command', psScript], {
+        windowsHide: true,
+        detached: false,
+        stdio: ['ignore', 'pipe', 'pipe'],
+      })
+      proc.stdout.on('data', d => output += d.toString())
+      proc.stderr.on('data', d => diag('[pet-play] ps-stderr: ' + d.toString().trim()))
+      const killTimer = setTimeout(() => {
+        try { proc.kill() } catch (_) {}
+        diag('[pet-play] 超时强杀')
+      }, 40000)
+      proc.on('close', () => {
+        clearTimeout(killTimer)
+        diag('[pet-play] PowerShell 退出，输出: ' + output.trim().slice(0, 80))
+        resolve({ ok: true })
+      })
+      proc.on('error', (e) => {
+        clearTimeout(killTimer)
+        diag('[pet-play] spawn 失败: ' + e.message)
+        resolve({ ok: false, error: e.message })
+      })
+    })
+    return { ok: true }
+  } catch (e) {
+    diag('[pet-play] 失败: ' + (e?.message || e))
+    return { ok: false, error: String(e?.message || e) }
+  }
+})
 // 桌宠 → 主进程：拖动开始/结束。拖动期间强制接收鼠标，避免光标移出头像矩形时被切回穿透导致拖动中断
 ipcMain.on('pet:drag-start', () => { petDragging = true; applyPetClickThrough() })
 ipcMain.on('pet:drag-end', () => {

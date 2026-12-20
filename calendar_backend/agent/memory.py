@@ -113,3 +113,75 @@ def format_for_prompt(user_id: str = DEFAULT_USER) -> str:
             cur_cat = c
         lines.append(f"- {it['key']}：{it['value']}")
     return "\n".join(lines)
+
+
+# ────────────────────────────────────────────────────────────────────────
+# 自动记忆提取：不依赖 LLM 主动调 remember function call，
+# 从用户输入文本里用正则/关键词抽取应该长期记住的稳定信息。
+# 这是解决"数据库 0 条记忆"的根本方案。
+# ────────────────────────────────────────────────────────────────────────
+import re as _re
+_MEM_PATTERNS: List[tuple] = [
+    # (category, key, regex, value_extract_group)
+    ("location", "home",  r"(?:我家|家)(?:在|住(?:在|于)?|是|就是)?\s*([^\s，。！？]{2,15})",           1),
+    ("location", "work",  r"(?:我)?(?:上班|工作)(?:在|于|是)?\s*([^\s，。！？]{2,15})",              1),
+    ("location", "work",  r"我公司(?:在|于|是)?\s*([^\s，。！？]{2,15})",                      1),
+    ("location", "school",r"(?:我)?(?:上学|学校)(?:在|于|是)?\s*([^\s，。！？]{2,15})",             1),
+    ("route",    "train", r"(?:我|我们)?(?:常坐|经常坐|习惯坐|常乘|经常乘)\s*([GgDd][0-9一二三四五六七八九十]{1,4})\s*次?", 1),
+    ("route",    "train", r"(?:坐|乘)\s*([GgDd][0-9一二三四五六七八九十]{1,4})\s*次?(?:回家|上班|去[^，。！？]{1,10})", 1),
+    ("route",    "plane", r"(?:我|我们)?(?:常坐|经常坐)\s*([A-Za-z]{2}[0-9]{2,4})\s*航班",            1),
+    ("route",    "plane", r"(?:坐|乘)\s*([A-Za-z]{2}[0-9]{2,4})\s*航班(?:去[^，。！？]{1,10})",      1),
+    ("person",   "nickname", r"(?:以后叫我|叫我|我叫|我是)\s*([^\s，。！？]{1,6})(?:就好|就行|好了)?", 1),
+    ("person",   "wife",  r"我(?:老婆|妻子)(?:叫|名字是)?\s*([^\s，。！？]{2,6})",             1),
+    ("person",   "husband", r"我(?:老公|丈夫)(?:叫|名字是)?\s*([^\s，。！？]{2,6})",           1),
+    ("person",   "father", r"我(?:爸|爸爸|父亲)(?:叫|名字是)?\s*([^\s，。！？]{2,6})",         1),
+    ("person",   "mother", r"我(?:妈|妈妈|母亲)(?:叫|名字是)?\s*([^\s，。！？]{2,6})",         1),
+    ("person",   "child", r"我(?:儿子|女儿|孩子)(?:叫|名字是)?\s*([^\s，。！？]{2,6})",        1),
+    ("preference", "seat", r"(?:我|我是|我会)(?:喜欢|偏好|倾向)(?:坐|选)?([^\s，。！？]{2,15})(?:的位置|座位|的座位)?", 1),
+    ("preference", "announce_style", r"(?:播报|说话)(?:尽量|要)?([^\s，。！？]{2,8})(?:点|些)?", 1),
+    ("location",  "hangout", r"(?:我常去|经常去|常去)([^\s，。！？]{2,15})",                      1),
+    ("route",     "route_home", r"从([^\s，。！？]{2,10})到([^\s，。！？]{2,10})(?:是|为)?(?:我的|我走的)(?:路线|通勤)", 2),
+]
+
+# 避免一次性提取太多，每轮最多加这么多条
+_MAX_PER_ROUND = 3
+
+
+# 疑问句拦截：包含这些标记的句子，auto_extract 直接跳过
+# 只拦明确的疑问标记，不拦"叫/问"等在陈述句里也常见的词
+_INTERROGATIVE_HINTS = _re.compile(
+    r"[\?？]|(?:吗|呢|什么|哪|怎么|多少|几(?:个|点)?|有没有|是不是|好不好|想知道)"
+)
+
+
+def auto_extract(user_text: str, user_id: str = DEFAULT_USER) -> List[Dict[str, Any]]:
+    """从用户输入文本自动提取应该长期记住的稳定信息。
+    返回实际新增/更新的记忆条目列表（方便打日志）。
+    """
+    if not user_text or len(user_text) < 3:
+        return []
+    # 疑问句不提取——LLM 可能先 recall 再回答，但用户只是在问问题
+    if _INTERROGATIVE_HINTS.search(user_text):
+        return []
+    added: List[Dict[str, Any]] = []
+    for cat, key_pat, regex, grp in _MEM_PATTERNS:
+        try:
+            m = _re.search(regex, user_text)
+        except _re.error:
+            continue
+        if not m:
+            continue
+        value = m.group(grp).strip()
+        # 过滤太泛的值（"我家在武汉"ok，"我家在这里"不行）
+        if len(value) < 2 or value in ("这里", "那里", "那边", "那边"):
+            continue
+        # 动态 key 生成
+        k = key_pat or value[:4]
+        try:
+            item = remember(category=cat, key=k, value=value, user_id=user_id)
+            added.append(item)
+            if len(added) >= _MAX_PER_ROUND:
+                break
+        except Exception:
+            pass
+    return added

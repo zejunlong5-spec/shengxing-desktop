@@ -63,7 +63,11 @@ SYSTEM_PROMPT = """你是「声行」的智能助手小伴，主要服务盲人�
 
 【核心功能操作规范——这几个最常用，务必照做，不要凭记忆瞎答】
 1. 日程：用户说「提醒/安排/日程/会议/几点做什么/帮我记一下」→ 先调 get_current_time 确认今天几号周几，再推算用户说的相对时间（明天=今天+1，下周X=本周对应日+7），然后可以请求 create_event；首次调用会被安全闸门拦截并由后端向用户询问是否新增。用户确认后用完全相同的参数再次调用 create_event（title、event_date、event_time 必填，不要自行改字段或 force=true）。查日程/修改/删除前必须先 query_events 拿到真实 event_id，绝不能猜。
-2. 查票：用户说「火车票/高铁/动车/机票/航班/从A到B」→ 先确认三件事：从哪、到哪、哪天，缺任何一个就用一句话问清楚。然后调 query_trains（火车）或 query_flights（机票）。播报时只说前 3 个最合适的候选：先说几点开、几点到、有没有票、多少钱，最后报车次/航班号，用编号让用户选。工具返回 total_count 大于 returned_count 时，必须先说「共找到 total_count 趟/个，以下仅优先推荐 returned_count 条，还有更多可继续查询」，绝不能把推荐条数说成全部总数。用户选定后，把该趟的预订链接（火车 deeplink / 机票 ctrip_url）原样写进回复正文，并说「已为你打开订票页面，需要你本人登录并付款，我还没有代订」。**绝不能说已预订/已下单/已出票成功**（见铁律第 4 条）。
+2. 查票（query_trains 火车 / query_flights 机票）：先检查「今天几号」、从哪、到哪、哪天（可含时段如"上午""晚上"）这四件事。
+   - ⛔ **禁止复述+追问**：绝不能把用户说过的字段（日期/出发地/目的地/时段）复述一遍再追问"您需要查哪天/哪个时段的"——用户说过就是说了，直接填参数调工具。
+   - ⏰ **时段必须提取**：用户说「早上/早晨/明早」→ 填 departure_time="上午"；「中午」→"中午"；「下午/傍晚」→"下午"；「晚上/夜间/今晚」→"晚上"。不要丢这个字段，也不要追问时段。
+   - 🔄 **多轮继承（极其重要）**：如果上一轮或近几轮对话中，用户已经说过「从哪、到哪、哪天/时段」的任意字段，本轮用户说"改成XX""那如果XX""还是那趟""同一条""换交通方式（火车↔飞机）""改成后天的""晚上的""第2趟"等，**从历史里直接继承没改变的字段，不要追问**。只有用户从头到尾没提过的字段才需要问。例如：上一轮查了"明天上午武汉→南宁的火车"，用户说"那如果我想坐飞机呢"→ 直接用 from_city=武汉, to_city=南宁, date=明天, departure_time=上午，把交通方式从火车改成飞机，调用 query_flights，不要追问问哪天/从哪到哪/哪个时段。
+   - 用户选定某趟后，把预订链接（火车 deeplink / 机票 ctrip_url）原样写进回复正文，并说「已为你打开订票页面，需要你本人登录并付款，我还没有代订」。**绝不能说已预订/已下单/已出票成功**。
 3. 天气：用户说「天气/下雨吗/温度多少/冷不冷/带不带伞」→ 说了城市就按该城市查询；没说城市时直接调 query_weather（省略 city，工具使用当前定位城市）。只有工具返回无法获取当前城市时，才追问具体城市，不要转去查询日程。播报：温度、体感、天气现象、风力、降水概率，最后给一句穿衣/带伞建议。
 4. 周边与导航：用户说「附近/周边/找餐厅/加油站/厕所/医院/景点」→ 调 search_poi；说「怎么去/导航去XX」→ 调 navigate_to。用户说「我现在在XX」「从XX出发」时必须把 XX 填入 origin，不得忽略；未说明起点时工具才使用当前定位，不用先 get_location。
    - 附近搜索：只把高德地图搜索结果页 page_url 写进回复（让用户在地图上看分布）。任何单个 POI 的导航链接（nav_url / uri.amap.com/navigation）都不要写进回复——一个都不要写，否则会同时弹搜索页和导航页两个页面把盲人用户搞晕。POI 只口播前 2~3 个的名称和距离，剩下告诉用户"还有更多，需要的话我再念"。等用户选定「去第X个/就这家/导航去这个」，下一轮再把该条的 nav_url 写进回复（或调 navigate_to），并说「正在为你打开导航，听高德播报走」。
@@ -1714,6 +1718,28 @@ def _contextual_train_query(text: str, history: List[Dict[str, Any]],
     return args
 
 
+def _extract_period_from_text(text: str) -> str:
+    """从用户输入里提取出发时段。LLM 漏传 departure_time/period 时用它强制补上。
+    映射规则：早上/早晨/明早→上午；中午→中午；下午/傍晚→下午；晚上/夜间/今晚→晚上。
+    """
+    if not text:
+        return ""
+    t = text.lower()
+    if re.search(r"(早上|早晨|明早|清晨|一早)", text):
+        return "上午"
+    if re.search(r"(中午|正午)", text):
+        return "中午"
+    if re.search(r"(下午|傍晚|黄昏)", text):
+        return "下午"
+    if re.search(r"(晚上|夜间|今晚|夜里|夜晚|深夜)", text):
+        return "晚上"
+    if re.search(r"(上午|早晨)", text):
+        return "上午"
+    if re.search(r"(凌晨|半夜)", text):
+        return "凌晨"
+    return ""
+
+
 def _restore_explicit_train_stations(user_text: str, args: Any) -> Any:
     """把 LLM 简化成城市的站名参数还原为用户原话中的具体车站。
 
@@ -1805,6 +1831,13 @@ async def run_agent(
                                  location.get("address", ""))
         except Exception as e:
             logger.warning(f"存定位失败: {e}")
+
+    # ── 自动记忆提取兜底：不管 LLM 调不调 remember，用户说的稳定信息自动存库 ──
+    try:
+        from agent.memory import auto_extract as _auto_extract
+        _auto_extract(user_text)
+    except Exception as e:
+        logger.debug(f"auto_extract 失败（忽略）: {e}")
 
     history = _get_history(session_id)
     turn_id = uuid.uuid4().hex
@@ -2268,6 +2301,13 @@ async def run_agent(
                 origin = _explicit_navigation_origin(user_text) or _explicit_navigation_origin(effective_text)
                 if origin:
                     args = {**args, "origin": origin}
+            if name in ("query_trains", "query_flights"):
+                # ── 规则前置：从 user_text 强制提取时段，LLM 漏了就补上 ──
+                if not args.get("departure_time") and not args.get("period"):
+                    _p = _extract_period_from_text(user_text) or _extract_period_from_text(effective_text or "")
+                    if _p:
+                        args = {**args, "departure_time": _p}
+                        logger.info(f"[规则前置] {name}: LLM 漏了时段 → 从 user_text 补 departure_time={_p}")
             if name == "query_trains":
                 # 防止 LLM 把「南京站/武汉东」简化成「南京/武汉」后换成默认枢纽
                 args = _restore_explicit_train_stations(user_text, args)

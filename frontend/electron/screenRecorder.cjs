@@ -1,13 +1,10 @@
 'use strict'
 
-// 独立屏幕录制器：隐藏窗口 + 独立 session，只允许主屏画面和系统 loopback 声音。
-// 渲染层不能传入路径、时长、命令或采集源；文件由主进程以 wx 方式创建。
-
 const fsp = require('node:fs').promises
 const path = require('node:path')
-const { resolvePicturesDirectory } = require('./computerControl.cjs')
+const { app } = require('electron')
 
-const RECORD_DIR_NAME = '声行'
+const RECORD_DIR_NAME = '录屏'
 const START_TIMEOUT_MS = 20000
 const STOP_TIMEOUT_MS = 20000
 const MAX_CHUNK_BYTES = 16 * 1024 * 1024
@@ -182,9 +179,19 @@ class ScreenRecorder {
   }
 
   async _prepareFile(rec) {
-    const directory = this.picturesDir
+    // 录屏 → Videos\录屏\（独立于截图的 Pictures\屏幕截图\）
+    let directory = this.picturesDir
       ? path.resolve(this.picturesDir)
-      : await resolvePicturesDirectory({ app: this.app, picturesRoot: this.picturesRoot })
+      : null
+    if (!directory) {
+      try {
+        const videos = app.getPath('videos')
+        directory = path.join(videos, RECORD_DIR_NAME)
+      } catch {
+        const os = require('node:os')
+        directory = path.join(os.homedir(), 'Videos', RECORD_DIR_NAME)
+      }
+    }
     await fsp.mkdir(directory, { recursive: true })
     for (let attempt = 0; attempt < 20; attempt++) {
       this.sequence += 1

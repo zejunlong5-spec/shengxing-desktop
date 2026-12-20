@@ -101,7 +101,8 @@ const EXEC_OPTIONS = Object.freeze({
 })
 
 const PNG_SIGNATURE = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a])
-const PICTURES_FOLDER_NAME = '声行'
+const SCREENSHOT_DIR_NAME = '屏幕截图'
+const RECORD_DIR_NAME = '录屏'
 
 let screenshotSequence = 0
 
@@ -199,11 +200,65 @@ const ENCODED_KEY_COMMANDS = Object.freeze(
 )
 
 // 应用目标只经本次子进程环境变量传给固定脚本，不拼进脚本或命令行。
+// 关键：先查进程是否已存在 → 存在则激活窗口（AppActivate），不存在才 Start-Process
+// 避免每次"打开微信"都开新实例 → 微信多开 → 要求重新登录。
+// 微信特殊处理：Weixin.exe 在后台/托盘时 MainWindowHandle=0，要用 EnumWindows 找可见窗口。
 const ENCODED_APP_LAUNCH = encodePowerShell(`$ErrorActionPreference = 'Stop'
 $target = $env:SHENGXING_APP_TARGET
 if ([string]::IsNullOrWhiteSpace($target)) { throw 'Missing application target' }
 if (-not (Test-Path -LiteralPath $target -PathType Leaf)) { throw 'Application target not found' }
+$appName = [System.IO.Path]::GetFileNameWithoutExtension($target)
+$existing = Get-Process -Name $appName -ErrorAction SilentlyContinue | Select-Object -First 1
+if ($existing) {
+  $hwnd = $existing.MainWindowHandle
+  if ($hwnd -eq [IntPtr]::Zero) {
+    # MainWindowHandle=0（托盘/后台），用 EnumWindows 扫所有顶层窗口找属于该进程的
+    Add-Type @"
+using System;
+using System.Runtime.InteropServices;
+public class Win32Enum {
+  public delegate bool EnumProc(IntPtr h, IntPtr l);
+  [DllImport("user32.dll")] public static extern bool EnumWindows(EnumProc cb, IntPtr l);
+  [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr h, out uint pid);
+  [DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr h);
+  [DllImport("user32.dll")] public static extern int GetWindowTextLength(IntPtr h);
+  [DllImport("user32.dll", CharSet=CharSet.Unicode)] public static extern int GetWindowText(IntPtr h, System.Text.StringBuilder s, int max);
+}
+"@
+    $foundHwnd = [IntPtr]::Zero
+    $pid = $existing.Id
+    [Win32Enum]::EnumWindows({ param($h,$l)
+      $procId = 0
+      [Win32Enum]::GetWindowThreadProcessId($h, [ref]$procId) | Out-Null
+      if ($procId -eq $pid -and [Win32Enum]::IsWindowVisible($h)) {
+        $len = [Win32Enum]::GetWindowTextLength($h)
+        if ($len -gt 0) { $script:foundHwnd = $h; return $false }
+      }
+      return $true
+    }, [IntPtr]::Zero) | Out-Null
+    if ($foundHwnd -ne [IntPtr]::Zero) { $hwnd = $foundHwnd }
+  }
+  if ($hwnd -ne [IntPtr]::Zero) {
+    Add-Type @"
+using System;
+using System.Runtime.InteropServices;
+public class Win32Act {
+  [DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr hWnd, int nCmdShow);
+  [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr hWnd);
+}
+"@
+    [Win32Act]::ShowWindow($hwnd, 9)  # SW_RESTORE
+    Start-Sleep -Milliseconds 200
+    [Win32Act]::SetForegroundWindow($hwnd)
+    Write-Host "Activated existing $appName (hwnd=$hwnd)"
+    exit 0
+  }
+  # 进程存在但找不到主窗口（可能刚启动/加载中）→ 也别再开新实例，等它自己出来
+  Write-Host "Process $appName exists but no visible window yet, waiting..."
+  exit 0
+}
 Start-Process -FilePath $target
+Write-Host "Launched new $appName"
 `)
 
 function makeError(code, publicMessage) {
@@ -505,10 +560,10 @@ async function resolveAppTarget(appId, options) {
   return ''
 }
 
-function ensureShengxingFolder(directory) {
-  return path.basename(directory) === PICTURES_FOLDER_NAME
+function ensureSubFolder(directory, subFolderName) {
+  return path.basename(directory) === subFolderName
     ? directory
-    : path.join(directory, PICTURES_FOLDER_NAME)
+    : path.join(directory, subFolderName)
 }
 
 function electronApp() {
@@ -525,18 +580,17 @@ function electronApp() {
 
 async function resolvePicturesDirectory(options) {
   if (typeof options.picturesDir === 'string' && options.picturesDir.trim()) {
-    // picturesDir 是测试或主进程明确指定的最终输出目录。
     return path.resolve(options.picturesDir)
   }
 
   if (typeof options.picturesRoot === 'string' && options.picturesRoot.trim()) {
-    return ensureShengxingFolder(path.resolve(options.picturesRoot))
+    return ensureSubFolder(path.resolve(options.picturesRoot), SCREENSHOT_DIR_NAME)
   }
 
   if (typeof options.getPicturesDir === 'function') {
     const directory = await options.getPicturesDir()
     if (typeof directory === 'string' && directory.trim()) {
-      return ensureShengxingFolder(path.resolve(directory))
+      return ensureSubFolder(path.resolve(directory), SCREENSHOT_DIR_NAME)
     }
   }
 
@@ -545,14 +599,13 @@ async function resolvePicturesDirectory(options) {
     try {
       const pictures = app.getPath('pictures')
       if (typeof pictures === 'string' && pictures.trim()) {
-        return path.join(pictures, PICTURES_FOLDER_NAME)
+        return path.join(pictures, SCREENSHOT_DIR_NAME)
       }
     } catch {
-      // app.getPath 不可用时使用 os.homedir() 兜底。
     }
   }
 
-  return path.join(os.homedir(), 'Pictures', PICTURES_FOLDER_NAME)
+  return path.join(os.homedir(), 'Pictures', SCREENSHOT_DIR_NAME)
 }
 
 function decodePng(raw) {

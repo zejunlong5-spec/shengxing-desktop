@@ -93,6 +93,10 @@ contextBridge.exposeInMainWorld('electron', {
   petDragStart: () => ipcRenderer.send('pet:drag-start'),
   /** 桌宠 → 主进程：结束拖动窗口 */
   petDragEnd: () => ipcRenderer.send('pet:drag-end'),
+  /** 桌宠 → 主进程：诊断日志（绕开 console-message 直接写 crash.log） */
+  petDiag: (msg) => ipcRenderer.send('pet:diag', String(msg)),
+  /** 桌宠 → 主进程：用系统播放器静默播放 base64 音频（绕开渲染进程音频栈） */
+  petPlayAudio: (base64, ext) => ipcRenderer.invoke('pet:play-audio', base64, ext || 'mp3'),
 
   // ── 跨窗口播报仲裁：只传递请求序号和类型，不传递朗读文本 ──
   /** 开始一段播报；context 为可跳过的页面位置介绍，answer 为主动回复/手动朗读。 */

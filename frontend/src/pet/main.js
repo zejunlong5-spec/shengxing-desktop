@@ -389,10 +389,29 @@ function init(){
   curImg.draggable = false
   avatar.appendChild(curImg)
   setState('idle')
-  // 开场：先挥手打招呼，再回到待机
+  // 开场：先挥手 + 等后端 ready 再气泡+语音同步
   setState('welcome')
-  showBubble('你好，我是小伴', 1800)
-  setTimeout(()=>{ if(currentState === 'welcome') setState('idle') }, 1800)
+  // 等后端 ready（最多等 12s），气泡和语音同步出现
+  ;(async () => {
+    for(let i = 0; i < 10; i++){
+      try{
+        const h = await fetch(API + '/health', { signal: AbortSignal.timeout(1500) })
+        if(h.ok){
+          // 后端 ready → 气泡 + 语音 同步触发（跳过 NVDA 探测省 774ms）
+          const text = '你好，我是小伴，有什么可以帮你的？'
+          const seq = showBubble(text, 0)
+          await speakOut(text, true, true)
+          if(currentState === 'welcome') setState('idle')
+          scheduleBubbleHide(seq, 400, 'idle')
+          return
+        }
+      }catch(_){}
+      await new Promise(r => setTimeout(r, 1200))
+    }
+    // 后端一直没 ready → 保底 showBubble 但不播语音
+    showBubble('你好，我是小伴', 2500)
+    if(currentState === 'welcome') setTimeout(() => setState('idle'), 2500)
+  })()
   scheduleBlink()
   bindMouse()
   buildMenu()
@@ -587,6 +606,10 @@ const MENU_ITEMS = [
   { label:'打开微信',        action:'open-wechat', state:'gesture' },
   { label:'打开QQ',          action:'open-qq', state:'gesture' },
   { sep:true },
+  { label:'截取当前屏幕',    action:'screenshot', state:'thinking' },
+  { label:'开始录屏',        action:'start-screen-record', state:'recording' },
+  { label:'停止录屏',        action:'stop-screen-record', state:'idle' },
+  { sep:true },
   { label:'今天有什么安排',  action:'today',   state:'reminder' },
   { label:'听今日简报',      action:'daily-briefing', state:'speaking' },
   { label:'听今日时事热点',  action:'news-hotspots', state:'speaking' },
@@ -660,21 +683,28 @@ async function openAppFromMenu(action){
     { action: 'open_app', appId: target.appId },
     window.electron,
   )
-  if(seq == null || seq !== bubbleSeq || !bubbleEl?.classList.contains('show')) return
   const reply = result.ok
     ? (result.reply || `已打开${target.label}。`)
     : (result.reply || `没有打开${target.label}。`)
+  // ═══ 关键：加 speakOut！之前只 showBubble 不播语音！═══
+  setState('speaking')
+  await speakOut(reply, false)
+  if(seq == null || seq !== bubbleSeq || !bubbleEl?.classList.contains('show')) return
   const replySeq = showBubble(reply, 0)
   if(replySeq == null) return
   setState(result.ok ? 'confirm' : 'puzzled')
-  // 新语音/新回复会递增 bubbleSeq，旧定时器不会收起后来出现的气泡。
   scheduleBubbleHide(replySeq, result.ok ? 2600 : 4200, 'idle')
 }
 function onMenuAction(action, state){
   hideMenu()
   if(state) setState(state)
   if(action === 'open-main'){ window.electron?.petOpenMain?.(); return }
-  if(action === 'hide-pet'){ window.electron?.petHide?.(); return }
+  if(action === 'hide-pet'){
+    // 先播一句"好的，我先躲起来了"再隐藏
+    speakOut('好的，我先躲起来了。', false).catch(()=>{})
+    setTimeout(()=>{ window.electron?.petHide?.() }, 800)
+    return
+  }
   if(action === 'quit'){ setTimeout(()=>{ window.electron?.petQuit?.() }, 350); return }
   if(voiceBusy){
     // 不要静默丢弃菜单请求，也不能覆盖正在生成的回复；单击小伴仍可明确取消本轮。
@@ -682,6 +712,71 @@ function onMenuAction(action, state){
     return
   }
   if(MENU_APP_ACTIONS[action]){ openAppFromMenu(action); return }
+  // 截屏/录屏：走现成的 computerAction IPC，完成后 speakOut 播报
+  if(action === 'screenshot'){
+    setState('thinking')
+    showBubble('正在截取屏幕...', 1500)
+    window.electron?.computerAction?.({ action: 'screenshot' })
+      .then(async r => {
+        const ok = !!r?.ok
+        const reply = ok ? '截图已保存到图片文件夹。' : (r?.error || '截图失败')
+        showBubble(reply, 2500)
+        setState('speaking')
+        await speakOut(reply, false)
+        scheduleBubbleHide(null, 2500, 'idle')
+      })
+      .catch(async e => {
+        const reply = '截图失败：' + (e?.message || e)
+        showBubble(reply, 2200)
+        setState('speaking')
+        await speakOut(reply, false)
+        scheduleBubbleHide(null, 2200, 'idle')
+      })
+    return
+  }
+  if(action === 'start-screen-record'){
+    setState('thinking')
+    showBubble('正在开始录屏...', 1500)
+    window.electron?.computerAction?.({ action: 'start_screen_record' })
+      .then(async r => {
+        const ok = !!r?.ok
+        const reply = ok ? '录屏已开始，再次右键菜单可停止。' : (r?.error || '开始录屏失败')
+        showBubble(reply, 2500)
+        setState('speaking')
+        await speakOut(reply, false)
+        if(ok) setState('recording')
+        else scheduleBubbleHide(null, 2500, 'idle')
+      })
+      .catch(async e => {
+        const reply = '开始录屏失败：' + (e?.message || e)
+        showBubble(reply, 2200)
+        setState('speaking')
+        await speakOut(reply, false)
+        scheduleBubbleHide(null, 2200, 'idle')
+      })
+    return
+  }
+  if(action === 'stop-screen-record'){
+    setState('thinking')
+    showBubble('正在停止录屏...', 1500)
+    window.electron?.computerAction?.({ action: 'stop_screen_record' })
+      .then(async r => {
+        const ok = !!r?.ok
+        const reply = ok ? '录屏已保存到视频文件夹。' : (r?.error || '停止录屏失败')
+        showBubble(reply, 2500)
+        setState('speaking')
+        await speakOut(reply, false)
+        scheduleBubbleHide(null, 2500, 'idle')
+      })
+      .catch(async e => {
+        const reply = '停止录屏失败：' + (e?.message || e)
+        showBubble(reply, 2200)
+        setState('speaking')
+        await speakOut(reply, false)
+        scheduleBubbleHide(null, 2200, 'idle')
+      })
+    return
+  }
   if(action === 'today'){ answerQuestion('今天有什么安排？'); return }
   if(action === 'daily-briefing'){ answerDailyBriefing(); return }
   if(action === 'news-hotspots'){ answerNewsHotspots(); return }
@@ -2140,8 +2235,10 @@ async function _speakStreaming(text, speakGenAtStart = speechGen){
 
 // 统一播报：项4 优先让 NVDA 朗读（沿用盲人熟悉的声音），否则走自有 TTS 分句流式播放。
 // manageWake=true（非主流程，如问候/道别）时自行暂停/恢复唤醒；主流程内传 false。
-async function speakOut(text, manageWake=false){
+// skipNvda=true 跳过 NVDA 探测（启动问候/菜单等确定不走盲人屏幕阅读器的场景）
+async function speakOut(text, manageWake=false, skipNvda=false){
   if(!text) return
+  window.electron?.petDiag?.('speakOut ENTER text=' + text.slice(0, 60))
   text = humanReadableText(text)   // 先剥离 URL 再解码，避免读出 from_coordinate 等尾巴
   const requestId = ++speechRequestSeq
   const gen = ++speechGen
@@ -2175,7 +2272,13 @@ async function speakOut(text, manageWake=false){
   const isCurrent = () => gen === speechGen && requestId === speechRequestSeq
   let nvdaSpoken = false
   try {
-    nvdaSpoken = await _tryNvda(text, requestId)
+    if(skipNvda){
+      nvdaSpoken = false
+      _nvdaState = false   // 顺便缓存，后续 60s 内不再探测
+    } else {
+      nvdaSpoken = await _tryNvda(text, requestId)
+    }
+    log(`[diag] speakOut nvdaSpoken=${nvdaSpoken} ctx=$r()?.state}`)
     if(nvdaSpoken && !isCurrent()){
       // 请求返回前已被停止/抢占，不能让迟到的 NVDA 朗读继续播放。
       try { fetch(API + '/voice/nvda-cancel', { method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({owner:'pet',request_id:requestId}) }).catch(()=>{}) } catch(_) {}
@@ -2220,35 +2323,44 @@ async function speakOut(text, manageWake=false){
 
 // 用真实音频能量驱动形象动作（比固定正弦自然得多）
 async function playWithEnergy(blob, isCurrent = () => true){
+  // ═══ 渲染进程侧：正常播放 + WebAudio 能量驱动口型 ═══
   const ctx = ensureAudioCtx()
-  // 等 AudioContext 从 suspended 恢复（最多 600ms）。设备切换/蓝牙断开后它可能一直挂起，
-  // 此时若仍接入 WebAudio 图会「进度在走但没声音」；改为直接 <audio> 输出可绕开。
   if(ctx && ctx.state === 'suspended'){
     await Promise.race([
       ctx.resume().catch(()=>{}),
       new Promise(r => setTimeout(r, 600)),
     ])
   }
-  // 等待 AudioContext 恢复期间可能已被主窗口/新播报抢占，不能再创建并起播旧音频。
   if(!isCurrent()) throw Object.assign(new Error('speech superseded'), { name: 'AbortError' })
   const useWebAudio = !!ctx && ctx.state === 'running'
   const url = URL.createObjectURL(blob)
   const audio = new Audio(url)
   currentAudio = audio
-  audio.volume = useWebAudio ? 1 : currentSpeechVolume()
+  audio.muted = false   // 渲染进程直接播放（不再静音）
+  audio.volume = 1
   currentSpeechGain = null
   let src, an, speechGain, ct = null
   let frameId = 0
   let disposed = false
   try{
+    // ═══ 双通道：audio 元素自己直接播（系统默认输出=Senary Audio 扬声器）+
+    //     同时 createMediaElementSource 接 AnalyserNode 驱动口型，但不连 destination
+    //     关键：Chrome 的 createMediaElementSource 会劫持 audio 元素的默认输出，
+    //     所以必须手动把 WebAudio 图也连到 destination，并 setSinkId('') 确保走系统默认。
+    //     之前无声就是因为 sinkId 还指向 ToDesk 虚拟声卡！
+    window.electron?.petDiag?.('playWithEnergy DUAL-PATH blob='+blob.size)
     if(useWebAudio){
+      window.electron?.petDiag?.('playWithEnergy useWebAudio=true ctx.state='+ctx?.state+' blob='+blob.size)
       src = ctx.createMediaElementSource(currentAudio)
       speechGain = ctx.createGain()
-      speechGain.gain.value = currentSpeechVolume()
+      speechGain.gain.value = 1
       currentSpeechGain = speechGain
       an = ctx.createAnalyser(); an.fftSize = 256
-      // 分析节点接在音量增益之后，静音时角色口型/能量动画也随实际声音收起。
       src.connect(speechGain); speechGain.connect(an); an.connect(ctx.destination)
+      // 强制 sinkId 重置到系统默认（用户已改成 Senary Audio 扬声器）
+      try { await ctx.setSinkId(''); window.electron?.petDiag?.('sinkId reset ok') } catch(_) { window.electron?.petDiag?.('sinkId reset fail') }
+    } else {
+      window.electron?.petDiag?.('playWithEnergy NO-WEBAUDIO ctx.state='+ctx?.state+' blob='+blob.size)
     }
     const data = an ? new Uint8Array(an.fftSize) : null
     energyActive = true
@@ -2292,10 +2404,17 @@ async function playWithEnergy(blob, isCurrent = () => true){
       audio.onerror = () => {
         if (settled) return
         settled = true
+        window.electron?.petDiag?.('audio.onerror code='+audio.error?.code+' msg='+audio.error?.message)
         if (resolveCurrentAudioEnd === done) resolveCurrentAudioEnd = null
         reject(audio.error || new Error('audio element error'))
       }
-      audio.play().catch(reject)
+      window.electron?.petDiag?.('audio.play() called paused='+audio.paused+' muted='+audio.muted+' volume='+audio.volume+' duration='+audio.duration)
+      audio.play().then(() => {
+        window.electron?.petDiag?.('audio.play() RESOLVED paused='+audio.paused+' currentTime='+audio.currentTime)
+      }).catch(e => { window.electron?.petDiag?.('audio.play() REJECTED '+e?.name+' '+e?.message); reject(e) })
+      setTimeout(() => {
+        window.electron?.petDiag?.('play 100ms后 paused='+audio.paused+' currentTime='+audio.currentTime+' ended='+audio.ended)
+      }, 1500)
       // 全局取消或当前新闻轮次取消时立即结束，不再等音频自然播完。
       ct = setInterval(()=>{
         if(cancelRequested || (proactiveSpeechOwner === 'news' && newsRunCancelled)){

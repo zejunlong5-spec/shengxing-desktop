@@ -85,10 +85,10 @@ def _wav_duration_ms(data: bytes) -> int:
 # edge-tts 熔断：一次完整重试仍失败（通常是微软侧限流/网络中断）后，
 # 短时间内直接走 SAPI，避免长回复的每一句都重复等待 5~10 秒才出声。
 _edge_circuit_open_until = 0.0
-_EDGE_CIRCUIT_COOLDOWN = 60.0
+_EDGE_CIRCUIT_COOLDOWN = 15.0   # 网络波动一般 5~10s 恢复，15s 足够避免雪崩、又不长时间走机器声
 
 
-def _synthesize_edge(text: str, voice_id: str, rate_percent: str = "+0%", retries: int = 3) -> bytes:
+def _synthesize_edge(text: str, voice_id: str, rate_percent: str = "+0%", retries: int = 2) -> bytes:
     """用 edge-tts（微软神经网络语音，免费）合成，返回 mp3 字节。
 
     微软服务端偶发 close 1006 / 不发音频（限流 / IP 临时封禁 / 单音色抖动 / 网络抖动），
