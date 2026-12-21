@@ -63,3 +63,7 @@ calendar_backend/training/*.txt
 # Local debugging / investigation notes (not source)
 debug-*.md
 *.db.bak
+
+# 声行 AgentTeam 角色脚本和 Skill（要跟踪）
+!.trae/agent-team/
+!.trae/skills/
