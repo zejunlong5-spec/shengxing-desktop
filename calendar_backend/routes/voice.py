@@ -621,6 +621,32 @@ def voice_asr_status():
     return _ok(get_asr_pipeline_status())
 
 
+# ── Phase 5: 独立 Silero VAD 能力 ───────────────────────────────────
+
+@router.get("/vad/status")
+def voice_vad_status():
+    """查询 Silero VAD 引擎状态（阈值/采样率/可用性，不触发推理）。"""
+    from vad_service import get_vad_status
+    return _ok(get_vad_status())
+
+
+@router.post("/vad/analyze")
+async def voice_vad_analyze(file: UploadFile = File(...)):
+    """对上传音频做人声检测，返回人声段时间戳 + 占比。
+
+    与 /asr 共用同一套 multipart 硬校验（空/超大/非法 magic 直接拒绝）。
+    """
+    audio_bytes = await file.read()
+    _validate_multipart(audio_bytes, "/api/voice/vad/analyze")
+    from vad_service import analyze_bytes
+    try:
+        result = await asyncio.to_thread(analyze_bytes, audio_bytes)
+    except Exception as e:  # noqa: BLE001
+        logger.error(f"VAD 分析失败: {e}")
+        _fail("VAD 分析失败", 500)
+    return _ok(result)
+
+
 @router.post("/asr-partial")
 async def voice_asr_partial(file: UploadFile = File(...), detect_stop: bool = False):
     """录音中途的部分识别：返回当前已识别文本，供前端检测「我说完了」等结束短语。

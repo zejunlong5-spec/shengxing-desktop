@@ -209,6 +209,12 @@ async function runBackendTests() {
   const vList = (voices.body && voices.body.data) || []
   add('语音', 'TTS 音色列表', voices.ok && vList.length > 0, `${vList.length} 个音色`)
 
+  // Phase 5: Silero VAD 引擎状态
+  const vad = await httpReq('GET', '/api/voice/vad/status')
+  const vadData = (vad.body && vad.body.data) || {}
+  add('语音', 'Silero VAD 引擎', vad.ok && vadData.available === true,
+      `${vadData.engine || 'unavailable'} threshold=${vadData.threshold}`)
+
   // ── Part G: 基础服务 ───────────────────────────────────────────────
   const health = await httpReq('GET', '/api/health')
   add('基础服务', '后端健康 /health', health.ok && health.body && health.body.status === 'ok',
