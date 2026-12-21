@@ -4,7 +4,8 @@
 每 2 分钟跑一次（由 team_daemon 调度），只记录异常弹窗，不主动杀进程
 用法：python popup_watcher.py --once     # 单次巡检
 """
-import os, sys, datetime, subprocess, json
+import os, sys, datetime, subprocess, json, ctypes
+from ctypes import wintypes
 
 LOG = os.path.expandvars(r"%APPDATA%\声行\popup_watcher.log")
 REPORT = os.path.expandvars(r"%APPDATA%\声行\popup_watcher_report.md")
@@ -46,27 +47,96 @@ def log(msg, level="INFO"):
     with open(LOG, "a", encoding="utf-8") as f:
         f.write(line + "\n")
 
-def run_ps():
-    """用 PowerShell Get-CimInstance 列所有 console 宿主进程"""
-    script = """
-Get-CimInstance Win32_Process |
-  Where-Object { $_.Name -match '^(python|powershell|cmd|conhost)\\.exe$' } |
-  Select-Object Name, ProcessId, ParentProcessId, CommandLine |
-  ConvertTo-Json -Compress
+def _enum_processes():
+    """零 spawn：ctypes 直接 EnumProcesses + OpenProcess + NtQueryInformationProcess
+    只拿 进程名 / PID / ParentPID —— 完全不拉起任何 console 程序
+    """
+    import ctypes
+    kernel32 = ctypes.WinDLL('kernel32', use_last_error=True)
+    psapi = ctypes.WinDLL('psapi', use_last_error=True)
+
+    kernel32.OpenProcess.restype = wintypes.HANDLE
+    kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+
+    PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+    PROCESS_VM_READ = 0x0010
+
+    # EnumProcesses
+    arr = (wintypes.DWORD * 2048)()
+    cb = wintypes.DWORD()
+    if not psapi.EnumProcesses(ctypes.byref(arr), ctypes.sizeof(arr), ctypes.byref(cb)):
+        return []
+    count = cb.value // ctypes.sizeof(wintypes.DWORD)
+
+    results = []
+    for i in range(count):
+        pid = arr[i]
+        if pid == 0 or pid == 4:
+            continue
+        handle = kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_VM_READ, False, pid)
+        if not handle:
+            continue
+        try:
+            name_buf = ctypes.create_unicode_buffer(260)
+            if psapi.GetModuleBaseNameW(handle, None, name_buf, 260):
+                pname = name_buf.value.lower()
+                if pname in ('python.exe', 'pythonw.exe', 'powershell.exe',
+                             'cmd.exe', 'conhost.exe', 'bash.exe', 'git.exe',
+                             'node.exe', 'pwsh.exe'):
+                    # Parent PID via NtQueryInformationProcess
+                    nt = ctypes.WinDLL('ntdll')
+                    pbi = ctypes.create_string_buffer(48)
+                    pbi_len = wintypes.DWORD()
+                    parent_pid = 0
+                    try:
+                        nt.NtQueryInformationProcess(handle, 0, pbi, 48, ctypes.byref(pbi_len))
+                        # PROCESS_BASIC_INFORMATION 在 64 位:
+                        #   offset 32 = UniqueProcessId (DWORD_PTR)
+                        #   offset 40 = ParentProcessId (DWORD_PTR)
+                        # 用 c_void_p 大小判断
+                        ptr_size = ctypes.sizeof(ctypes.c_void_p)
+                        parent_offset = 40 if ptr_size == 8 else 16
+                        parent_pid = ctypes.cast(
+                            ctypes.addressof(pbi) + parent_offset,
+                            ctypes.POINTER(wintypes.DWORD)
+                        )[0]
+                    except Exception:
+                        pass
+                    results.append({
+                        'ProcessId': pid,
+                        'ParentProcessId': parent_pid,
+                        'Name': name_buf.value,
+                    })
+        finally:
+            kernel32.CloseHandle(handle)
+    return results
+
+
+def _get_cmdlines_once(pids):
+    """一次性 spawn powershell 批量拿命令行（spawn 1 次，加 CREATE_NO_WINDOW 窗口不闪）"""
+    if not pids:
+        return {}
+    pid_filter = ",".join(str(p) for p in pids)
+    script = f"""
+$ids = {{{pid_filter}}}
+Get-CimInstance Win32_Process | Where-Object {{ $_.ProcessId -in $ids }} |
+  ForEach-Object {{ "$($_.ProcessId)|$($_.CommandLine)" }}
 """
     r = subprocess.run(
-        ["powershell.exe", "-NoProfile", "-Command", script],
-        capture_output=True, text=True, timeout=10, encoding="utf-8", errors="replace",
+        ["powershell.exe", "-NoProfile", "-WindowStyle", "Hidden", "-Command", script],
+        capture_output=True, text=True, timeout=10, encoding='utf-8', errors='replace',
         creationflags=0x08000000 if sys.platform == "win32" else 0,
     )
-    out = r.stdout.strip()
-    if not out: return []
-    try:
-        data = json.loads(out)
-    except Exception:
-        return []
-    if not isinstance(data, list): data = [data]
-    return data
+    out = {}
+    for line in r.stdout.strip().split('\n'):
+        line = line.strip()
+        if '|' not in line: continue
+        pid_str, _, cmd = line.partition('|')
+        try:
+            out[int(pid_str.strip())] = cmd.strip()
+        except Exception:
+            pass
+    return out
 
 def is_allowed(p):
     name = (p.get("Name") or "").lower()
@@ -81,16 +151,39 @@ def is_allowed(p):
     return False
 
 def scan_once():
-    procs = run_ps()
+    """纯 ctypes 零 spawn：只按进程名 + parent 判断，完全不拉起 powershell"""
+    procs = _enum_processes()  # 零 spawn
+    by_pid = {p["ProcessId"]: p for p in procs}
     anomalies = []
+
     for p in procs:
         name = (p.get("Name") or "").lower()
-        pid = p.get("ProcessId", 0)
+        pid = p["ProcessId"]
         parent = p.get("ParentProcessId", 0)
-        cmd = p.get("CommandLine", "") or ""
-        if name == "conhost.exe": continue
-        if is_allowed({"Name": name, "CommandLine": cmd}): continue
-        anomalies.append({"name": name, "pid": pid, "parent": parent, "cmdline": cmd})
+
+        # 白名单
+        if name == "conhost.exe":
+            continue
+        if name == "pythonw.exe":
+            continue
+        # python.exe 是 CONSOLE 子系统，肯定弹（守护/后端应该用 pythonw）
+        # 如果 parent 链有 Doubao → 肯定弹（monitor_popups.ps1 / MCP）
+        is_doubao = _is_doubao_parent(pid, by_pid)
+
+        # 名字自带 CONSOLE 子系统的进程（cmd/powershell/bash/git/node/python 本身就弹）
+        if name in ("cmd.exe", "powershell.exe", "bash.exe", "git.exe", "python.exe"):
+            # 如果是我们自己允许的忽略
+            if not is_allowed({"Name": name, "CommandLine": ""}):
+                anomalies.append({
+                    "name": name, "pid": pid, "parent": parent,
+                    "cmdline": f"[{name} CONSOLE]" + (" (Doubao)" if is_doubao else ""),
+                })
+        # node.exe 如果 parent 是豆包也弹
+        elif name == "node.exe" and is_doubao:
+            anomalies.append({
+                "name": name, "pid": pid, "parent": parent,
+                "cmdline": "[node.exe] (Doubao MCP)",
+            })
     return anomalies
 
 def write_report(anomalies):
@@ -116,26 +209,46 @@ def write_report(anomalies):
     with open(REPORT, "w", encoding="utf-8") as f:
         f.write("\n".join(lines))
 
-def kill_mcp_cmds():
-    """自动止血：杀豆包 MCP Helper 拉起的 cmd.exe / powershell.exe
-    返回 kill 掉的数量
+def _is_doubao_parent(pid, procs_by_pid):
+    """判断一个进程的祖先链里有没有 Doubao/DoubaoWork
+    procs_by_pid: {pid: process_dict}，必须提前构建好
     """
-    procs = run_ps()
+    visited = set()
+    cur = pid
+    for _ in range(8):  # 最多追 8 层，防止循环
+        if cur in visited or cur == 0:
+            return False
+        visited.add(cur)
+        p = procs_by_pid.get(cur)
+        if not p:
+            return False
+        name = (p.get("Name") or "").lower()
+        if name in ("doubao.exe", "doubaowork.exe"):
+            return True
+        cur = p.get("ParentProcessId", 0)
+    return False
+
+
+def kill_mcp_cmds():
+    """自动止血：杀豆包 MCP Helper 拉起的 cmd.exe / powershell.exe / node.exe
+    纯 ctypes，零 spawn —— 完全不产生 conhost！
+    """
+    procs = _enum_processes()  # 零 spawn
+    by_pid = {p["ProcessId"]: p for p in procs}
+
     kills = []
     for p in procs:
         name = (p.get("Name") or "").lower()
-        cmd = (p.get("CommandLine") or "") or ""
-        # cmd.exe 和 powershell.exe 都可能是豆包 MCP Helper 拉的
-        if name not in ("cmd.exe", "powershell.exe"): continue
-        is_mcp = any(kw.lower() in cmd.lower() for kw in MCP_CMD_MARKERS)
-        if not is_mcp: continue
-        pid = p.get("ProcessId")
-        kills.append(pid)
+        if name not in ("cmd.exe", "powershell.exe", "node.exe", "bash.exe"):
+            continue
+        pid = p["ProcessId"]
+        # 关键判断：parent 链里有 Doubao/DoubaoWork 的才杀
+        if _is_doubao_parent(pid, by_pid):
+            kills.append(pid)
 
     if not kills:
         return 0
 
-    # 用 taskkill /T /F 连子进程树一起杀（含 npx.cmd → node.exe → mcp-server）
     for pid in kills:
         try:
             subprocess.run(
@@ -143,9 +256,9 @@ def kill_mcp_cmds():
                 capture_output=True, timeout=8,
                 creationflags=0x08000000 if sys.platform == "win32" else 0,
             )
-            log(f"kill mcp-host pid={pid} (Doubao MCP Helper 拉的 MCP server)")
+            log(f"kill mcp-host pid={pid} (Doubao 拉的 console)")
         except Exception as e:
-            log(f"kill mcp-host pid={pid} 失败: {e}", "WARN")
+            log(f"kill pid={pid} 失败: {e}", "WARN")
     return len(kills)
 
 
