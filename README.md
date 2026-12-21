@@ -24,6 +24,8 @@
 
 声行的开发与运维由一套 **14 角色 × 25 Skill** 的 AgentTeam 实时协同体系承担，不靠人工逐项触发：
 
+### 能力概览
+
 | 能力 | 说明 |
 |------|------|
 | 14 个角色 | 经理 / 清理师 / 巡警 / 后端 / 前端 / QA / 语音 / 安全 / 发布 / 文档 / AI 训练 / 记忆训练 / 优化师 / 角色守护 |
@@ -31,7 +33,39 @@
 | 共享知识库 | `team_knowledge_base.md` 统一事实与铁律；`role_inbox/` 异常派单，`team_events.jsonl` 事件流 |
 | 安全边界 | 后台巡检只读、不杀进程；改进先入 `patch_queue`，声行软件重启后生效；清理师只清白名单缓存 |
 | 双端同步 | 每 30min 自动 `git add -A → commit → push` 到 GitHub 与 Gitee |
-| 文档同步 | 每 30min 自动把角色/Skill 数、守护轮次同步到本 README 与作品介绍页（最近同步 2026-12-21 10:10，守护第 247 轮） |
+| 文档同步 | 每 30min 自动把角色/Skill 数、守护轮次同步到本 README 与作品介绍页（最近同步 2026-12-21 10:22，守护第 258 轮） |
+
+### 14 角色分工明细
+
+| 角色 | 定位 | 具体职责 / 产出 |
+|------|------|----------------|
+| 经理 team_daemon | 调度总控 | 每 60s 一轮，按周期派单、写状态到 team_live_status.md / json |
+| 清理师 | 整理与推送 | `--clean` 清白名单缓存 / `--organize --apply` 带 `[tag]_YYYYMMDD_` 归档 / `--doc-sync` 同步 README 与介绍页 / `--push` 双端 `git add -A → commit → push` |
+| 巡警 watchdog | 只读巡检 | 每 5min 巡检后端健康 / Python 同步 / DB / crash，异常写告警日志，只读不杀进程 |
+| 后端工程师 | 探测与修复 | 每 10min `backend_probe.py` 9/9 通过性探测（健康 + 4 工具 + 车站 + LLM + DB 完整性 + user_memory） |
+| 前端工程师 | 静态探测 | 每 30min `frontend_probe.py` 检查 dist / main-*.js / pet-*.js / electron main+preload 语法 |
+| QA 回归 | 端到端回归 | 每 30min `qa_probe.py` 6/6 通过性回归（健康 + 工具注册 + 事件 CRUD，自动删除测试事件） |
+| 语音体验官 | 语音体检 | 每 60min 检查 ASR/TTS 成功率与延迟、音频设备错误、唤醒词日志 |
+| 安全审计师 | 密钥与隐私 | 每 60min 扫描 API key 泄漏、敏感文件、Git 历史、个人记忆数据边界 |
+| 发布管理员 | Patch 队列 | 每 60min 检查 patch_queue（清理师只清不改；改进先进队列，声行重启后生效） |
+| 文档管理员 | 文档同步 | 每 60min 扫描 README / 介绍页与当前能力一致性；角色/Skill 事实由 doc_sync 自动同步 |
+| AI 训练师 | 离线蒸馏 | 不在生产进程内训练；离线蒸馏用 shengxing-distill-route，收集对话与工具调用数据生成训练集 |
+| 记忆训练师 | 记忆质量 | 每 60min 审计 user_memory 质量、挖掘新记忆候选、评估 recall 命中率 |
+| 优化师 | 侦察与巡检 | 每 60min `optimizer_probe.py` 3/3 巡检（patch_queue / Git remote / training）；每 6h 加 GitHub 侦察 |
+| 角色守护 | 自动修复 | 每 15min `role_guardian.py --fix` 补知识库入口、刷新快照 |
+
+### 守护调度周期
+
+| 触发 | 任务 |
+|------|------|
+| 每 1 轮（60s） | 经理刷新 team_live_status.md / json |
+| 每 5 轮（5min） | 巡警 patrol.py 只读巡检 |
+| 每 10 轮（10min） | 清理师 `--clean` 安全清理 + backend_probe.py 后端探测 |
+| 每 15 轮（15min） | role_guardian.py --fix 自动修复 |
+| 每 30 轮（30min） | 清理师 `--organize --apply` + `--doc-sync` + `--push` 双端；frontend_probe.py + qa_probe.py 前端/QA 回归 |
+| 每 60 轮（60min） | 语音/安全/发布/文档/AI训练/记忆训练/优化师全量巡检 |
+| 每 360 轮（6h） | optimizer_probe.py --scout GitHub 项目侦察 |
+| 每 720 轮（12h） | query_trains / query_flights / memory_test_safe.py 火车/机票/记忆端到端检查 |
 
 AgentTeam 编排文件位于工作区 `.trae/agent-team/`（`COORDINATOR.md` / `roles/` / `scripts/`），各角色专属 Skill 在 `.trae/skills/`。
 <!-- AGENT_TEAM:END -->

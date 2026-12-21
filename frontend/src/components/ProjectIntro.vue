@@ -88,6 +88,51 @@
       </div>
     </section>
 
+    <!-- ── 03b AgentTeam 角色分工与调度（工程协作层） ─────────── -->
+    <section class="intro-block">
+      <h3><span>🧑‍🤝‍🧑</span>{{ agentTeamOverview.title }}</h3>
+      <p class="block-text">{{ agentTeamOverview.desc }}</p>
+
+      <div class="shortcut-group">
+        <h4>14 角色分工（由 team_daemon.py 每 60s 一轮调度，只读巡检不杀进程不改数据库）</h4>
+        <table class="shortcut-table">
+          <thead>
+            <tr><th class="sc-key">角色</th><th class="sc-role">定位</th><th class="sc-desc">具体职责 / 产出</th></tr>
+          </thead>
+          <tbody>
+            <tr v-for="r in agentTeamRoles" :key="r.name">
+              <td class="sc-key">{{ r.name }}</td>
+              <td class="sc-role">{{ r.role }}</td>
+              <td class="sc-desc">{{ r.duty }}</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+
+      <div class="shortcut-group">
+        <h4>守护调度周期（按轮次触发，声行离线时仍跑清理/整理/推送，跳过需后端的探测/QA/E2E）</h4>
+        <table class="shortcut-table">
+          <thead>
+            <tr><th class="sc-key">触发</th><th class="sc-desc">任务</th></tr>
+          </thead>
+          <tbody>
+            <tr v-for="s in agentTeamSchedule" :key="s.every">
+              <td class="sc-key">{{ s.every }}</td>
+              <td class="sc-desc">{{ s.task }}</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+
+      <p class="block-note">
+        协作产出写入位置：角色状态 → <code>%APPDATA%\声行\team_live_status.md</code>，守护日志 →
+        <code>team_daemon.log</code>，异常派单 → <code>role_inbox/&lt;角色&gt;.jsonl</code>，事件流 →
+        <code>team_events.jsonl</code>，Git 改进先进 <code>patch_queue</code>（声行重启后应用）。
+        编排文件位于工作区 <code>.trae/agent-team/</code>（<code>COORDINATOR.md</code> / <code>roles/</code> / <code>scripts/team_daemon.py</code>），
+        各角色专属 Skill 在 <code>.trae/skills/</code> 与 <code>~/.trae-cn/skills/</code>。
+      </p>
+    </section>
+
     <!-- ── 04 成果量化 ──────────────────────────────────────── -->
     <section class="intro-block">
       <div class="block-head">
@@ -286,8 +331,36 @@ const stats = ref({ events: {}, voice: {}, system: {} })
 const statsVisible = ref(false)
 
 // AGENT_TEAM:BEGIN（由 cleaner.py --doc-sync 自动维护，勿手改）
-const agentTeam = { roles: 14, skills: 25, intervalSec: 60, round: 247, updatedAt: '2026-12-21 10:10' }
+const agentTeam = { roles: 14, skills: 25, intervalSec: 60, round: 258, updatedAt: '2026-12-21 10:22' }
 // AGENT_TEAM:END
+
+// 角色分工与调度表（结构稳定，手改后手动跑 doc-sync 同步一次；doc-sync 不会覆盖标记块外的数组）
+const agentTeamRoles = [
+  { name: '经理 team_daemon',   role: '调度总控',    duty: `每 ${agentTeam.intervalSec}s 一轮，按周期派单、写状态到 team_live_status` },
+  { name: '清理师',             role: '整理与推送',  duty: '--clean 清白名单缓存 / --organize --apply 带 [tag]_YYYYMMDD_ 归档 / --doc-sync 同步 README 与介绍页 / --push 双端 git add -A → commit → push' },
+  { name: '巡警 watchdog',      role: '只读巡检',    duty: '每 5min 巡检后端健康 / Python 同步 / DB / crash，异常写告警日志，只读不杀进程' },
+  { name: '后端工程师',         role: '探测与修复',  duty: '每 10min backend_probe.py 9/9 通过性探测（健康 + 4 工具 + 车站 + LLM + DB 完整性 + user_memory）' },
+  { name: '前端工程师',         role: '静态探测',    duty: '每 30min frontend_probe.py 检查 dist / main-*.js / pet-*.js / electron main+preload 语法' },
+  { name: 'QA 回归',            role: '端到端回归',  duty: '每 30min qa_probe.py 6/6 通过性回归（健康 + 工具注册 + 事件 CRUD，自动删除测试事件）' },
+  { name: '语音体验官',         role: '语音体检',    duty: '每 60min 检查 ASR/TTS 成功率与延迟、音频设备错误、唤醒词日志' },
+  { name: '安全审计师',         role: '密钥与隐私',  duty: '每 60min 扫描 API key 泄漏、敏感文件、Git 历史、个人记忆数据边界' },
+  { name: '发布管理员',         role: 'Patch 队列',  duty: '每 60min 检查 patch_queue（清理师只清不改；改进先进队列，声行重启后生效）' },
+  { name: '文档管理员',         role: '文档同步',    duty: '每 60min 扫描 README / 介绍页与当前能力一致性；角色/Skill 事实由 doc_sync 自动同步' },
+  { name: 'AI 训练师',          role: '离线蒸馏',    duty: '不在生产进程内训练；离线蒸馏用 shengxing-distill-route，收集对话与工具调用数据生成训练集' },
+  { name: '记忆训练师',         role: '记忆质量',    duty: '每 60min 审计 user_memory 质量、挖掘新记忆候选、评估 recall 命中率' },
+  { name: '优化师',             role: '侦察与巡检',  duty: '每 60min optimizer_probe.py 3/3 巡检（patch_queue / Git remote / training）；每 6h 加 GitHub 侦察' },
+  { name: '角色守护',           role: '自动修复',    duty: '每 15min role_guardian.py --fix 补知识库入口、刷新快照' },
+]
+const agentTeamSchedule = [
+  { every: '每 1 轮（60s）',   task: '经理刷新 team_live_status.md / json' },
+  { every: '每 5 轮（5min）',  task: '巡警 patrol.py 只读巡检' },
+  { every: '每 10 轮（10min）',task: '清理师 --clean 安全清理 + backend_probe.py 后端探测' },
+  { every: '每 15 轮（15min）',task: 'role_guardian.py --fix 自动修复' },
+  { every: '每 30 轮（30min）',task: '清理师 --organize --apply + --doc-sync + --push 双端；frontend_probe.py + qa_probe.py 前端/QA 回归' },
+  { every: '每 60 轮（60min）',task: '语音/安全/发布/文档/AI训练/记忆训练/优化师全量巡检' },
+  { every: '每 360 轮（6h）',  task: 'optimizer_probe.py --scout GitHub 项目侦察' },
+  { every: '每 720 轮（12h）', task: 'query_trains / query_flights / memory_test_safe.py 火车/机票/记忆端到端检查' },
+]
 
 const pains = [
   { icon: '⌨️', title: '记录成本高', desc: '打开 App、选日期、填表单，临时想法常常来不及记录。' },
@@ -363,12 +436,13 @@ const features = [
     title: '每日时事热点：先检索来源，再整理可核对摘要',
     desc: '设置页可手动获取新闻，也可在开启后按两个时间点自动播报，并在限定时段内补播。后端先调用智谱联网搜索，再要求模型只依据搜索素材摘要、保留来源链接；无法映射回素材的条目会被丢弃。该功能默认关闭，需要网络、智谱搜索与 LLM 配置，可能产生接口费用；AI 摘要仍应打开来源核对，退出应用后不运行。',
   },
-  {
-    index: 'J',
-    title: `AgentTeam：${agentTeam.roles} 角色 × ${agentTeam.skills} Skill 实时协作开发与运维`,
-    desc: `围绕本作品建立 ${agentTeam.roles} 个角色（经理、清理师、巡警、后端、前端、QA、语音、安全、发布、文档、AI 训练、记忆训练、优化师、角色守护）与 ${agentTeam.skills} 个专属 Skill 的协作体系。team_daemon.py 每 ${agentTeam.intervalSec} 秒一轮后台巡检：5 分钟巡警、10 分钟安全清理与后端探测、30 分钟目录整理与前端/QA 回归、60 分钟语音/安全/发布/文档/训练巡检、6 小时 GitHub 侦察、12 小时出行/记忆端到端检查；异常写入角色收件箱派单，改进先进 patch_queue 待声行软件重启后生效。后台巡检只读，不杀进程、不改数据库，清理师仅清安全白名单缓存。文档与 AgentTeam 事实由 doc-sync 自动同步（最近同步 ${agentTeam.updatedAt}）。`,
-  },
 ]
+
+// AgentTeam 角色分工与调度（独立区块，模板里单独渲染，不放在 features 卡片里）
+const agentTeamOverview = {
+  title: `AgentTeam：${agentTeam.roles} 角色 × ${agentTeam.skills} Skill 实时协作开发与运维`,
+  desc: `围绕本作品建立 ${agentTeam.roles} 个角色与 ${agentTeam.skills} 个专属 Skill 的协作体系，不靠人工逐项触发。team_daemon.py 每 ${agentTeam.intervalSec}s 一轮后台巡检，异常自动写入 role_inbox 派单，改进先进 patch_queue 待声行重启后生效。后台巡检只读，不杀进程、不改数据库，清理师仅清安全白名单缓存。角色/Skill 事实由 doc_sync 自动同步（最近同步 ${agentTeam.updatedAt}，守护第 ${agentTeam.round} 轮）。`,
+}
 
 // 常用快捷键：只列代码里真实实现、且标注生效条件的条目（新增快捷键时同步更新此处）
 const activeHotkey = ref('')   // 本机实际注册成功的组合（可能因占用从 Ctrl+Alt+H 回退）
@@ -962,8 +1036,14 @@ onMounted(() => {
 }
 .shortcut-table tr:last-child td { border-bottom: none; }
 .sc-key {
-  width: 38%;
+  width: 28%;
   /* 长语音指令允许换行，避免把说明列挤没 */
+}
+.sc-role {
+  width: 16%;
+  color: #1d3c78;
+  font-weight: 600;
+  white-space: nowrap;
 }
 .sc-key kbd {
   display: inline-block;
