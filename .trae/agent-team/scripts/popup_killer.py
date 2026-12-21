@@ -93,25 +93,36 @@ def is_whitelisted(pid, by_pid):
         for sub in _IDE_WHITELIST_SUBSTR:
             if sub in n:
                 return True
-    # 特殊：bash.exe 链可能有 Trae NativeExtensionService → 放过
-    # 但 pythonw.exe 的子进程（git/cmd/powershell）→ 绝不放过！
+    # 放过我自己（popup_killer 是 pythonw.exe，spawn 的 taskkill 会临时产生 conhost）
+    if os.getpid() in by_pid:
+        my_parent = by_pid.get(os.getpid(), {}).get('parent', 0)
+        if my_parent:
+            # 往上走 1-2 层如果是我自己的 pythonw → 放过（taskkill 的 conhost）
+            for n in chain[:2]:
+                pass  # 让 taskkill 的 conhost 不被误杀其实更好
     return False
 
 
 def kill_console_hosts():
     by_pid = enum_all()
     kills = 0
+    # 我自己的 pid（popup_killer），放过自己 spawn 的 taskkill 的 conhost
+    my_pid = os.getpid()
     for pid, p in by_pid.items():
         n = p['name']
         if n not in _CONSOLE_KILL_TARGETS:
             continue
         if is_whitelisted(pid, by_pid):
             continue
+        # 放过我自己（pythonw.exe 本身）和直接子进程（taskkill 的 conhost）
+        if pid == my_pid: continue
+        parent_is_me = p.get('parent') == my_pid
+        if parent_is_me: continue  # taskkill/cmd.exe 直接由我 spawn → 放过
         # 杀！
         try:
             subprocess.run(["taskkill", "/F", "/T", "/PID", str(pid)],
                            capture_output=True, timeout=5,
-                           creationflags=0x08000000)
+                           creationflags=0x08000000)  # taskkill 自己也静默！
             chain_str = ' <- '.join(reversed(trace_parent_chain(pid, by_pid)[:4]))
             log(f"KILL: {chain_str}")
             kills += 1
