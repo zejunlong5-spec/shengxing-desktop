@@ -33,7 +33,7 @@
 | 共享知识库 | `team_knowledge_base.md` 统一事实与铁律；`role_inbox/` 异常派单，`team_events.jsonl` 事件流 |
 | 安全边界 | 后台巡检只读、不杀进程；改进先入 `patch_queue`，声行软件重启后生效；清理师只清白名单缓存 |
 | 双端同步 | 每 30min 自动 `git add -A → commit → push` 到 GitHub 与 Gitee |
-| 文档同步 | 每 30min 自动把角色/Skill 数、守护轮次同步到本 README 与作品介绍页（最近同步 2026-12-21 12:23，守护第 4 轮） |
+| 文档同步 | 每 30min 自动把角色/Skill 数、守护轮次同步到本 README 与作品介绍页（最近同步 2026-12-21 12:26，守护第 4 轮） |
 
 ### 15 角色分工明细
 
