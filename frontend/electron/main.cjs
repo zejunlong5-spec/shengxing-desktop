@@ -145,6 +145,11 @@ const isDev = !app.isPackaged || !!process.env.ELECTRON_DEV
 // ── 后端位置（可被环境变量覆盖）──────────────────────────────────────
 // 主进程位于 frontend/electron/，项目根 = 上两级；不硬编码盘符，项目整体搬迁后自动适配
 const PROJECT_ROOT = path.join(__dirname, '..', '..')
+
+// ── Phase 6 fix: 顶层预加载 .env（resolveBackendDir/Port 在模块顶层立即执行，
+//    而 applyUserBackendEnv 要到 app.whenReady() 之后才调，所以 .env 必须提前读）──
+try { loadUserBackendEnv(process.env, path.join(app.getPath('userData'), '.env')) } catch (_) {}
+
 const BACKEND_DIR = resolveBackendDir({
   packaged: app.isPackaged,
   resourcesPath: process.resourcesPath,
