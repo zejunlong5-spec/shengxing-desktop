@@ -13,7 +13,7 @@
         <span>🗣️ 多通道语音识别 · 智谱在线 + 本地模型降级</span>
         <span>📸 右键桌宠一键截屏 / 录屏 · 自动存入图片与视频文件夹</span>
         <span>♿ 语音辅助 · 减少看屏与手动操作</span>
-        <span>🧑‍🤝‍🧑 AgentTeam 协作 · 14 角色 × 25 Skill 实时守护</span>
+        <span>🧑‍🤝‍🧑 AgentTeam 协作 · {{ agentTeam.roles }} 角色 × {{ agentTeam.skills }} Skill 实时守护</span>
       </div>
       <div class="hero-tags">
         <el-tag effect="dark" type="primary">{{ p.category }}</el-tag>
@@ -285,6 +285,10 @@ const loading = ref(false)
 const stats = ref({ events: {}, voice: {}, system: {} })
 const statsVisible = ref(false)
 
+// AGENT_TEAM:BEGIN（由 cleaner.py --doc-sync 自动维护，勿手改）
+const agentTeam = { roles: 14, skills: 25, intervalSec: 60, round: 229, updatedAt: '2026-12-21 08:14' }
+// AGENT_TEAM:END
+
 const pains = [
   { icon: '⌨️', title: '记录成本高', desc: '打开 App、选日期、填表单，临时想法常常来不及记录。' },
   { icon: '🔀', title: '一件事要在多个 App 里拼', desc: '查票、看天气、排日程、找路，每个环节换一个 App，全靠自己串联收尾。' },
@@ -310,7 +314,7 @@ const archLayers = [
   { name: '语义层', items: ['LLM 意图解析', '规则引擎兜底', '模糊事件匹配', '出行领域编排'] },
   { name: '业务服务层', items: ['FastAPI', '日程 CRUD', '冲突检测', 'SSE 主动提醒', '12306 / 机票与机场查询 / 天气 / 高德', '受来源约束的新闻摘要'] },
   { name: '数据层', items: ['SQLite（WAL）', '本地优先双写同步', '运行指标埋点'] },
-  { name: '工程协作层', items: ['AgentTeam 14 角色 × 25 Skill', 'team_daemon.py 每 60s 巡检', '共享知识库 team_knowledge_base', 'role_inbox 派单 / patch_queue 待应用', 'GitHub + Gitee 双端自动推送'] },
+  { name: '工程协作层', items: [`AgentTeam ${agentTeam.roles} 角色 × ${agentTeam.skills} Skill`, `team_daemon.py 每 ${agentTeam.intervalSec}s 巡检`, '共享知识库 team_knowledge_base', 'role_inbox 派单 / patch_queue 待应用', 'GitHub + Gitee 双端自动推送'] },
 ]
 
 const features = [
@@ -361,8 +365,8 @@ const features = [
   },
   {
     index: 'J',
-    title: 'AgentTeam：14 角色 × 25 Skill 实时协作开发与运维',
-    desc: '围绕本作品建立 14 个角色（经理、清理师、巡警、后端、前端、QA、语音、安全、发布、文档、AI 训练、记忆训练、优化师、角色守护）与 25 个专属 Skill 的协作体系。team_daemon.py 每 60 秒一轮后台巡检：5 分钟巡警、10 分钟安全清理与后端探测、30 分钟目录整理与前端/QA 回归、60 分钟语音/安全/发布/文档/训练巡检、6 小时 GitHub 侦察、12 小时出行/记忆端到端检查；异常写入角色收件箱派单，改进先进 patch_queue 待声行软件重启后生效。后台巡检只读，不杀进程、不改数据库，清理师仅清安全白名单缓存。',
+    title: `AgentTeam：${agentTeam.roles} 角色 × ${agentTeam.skills} Skill 实时协作开发与运维`,
+    desc: `围绕本作品建立 ${agentTeam.roles} 个角色（经理、清理师、巡警、后端、前端、QA、语音、安全、发布、文档、AI 训练、记忆训练、优化师、角色守护）与 ${agentTeam.skills} 个专属 Skill 的协作体系。team_daemon.py 每 ${agentTeam.intervalSec} 秒一轮后台巡检：5 分钟巡警、10 分钟安全清理与后端探测、30 分钟目录整理与前端/QA 回归、60 分钟语音/安全/发布/文档/训练巡检、6 小时 GitHub 侦察、12 小时出行/记忆端到端检查；异常写入角色收件箱派单，改进先进 patch_queue 待声行软件重启后生效。后台巡检只读，不杀进程、不改数据库，清理师仅清安全白名单缓存。文档与 AgentTeam 事实由 doc-sync 自动同步（最近同步 ${agentTeam.updatedAt}）。`,
   },
 ]
 
