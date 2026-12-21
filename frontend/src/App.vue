@@ -560,13 +560,6 @@ onMounted(async () => {
   document.body.classList.toggle('mode-care', !!settings.isCare)
   document.addEventListener('keydown', onGlobalKeydown)
 
-  // 启动时若已开启「我在哪」（安心模式默认开），等后端 ready 再播——
-  // 避免后端冷启动期间 fallback 到浏览器 SAPI（机器人声）。
-  if (settings.contextVoice) {
-    await waitForBackend()   // 15s 超时，不阻塞后续流程
-    requestContextVoice({ refreshHome: view.value === 'calendar' })
-  }
-
   // 注册「本地日历为空、后端仍有备份」的恢复询问（必须在 syncDatabase 之前）
   store.registerRestoreConfirm(async (count) => {
     try {
@@ -581,14 +574,22 @@ onMounted(async () => {
     }
   })
 
-  // 先从后端同步数据库到本地 IndexedDB
-  const result = await store.syncDatabase()
-  syncStatus.value = result.success ? 'ready' : 'error'
+  // 日历先本地秒渲染（数字+事件+农历节日全不等后端）
+  store.fetchDayEvents(store.selectedDate)
+  store.fetchMonthEvents()
+  store.fetchEnrichment()   // ← 加这行！先读 localStorage 缓存秒出，后台再刷新
 
-  // 如果后端无数据或同步失败，仍尝试加载本地已有数据
-  if (!result.success && result.count === 0) {
-    store.fetchDayEvents(store.selectedDate)
-    store.fetchMonthEvents()
+  // 后台等后端起来再同步 IndexedDB
+  store.syncDatabase().then(result => {
+    syncStatus.value = result.success ? 'ready' : 'error'
+  }).catch(() => {})
+
+  // 启动时若已开启「我在哪」（安心模式默认开），等后端 ready 再播——
+  // 避免后端冷启动期间 fallback 到浏览器 SAPI（机器人声）。
+  if (settings.contextVoice) {
+    waitForBackend().then(() => {
+      requestContextVoice({ refreshHome: view.value === 'calendar' })
+    })
   }
 
   // [Day3] 首次进入申请系统通知权限（被拒也没关系，降级为应用内通知）

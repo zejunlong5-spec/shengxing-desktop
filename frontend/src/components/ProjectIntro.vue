@@ -10,10 +10,11 @@
         <span>🎙️ 唤醒模型离线运行 · 效果受麦克风与环境影响</span>
         <span>🗓️ 语音管日程 · 新增、修改、删除先确认再保存</span>
         <span>🚆 查车票、航班与天气 · 结果以第三方服务为准</span>
-        <span>🗣️ 多通道语音识别 · 智谱在线 + 本地模型降级</span>
+        <span>🧠 语义记忆 · 自动提取偏好 · 向量 + 关键词双路召回</span>
+        <span>🗣️ 流式语音识别 · FunASR 实时转写 · 多引擎降级</span>
+        <span>💻 电脑控制 · 打开应用 / 音量媒体 / UIAutomation 精准点击</span>
         <span>📸 右键桌宠一键截屏 / 录屏 · 自动存入图片与视频文件夹</span>
         <span>♿ 语音辅助 · 减少看屏与手动操作</span>
-        <span>🧑‍🤝‍🧑 AgentTeam 协作 · {{ agentTeam.roles }} 角色 × {{ agentTeam.skills }} Skill 实时守护</span>
       </div>
       <div class="hero-tags">
         <el-tag effect="dark" type="primary">{{ p.category }}</el-tag>
@@ -88,10 +89,15 @@
       </div>
     </section>
 
-    <!-- ── 03b AgentTeam 角色分工与调度（工程协作层） ─────────── -->
+    <!-- ── 03b AgentTeam 协作运维（让声行能自己维护自己） ─────── -->
     <section class="intro-block">
       <h3><span>🧑‍🤝‍🧑</span>{{ agentTeamOverview.title }}</h3>
       <p class="block-text">{{ agentTeamOverview.desc }}</p>
+      <p class="block-note">
+        AgentTeam 是声行的<strong>工程保障层</strong>而非面向用户的功能：让桌面应用在用户不感知的情况下保持后端健康、无弹窗打扰、版本同步和回归通过。
+        所有守护进程均为 pythonw.exe 无窗口启动，弹窗治理有路径白名单覆盖声行自身进程；角色 Skill 与知识库真实存放在仓库
+        <code>agent-team/</code> 目录，随代码版本管理、随安装包分发。
+      </p>
 
       <div class="shortcut-group">
         <h4>{{ agentTeamRoles.length }} 角色分工（由 team_daemon.py 每 60s 一轮调度，只读巡检不杀进程不改数据库；每个角色的 Skill 与知识库真实存放在仓库 <code>agent-team/skills/&lt;角色&gt;/SKILL.md</code> 与 <code>agent-team/knowledge-base/</code>）</h4>
@@ -467,9 +473,9 @@ const features = [
   },
 ]
 
-// AgentTeam 角色分工与调度（独立区块，模板里单独渲染，不放在 features 卡片里）
+// AgentTeam 角色分工与调度（工程保障层，模板里单独渲染）
 const agentTeamOverview = {
-  title: `AgentTeam：${agentTeam.roles} 角色 × ${agentTeam.skills} Skill 实时协作开发与运维`,
+  title: `AgentTeam 协作运维：${agentTeam.roles} 角色 × ${agentTeam.skills} Skill 保障声行稳定运行`,
   desc: `围绕本作品建立 ${agentTeam.roles} 个角色与 ${agentTeam.skills} 个专属 Skill 的协作体系，不靠人工逐项触发。team_daemon.py 每 ${agentTeam.intervalSec}s 一轮后台巡检，异常自动写入 role_inbox 派单，改进先进 patch_queue 待声行重启后生效。后台巡检只读，不杀进程、不改数据库，清理师仅清安全白名单缓存。角色/Skill 事实由 doc_sync 自动同步（最近同步 ${agentTeam.updatedAt}，守护第 ${agentTeam.round} 轮）。`,
 }
 

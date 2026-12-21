@@ -274,19 +274,32 @@ export const useCalendarStore = defineStore('calendar', {
       }
     },
 
-    /** 获取当月日历富化数据（农历、节气、节假日），带缓存。后端离线则跳过。 */
+    /** 获取当月日历富化数据（农历、节气、节假日）。
+     *  策略：先读 localStorage 缓存（0ms 秒出），同时后台请求后端刷新。 */
     async fetchEnrichment() {
-      const backend = useBackend()
-      if (!backend.online.value) { this.enrichment = {}; return }
       const key = `${this.viewYear}-${this.viewMonth}`
-      if (this.enrichmentKey === key) return // 已缓存
+      if (this.enrichmentKey === key && Object.keys(this.enrichment).length) return // 已缓存
+
+      // ① 先读 localStorage 缓存（秒显示）
+      try {
+        const cached = localStorage.getItem(`enrichment:${key}`)
+        if (cached) {
+          this.enrichment = JSON.parse(cached)
+          this.enrichmentKey = key
+        }
+      } catch { /* 隐私模式忽略 */ }
+
+      // ② 后台请求后端刷新（并行，不阻塞）
+      const backend = useBackend()
+      if (!backend.online.value) return
       try {
         const res = await getCalendarEnrichment(this.viewYear, this.viewMonth)
-        this.enrichment = res.data || {}
+        const data = res.data || {}
+        this.enrichment = data
         this.enrichmentKey = key
+        try { localStorage.setItem(`enrichment:${key}`, JSON.stringify(data)) } catch {}
       } catch (err) {
         console.error('[store] 获取富化数据失败：', err)
-        this.enrichment = {}
       }
     },
 

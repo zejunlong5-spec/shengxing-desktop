@@ -4,7 +4,7 @@
 const { app, BrowserWindow, shell, ipcMain, session, screen, Tray, Menu, nativeImage, globalShortcut, desktopCapturer, clipboard, crashReporter } = require('electron')
 const path = require('path')
 const fs = require('fs')
-const { spawn, exec } = require('child_process')
+const { spawn, exec, execFileSync } = require('child_process')
 const http = require('http')
 const { toClipboardText, extractHttpUrl } = require('./clipboardText.cjs')
 const { registerComputerControlIpc } = require('./computerIpc.cjs')
@@ -546,7 +546,9 @@ async function canReuseExistingBackend() {
 function killPidTree(pid) {
   return new Promise((resolve) => {
     if (!pid) return resolve()
-    exec(`taskkill /PID ${pid} /T /F`, () => resolve())
+    // exec() 在 Windows 会拉 cmd.exe 弹黑窗 → 改用 execFile 直接跑 taskkill.exe
+    const { execFile } = require('child_process')
+    execFile('taskkill', ['/PID', String(pid), '/T', '/F'], { windowsHide: true }, () => resolve())
   })
 }
 
@@ -752,7 +754,9 @@ function killBackend() {
     const pid = backendProc.pid
     try { backendProc.kill() } catch (e) {}
     if (pid) {
-      exec(`taskkill /PID ${pid} /T /F`, () => {})
+      // exec() 拉 cmd.exe 弹黑窗 → 改用 execFile
+      const { execFile } = require('child_process')
+      execFile('taskkill', ['/PID', String(pid), '/T', '/F'], { windowsHide: true }, () => {})
     }
     backendProc = null
   }
@@ -1956,11 +1960,11 @@ function tryClearZombieLock() {
     if (parentPid && isProcessAlive(parentPid)) {
       let hasWindow = false
       try {
-        const { execSync } = require('child_process')
-        // PowerShell: 查 PID 是否有 MainWindowTitle（空=僵尸）
-        const psOut = execSync(
-          `powershell -NoProfile -Command "try { \$p = Get-Process -Id ${parentPid} -ErrorAction Stop; if (\$p.MainWindowTitle -and \$p.MainWindowTitle.Length -gt 0) { 'HAS_WINDOW' } else { 'NO_WINDOW' } } catch { 'GONE' }"`,
-          { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], timeout: 3000 }
+        // 用 execFileSync 直接跑 powershell.exe，不走 shell → 不弹黑窗
+        const psOut = execFileSync(
+          'powershell', ['-NoProfile', '-WindowStyle', 'Hidden', '-Command',
+            `try { $p = Get-Process -Id ${parentPid} -ErrorAction Stop; if ($p.MainWindowTitle -and $p.MainWindowTitle.Length -gt 0) { 'HAS_WINDOW' } else { 'NO_WINDOW' } } catch { 'GONE' }`],
+          { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], timeout: 3000, windowsHide: true }
         ).trim()
         hasWindow = psOut.includes('HAS_WINDOW')
       } catch (_) { /* ignore ps 异常，按有窗口处理保守点 */ hasWindow = true }
@@ -1975,21 +1979,21 @@ function tryClearZombieLock() {
     diag(`单实例锁疑似僵尸锁（parentPid=${parentPid} 已死或无记录），尝试自愈`)
     // 1) 清残留声行.exe 进程 + 后端 python（主进程崩溃后 lockfile 句柄可能被后端继承）
     try {
-      const { execSync } = require('child_process')
-      // 1a) 杀残留声行.exe
-      const out = execSync('tasklist /FO CSV /V 2>nul', { encoding: 'utf8' })
+      // 1a) 杀残留声行.exe — 直接跑 tasklist.exe，不走 shell
+      const out = execFileSync('tasklist', ['/FO', 'CSV', '/V'], { encoding: 'utf8', windowsHide: true })
       for (const line of out.split(/\r?\n/)) {
         const m = line.match(/^"(.+?)","(\d+)"/)
         if (!m) continue
         const img = m[1].toLowerCase(), pid = parseInt(m[2], 10)
         if ((img.includes('声行') || img.includes('shengxing')) && pid !== process.pid) {
           diag(`强杀残留声行进程 pid=${pid} image=${m[1]}`)
-          try { execSync(`taskkill /PID ${pid} /F`, { stdio: 'ignore' }) } catch (_) {}
+          try { execFileSync('taskkill', ['/PID', String(pid), '/F'], { windowsHide: true }) } catch (_) {}
         }
       }
       // 1b) 杀 calendar_backend 后端 python（用 wmic 拿 ExecutablePath 精确匹配，不碰 LLaMA-Factory）
       try {
-        const wmic = execSync('wmic process where "name=\'python.exe\'" get ProcessId,ExecutablePath /FORMAT:CSV 2>nul', { encoding: 'utf8' })
+        const wmic = execFileSync('wmic', ['process', 'where', "name='python.exe'", 'get', 'ProcessId,ExecutablePath', '/FORMAT:CSV'],
+          { encoding: 'utf8', windowsHide: true })
         for (const line of wmic.split(/\r?\n/)) {
           const m = line.match(/^"?(\d+)"?,"(.+?)"?$/)
           if (!m) continue
@@ -1997,7 +2001,7 @@ function tryClearZombieLock() {
           const ep = (m[2] || '').toLowerCase()
           if (ep.includes('calendar_backend') || (ep.includes('shengxing') && ep.includes('python'))) {
             diag(`强杀残留后端 python pid=${pid} path=${m[2]}`)
-            try { execSync(`taskkill /PID ${pid} /F`, { stdio: 'ignore' }) } catch (_) {}
+            try { execFileSync('taskkill', ['/PID', String(pid), '/F'], { windowsHide: true }) } catch (_) {}
           }
         }
       } catch (_) {}
@@ -2005,7 +2009,8 @@ function tryClearZombieLock() {
     // 2) 等互斥量/句柄释放，再删 lockfile
     for (let i = 0; i < 5; i++) {
       try { fs.unlinkSync(path.join(app.getPath('userData'), 'lockfile')); break } catch (_) {}
-      require('child_process').execSync('ping 127.0.0.1 -n 2 >nul', { stdio: 'ignore' })
+      // 用 sleep 替代 ping 127.0.0.1 — 不走 shell，不弹黑窗
+      const start = Date.now(); while (Date.now() - start < 2000) { /* 阻塞 2s */ }
     }
     return true
   } catch (e) {

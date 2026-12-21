@@ -7,7 +7,7 @@
 // 只使用 Node 内置模块，不 require('electron')。
 
 const fs = require('fs')
-const { spawn, exec } = require('child_process')
+const { spawn, exec, execFile } = require('child_process')
 const net = require('net')
 
 function arg(name) {
@@ -181,7 +181,7 @@ async function doRestart() {
   if (backendPid && (backendAlive || portBusy)) {
     // backend pid 还活着但端口没响应，或端口被孤儿进程占着 → 清理
     log(`清理残留后端进程树 pid=${backendPid}`)
-    try { exec(`taskkill /PID ${backendPid} /T /F`, () => {}) } catch (e) {}
+    try { execFile('taskkill', ['/PID', String(backendPid), '/T', '/F'], { windowsHide: true }, () => {}) } catch (e) {}
   } else {
     log(`后端进程已死（pid=${backendPid}），无需清理`)
   }
