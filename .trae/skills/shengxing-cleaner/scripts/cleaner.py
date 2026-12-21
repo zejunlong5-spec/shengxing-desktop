@@ -485,10 +485,33 @@ def organize(apply=False):
 
 # ───────────────── git 推送 ─────────────────
 
+# 让 Git 彻底哑巴的环境变量集合：不许弹任何 GUI / Console 子进程
+# 背景：git.exe (PE=CONSOLE) 内部可能 spawn:
+#   - ssh.exe (CONSOLE)  ← 没 key 时弹黑窗口问密码
+#   - bash.exe 跑 hook   ← 必弹 conhost
+#   - Git Credential Manager ← 弹 GUI 对话框要 token
+#   - less.exe pager     ← 占着 conhost
+_SILENT_ENV = os.environ.copy()
+_SILENT_ENV.update({
+    "GIT_TERMINAL_PROMPT": "0",        # 不许交互式终端提示（token 过期直接 fail）
+    "GIT_PAGER": "cat",                # 不用 less 分页器
+    "PAGER": "cat",
+    "GIT_EDITOR": "true",              # 不用 vim/nano 等编辑器
+    "EDITOR": "true",
+    "GIT_SSH_COMMAND": "ssh -o BatchMode=yes -o ConnectTimeout=10",  # ssh 不许问密码
+    "GCM_INTERACTIVE": "never",        # Git Credential Manager 不许弹 GUI
+    "SSH_ASKPASS_REQUIRE": "never",    # ssh 不许问密码
+    "BASH_ENV": "",                    # 防止 bash 读 .bashrc 跑 hook
+})
+
 def _silent_run(args, timeout=30, **kw):
-    """Windows 上 subprocess.run 的安全封装：git.exe / bash.exe 都是 CONSOLE 子系统
-    必须加 CREATE_NO_WINDOW 否则必弹黑色命令行窗口！"""
+    """Windows 上 subprocess.run 的安全封装
+    - creationflags=CREATE_NO_WINDOW → git.exe 自己不弹 conhost
+    - env=_SILENT_ENV → git.exe 内部也不许 spawn 任何交互式子进程
+    """
     cf = 0x08000000 if sys.platform == "win32" else 0
+    if "env" not in kw:
+        kw["env"] = _SILENT_ENV
     return subprocess.run(args, timeout=timeout,
                           creationflags=cf, **kw)
 

@@ -4,6 +4,8 @@ import os, re, sys, subprocess, datetime, json
 
 REPO = r"D:\timeplay\TimePlay"
 OUT = os.path.expandvars(r"%APPDATA%\声行\security_report.md")
+_ENV = os.environ.copy()
+_ENV.update({"GIT_TERMINAL_PROMPT": "0", "GIT_PAGER": "cat", "GCM_INTERACTIVE": "never"})
 
 # 常见密钥特征
 PATTERNS = [
@@ -22,7 +24,8 @@ def git(args):
     try:
         return subprocess.run(["git", "-C", REPO] + args, capture_output=True,
                               text=True, timeout=15,
-                              creationflags=0x08000000 if sys.platform == "win32" else 0).stdout.strip()
+                              creationflags=0x08000000 if sys.platform == "win32" else 0,
+                              env=_ENV).stdout.strip()
     except Exception as e:
         return f"ERR: {e}"
 
