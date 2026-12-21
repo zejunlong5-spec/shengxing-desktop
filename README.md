@@ -17,7 +17,9 @@
 | 🤖 **Agent 工具链** | LLM 三供应商可切换（智谱/DeepSeek/通义千问），16 个工具 |
 | 🧭 **剪贴板入口** | 复制文字自动唤起，无需手动打开 |
 | 🛡️ **规则兜底** | 参数确认 + 写回前二次确认，防止 LLM 幻觉误操作 |
-| 🧑‍🤝‍🧑 **AgentTeam 协作** | 14 个角色 × 25 个 Skill + 每 60 秒一轮后台守护，自动巡检/清理/整理/双端推送 |
+| 🧑‍🤝‍🧑 **AgentTeam 协作** | 18 个角色 × 31 个 Skill + 每 60 秒一轮后台守护，自动巡检/清理/整理/双端推送 |
+| 🧠 **语义记忆** | 智谱 embedding + sqlite-vec 向量召回，与 FTS5 融合，依赖缺失自动降级 |
+| 🎙️ **流式语音** | WebSocket 流式 ASR（FunASR 两层引擎，失败回退批处理） |
 
 <!-- AGENT_TEAM:BEGIN（由 cleaner.py --doc-sync 自动维护，勿手改） -->
 ## AgentTeam 协作开发体系
@@ -73,6 +75,29 @@
 
 AgentTeam 编排文件位于工作区 `.trae/agent-team/`（`COORDINATOR.md` / `roles/` / `scripts/`），各角色专属 Skill 在 `.trae/skills/`。
 <!-- AGENT_TEAM:END -->
+
+### 角色 Skill 与知识库（仓库内真实文件）
+
+除了 `.trae/agent-team/` 的调度脚本与运行配置，本仓库还维护一份可评审、随代码分发的团队工作区 `agent-team/`：
+
+- `agent-team/README.md`：目录总览 + 18 个角色的分工大表（职责 / Skill 文件 / 脚本入口 / 产出物）
+- `agent-team/skills/<角色>/SKILL.md`：每个角色一份可执行 Skill（职责、流程、命令、红线）
+- `agent-team/knowledge-base/`：架构与关键路径、近期改动、踩坑记录（症状→根因→修法→验证）、测试与发布手册、能力边界
+
+### 近期主要改动（2026-12）
+
+| 方向 | 改动要点 |
+|------|---------|
+| 语义记忆 | `agent/embedding.py`（智谱 embedding-3）+ `user_memory_vec` 表 + sqlite-vec 融合召回，缺失时降级 |
+| 流式语音 | `routes/voice.py` 新增 `/api/voice/ws-stream`；`funasr_streaming.py` 两层引擎；`useRecorder.js` 状态机重写 |
+| 工作流 | 录制/回放独立 SQLite；向量语义检索；Agent 工具 `search_workflow` / `run_workflow` |
+| 手语与训练（测试中） | `sign_hands.py` GestureRecognizer 优先 + 启发式兜底；序列缓冲与采集/训练脚本 |
+| 桌宠 | 事件→状态触发 `petTrigger.js`，带持续时间自动回落；新增表情贴图 |
+| 稳定性 | 修复读屏润色字段读取、Windows 端口 TIME_WAIT、`.env` 加载路径、后端重启复用 |
+| 弹窗治理 | 后台进程无窗口启动；`popup_killer.py` 按完整路径放行声行自身 python |
+| 团队沉淀 | 18 角色 Skill 与 5 篇知识库落地 `agent-team/` |
+
+> 细节与踩坑记录见 `agent-team/knowledge-base/`。
 
 ## 技术栈
 
@@ -176,9 +201,11 @@ AMAP_WEB_KEY=xxx
 
 ## 设计边界（诚实声明）
 
-声行是**场景化试点**，不是完整无障碍读屏器：
+声行是**场景化试点**，不是完整无障碍读屏器，主要面向**老年人、视障人士，以及希望更省事地完成日常事务的人**：
 
 - ❌ 不替代 Windows 讲述人 / VoiceOver
+- ❌ 手语识别仅支持有限静态手势，仍在测试与数据积累阶段，**不能替代中国手语翻译，也尚未为聋哑人解决沟通问题**
+- ❌ 桌宠表情联动可用，但"识别用户表情"仍属实验；生产链路没有本地微调模型
 - ❌ 不声称已落地社区或获得政策背书
 - ❌ 不做视障/老年目标用户的对照实验（voice_metrics 614 条以开发者日常使用为主）
 - ❌ 不直接购票支付（只做查询和页面入口）

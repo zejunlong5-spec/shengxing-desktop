@@ -120,7 +120,7 @@ function waitPortFree(deadline, cb) {
   })
 }
 
-function doRestart() {
+async function doRestart() {
   // 1) 正常退出标记：主进程 before-quit 时写入
   try {
     if (stopFile && fs.existsSync(stopFile)) {
@@ -141,17 +141,21 @@ function doRestart() {
   recent.push(now)
   writeHistory(recent)
 
-  // 3) 清理主进程崩溃后残留的后端 python（否则它占着 8000，新实例起不来）
+  // 3) 如果 backend 独立存活（detached 了），8000 端口已被占 → 跳过清理，让新主进程复用
+  //    只有当端口空闲或 backend pid 已死才清理（残留的孤儿进程）。
   const backendPid = state.backendPid
-  if (backendPid && alive(backendPid)) {
-    log(`清理残留后端进程树 pid=${backendPid}`)
-    try { exec(`taskkill /PID ${backendPid} /T /F`, () => {}) } catch (e) {}
-  }
-
-  // 4) 等端口释放后重启应用
-  waitPortFree(Date.now() + 10000, () => {
+  const backendAlive = backendPid && alive(backendPid)
+  const portBusy = await new Promise((res) => {
+    const sock = new net.Socket()
+    sock.setTimeout(500)
+    sock.once('connect', () => { try { sock.destroy() } catch (_) {}; res(true) })
+    sock.once('timeout', () => { try { sock.destroy() } catch (_) {}; res(false) })
+    sock.once('error', () => { try { sock.destroy() } catch (_) {}; res(false) })
+    try { sock.connect(BACKEND_PORT, '127.0.0.1') } catch (_) { res(false) }
+  })
+  // 内部函数：spawn 新主进程
+  const spawnNewMain = () => {
     try {
-      // 关键：不能继承 ELECTRON_RUN_AS_NODE，否则新"应用"会以纯 Node 模式运行
       const env = { ...process.env }
       delete env.ELECTRON_RUN_AS_NODE
       delete env.ELECTRON_NO_ATTACH_CONSOLE
@@ -167,7 +171,23 @@ function doRestart() {
       log('重启应用失败: ' + e)
     }
     setTimeout(() => process.exit(0), 1500)
-  })
+  }
+  if (backendAlive && portBusy) {
+    // backend 独立存活 → 新主进程会走 canReuseExistingBackend() 直接复用，不等端口
+    log(`后端独立存活 pid=${backendPid} 端口${BACKEND_PORT}已占 → 跳过清理，立即重启主进程`)
+    spawnNewMain()
+    return
+  }
+  if (backendPid && (backendAlive || portBusy)) {
+    // backend pid 还活着但端口没响应，或端口被孤儿进程占着 → 清理
+    log(`清理残留后端进程树 pid=${backendPid}`)
+    try { exec(`taskkill /PID ${backendPid} /T /F`, () => {}) } catch (e) {}
+  } else {
+    log(`后端进程已死（pid=${backendPid}），无需清理`)
+  }
+
+  // 4) 等端口释放后重启应用
+  waitPortFree(Date.now() + 10000, spawnNewMain)
 }
 
 process.on('uncaughtException', (e) => log('uncaughtException: ' + (e && e.stack ? e.stack : e)))

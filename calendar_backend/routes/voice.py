@@ -11,12 +11,13 @@
 """
 
 import asyncio
+import json
 import re
 import time
 from datetime import datetime
 from typing import Optional
 
-from fastapi import APIRouter, UploadFile, File, HTTPException, Query
+from fastapi import APIRouter, UploadFile, File, HTTPException, Query, WebSocket, WebSocketDisconnect
 from fastapi.responses import Response
 from pydantic import BaseModel, Field
 from loguru import logger
@@ -1145,3 +1146,161 @@ def voice_list():
         for k, v in VOICES.items()
     ]
     return _ok(voice_list)
+
+
+# ════════════════════════════════════════════════════════════════════
+#  WebSocket 流式 ASR（init → bytes × N → finish）
+# ════════════════════════════════════════════════════════════════════
+
+async def _ws_send_json(ws: WebSocket, payload: dict) -> None:
+    """统一的 JSON 帧发送（捕获发送异常，避免状态机崩）。"""
+    try:
+        await ws.send_text(json.dumps(payload, ensure_ascii=False))
+    except Exception as e:
+        logger.warning(f"ws-send 失败: {e}")
+        raise
+
+
+async def _ws_recv_frame(ws: WebSocket):
+    """统一的帧接收 + 分流：返回 (kind, value)。
+    kind in {"json", "bytes", "closed", "error"}
+    """
+    try:
+        frame = await ws.receive()
+    except WebSocketDisconnect:
+        return ("closed", None)
+    except Exception as e:
+        logger.warning(f"ws-recv 异常: {e}")
+        return ("error", str(e))
+
+    # FastAPI / starlette 的 ws.receive() 返回 dict：
+    #   {"type": "websocket_text"|"websocket_bytes"|"websocket_close"|...}
+    ftype = frame.get("type", "")
+    if ftype == "websocket_disconnect":
+        return ("closed", None)
+    if ftype == "websocket_close":
+        return ("closed", None)
+    if ftype == "websocket_bytes":
+        return ("bytes", frame.get("bytes") or b"")
+    if ftype == "websocket_text":
+        try:
+            return ("json", json.loads(frame.get("text") or "{}"))
+        except json.JSONDecodeError:
+            logger.warning("ws-recv: 文本帧不是合法 JSON，跳过")
+            return ("json", {})
+    # fallback：尝试 text/bytes 字段
+    if "bytes" in frame:
+        return ("bytes", frame["bytes"])
+    if "text" in frame:
+        try:
+            return ("json", json.loads(frame["text"]))
+        except Exception:
+            return ("json", {})
+    return ("error", f"unknown frame type: {ftype}")
+
+
+@router.websocket("/ws-stream")
+async def voice_ws_stream(websocket: WebSocket):
+    """WebSocket 流式 ASR。支持 init / bytes / finish 三帧协议。
+
+    协议（与前端 useRecorder.js 约定）：
+      客户端 → {"type":"init"}
+      后端  → {"type":"ready","backend":"torch_stream|exe_slide"}
+      客户端 → 二进制音频块（16kHz / 16bit / 单声道 PCM）
+      后端  → {"type":"partial","text":"...","is_final":false}
+      客户端 → {"type":"finish"}
+      后端  → {"type":"final","text":"...","duration_ms":N}
+      后端  → 关闭
+      （任一步后端可发）{"type":"error","msg":"..."}
+    """
+    await websocket.accept()
+    session = None
+    try:
+        # ── 1. init 握手 ────────────────────────────────────────────
+        kind, value = await _ws_recv_frame(websocket)
+        if kind == "closed":
+            return
+        if kind == "error":
+            await _ws_send_json(websocket, {"type": "error", "msg": f"recv error: {value}"})
+            return
+        if kind != "json" or (value or {}).get("type") != "init":
+            await _ws_send_json(websocket, {"type": "error", "msg": "expected {type:init}"})
+            return
+
+        # ── 2. 建识别会话（层 1 → 层 2 自动回退）──────────────────────
+        try:
+            from funasr_streaming import new_session
+            session = new_session(prefer_torch=True)
+        except Exception as e:
+            logger.error(f"ws-stream 会话创建失败: {e}")
+            await _ws_send_json(websocket, {"type": "error", "msg": f"ASR init failed: {e}"})
+            return
+
+        await _ws_send_json(websocket, {
+            "type": "ready",
+            "backend": getattr(session, "backend", "unknown"),
+        })
+
+        # ── 3. 主循环：吃二进制 PCM 块 + finish 控制帧 ───────────────
+        started_ns = time.time_ns()
+        audio_frames = 0
+        audio_bytes_total = 0
+
+        while True:
+            kind, value = await _ws_recv_frame(websocket)
+            if kind == "closed":
+                return   # 客户端断了，直接退出（session 在 finally 清理）
+            if kind == "error":
+                await _ws_send_json(websocket, {"type": "error", "msg": f"recv error: {value}"})
+                return
+
+            if kind == "bytes":
+                if not value:
+                    continue
+                audio_frames += 1
+                audio_bytes_total += len(value)
+
+                # 把推理放到 to_thread 里跑，避免阻塞 event loop
+                results = await asyncio.to_thread(session.push, value)
+                for r in results:
+                    await _ws_send_json(websocket, r)
+
+            elif kind == "json":
+                msg = value or {}
+                mtype = msg.get("type")
+                if mtype == "finish":
+                    duration_ms = max(1, (time.time_ns() - started_ns) // 1_000_000)
+                    results = await asyncio.to_thread(session.flush)
+                    for r in results:
+                        # flush 返回的 final 补 duration_ms
+                        if r.get("type") == "final" and "duration_ms" not in r:
+                            r = {**r, "duration_ms": duration_ms}
+                        await _ws_send_json(websocket, r)
+                    logger.info(
+                        f"ws-stream done: backend={getattr(session, 'backend', '?')} "
+                        f"frames={audio_frames} bytes={audio_bytes_total} duration_ms={duration_ms}"
+                    )
+                    return
+                if mtype == "ping":
+                    # 可选心跳：保持 websocket 不断（与推理解耦）
+                    await _ws_send_json(websocket, {"type": "pong"})
+                    continue
+                # 未知 JSON type → 忽略，不终止
+                logger.debug(f"ws-stream 忽略未知 JSON type={mtype}")
+
+            # 其它 kind 也忽略
+
+    except WebSocketDisconnect:
+        logger.debug("ws-stream 客户端断开")
+    except Exception as e:
+        logger.exception(f"ws-stream 异常: {e}")
+        try:
+            await _ws_send_json(websocket, {"type": "error", "msg": str(e)[:200]})
+        except Exception:
+            pass
+    finally:
+        if session is not None:
+            try:
+                session.close()
+            except Exception:
+                pass

@@ -5,62 +5,60 @@
         <h1 class="app-title" :title="projectInfo.name"><img :src="logoImg" alt="" class="app-title-logo" /><span class="app-title-text">{{ projectInfo.name }}</span></h1>
         <div class="app-subtitle">{{ projectInfo.competition }} · {{ projectInfo.category }}</div>
       </div>
-      <div class="header-actions">
-        <!-- 作品介绍 / 答辩页切换（日程独立页和对话页用专门的返回首页按钮） -->
+
+      <!-- 主导航：作品介绍 + 行程/助手（展开） -->
+      <div class="header-nav">
         <el-button
           v-if="view !== 'chat' && view !== 'careAgenda'"
           :type="view === 'intro' ? 'primary' : 'default'"
           :plain="view === 'intro'"
           @click="toggleView"
-          style="margin-right: 8px"
         >
           {{ view === 'intro' ? '返回首页' : '作品介绍' }}
         </el-button>
+
         <template v-if="view === 'calendar' && !settings.minimalHome">
-          <!-- [Day4] 行程安排按钮：忙碌或分析中禁用 -->
           <el-button
             type="primary" plain
             :disabled="store.isBusy || store.agendaLoading"
             :loading="store.agendaLoading"
             @click="store.openAgenda"
-            style="margin-right: 8px"
           >
-            行程安排
+            <el-icon><Calendar /></el-icon> 行程安排
           </el-button>
           <el-button
             type="success" plain
             @click="openAgent"
-            style="margin-right: 8px"
           >
-            智能助手
+            <el-icon><ChatDotRound /></el-icon> 智能助手
           </el-button>
           <VoiceButton />
           <span class="wake-status" :title="'唤醒词：' + WAKE_WORD">{{ wakeLabel }}</span>
         </template>
-        <!-- 智能助手 / 安心模式日程独立页：返回首页 -->
+
         <el-button
           v-if="view === 'chat' || view === 'careAgenda'"
-          type="primary"
-          class="care-back-btn"
+          type="primary" plain
           @click="goHome"
         >
-          ← 返回首页
+          <el-icon><Back /></el-icon> 返回首页
         </el-button>
-        <el-button class="settings-btn" @click="workflowOpen = true" title="工作流录制与回放">
-          🎬 工作流
-        </el-button>
-        <el-button class="settings-btn" @click="signOpen = true" title="手语识别（MediaPipe Hands）">
-          🤟 手语
-        </el-button>
-        <el-button class="settings-btn" @click="faceOpen = true" title="表情识别（MediaPipe Face Landmarker）">
-          😊 表情
-        </el-button>
-        <el-button class="settings-btn" @click="memoryOpen = true" title="记忆向量搜索">
-          🧠 记忆
-        </el-button>
-        <el-button class="settings-btn" @click="settingsOpen = true" title="显示与无障碍设置">
-          ⚙️ 设置
-        </el-button>
+
+        <!-- Phase 功能：收成一个下拉 -->
+        <el-dropdown trigger="click">
+          <el-button plain>
+            <el-icon><Grid /></el-icon>功能中心<el-icon class="el-icon--right"><ArrowDown /></el-icon>
+          </el-button>
+          <template #dropdown>
+            <el-dropdown-menu>
+              <el-dropdown-item @click="workflowOpen = true"><el-icon><VideoPlay /></el-icon>工作流录制</el-dropdown-item>
+              <el-dropdown-item @click="signOpen = true"><el-icon><MagicStick /></el-icon>手语识别</el-dropdown-item>
+              <el-dropdown-item @click="faceOpen = true"><el-icon><Brush /></el-icon>表情识别</el-dropdown-item>
+              <el-dropdown-item @click="memoryOpen = true"><el-icon><CollectionTag /></el-icon>记忆向量</el-dropdown-item>
+              <el-dropdown-item divided @click="settingsOpen = true"><el-icon><Setting /></el-icon>显示与设置</el-dropdown-item>
+            </el-dropdown-menu>
+          </template>
+        </el-dropdown>
       </div>
     </header>
 
@@ -173,37 +171,49 @@
     <SettingsPanel v-model="settingsOpen" />
     <WorkflowPanel v-model="workflowOpen" />   <!-- Phase 4: 工作流面板 -->
 
-    <!-- Phase 6: 手语识别面板 -->
+    <!-- Phase 6: 手语识别面板（悬浮窗：无遮罩、可拖动） -->
     <el-dialog
       v-model="signOpen"
       title="🤟 手语识别 · MediaPipe Hands"
       width="min(1000px, 96vw)"
       top="4vh"
+      :modal="false"
       :close-on-click-modal="false"
+      :show-close="true"
+      append-to-body
       destroy-on-close
+      custom-class="floating-dialog"
     >
       <SignPanel @close="signOpen = false" />
     </el-dialog>
 
-    <!-- Phase 7: 表情识别面板 -->
+    <!-- Phase 7: 表情识别面板（悬浮窗） -->
     <el-dialog
       v-model="faceOpen"
       title="😊 表情识别 · MediaPipe Face Landmarker"
       width="min(1000px, 96vw)"
       top="4vh"
+      :modal="false"
       :close-on-click-modal="false"
+      :show-close="true"
+      append-to-body
       destroy-on-close
+      custom-class="floating-dialog"
     >
       <FacePanel @close="faceOpen = false" />
     </el-dialog>
 
-    <!-- Phase 7: 记忆面板 -->
+    <!-- Phase 7: 记忆面板（悬浮窗） -->
     <el-dialog
       v-model="memoryOpen"
       title="🧠 记忆 · 向量语义搜索"
       width="min(600px, 92vw)"
       top="8vh"
+      :modal="false"
+      :show-close="true"
+      append-to-body
       destroy-on-close
+      custom-class="floating-dialog"
     >
       <MemoryPanel />
     </el-dialog>
@@ -220,6 +230,10 @@
 import { computed, onMounted, onBeforeUnmount, ref, watch } from 'vue'
 import dayjs from 'dayjs'
 import { ElMessage, ElMessageBox } from 'element-plus'
+import {
+  Calendar, ChatDotRound, Setting, VideoPlay, MagicStick, Brush, CollectionTag, ArrowDown,
+  Grid, Reading, Back
+} from '@element-plus/icons-vue'
 import { useCalendarStore } from '@/stores/calendar'
 import { useConversationsStore } from '@/stores/conversations'
 import { useSettingsStore } from '@/stores/settings'
@@ -660,15 +674,7 @@ body {
   min-width: 0;
   margin-right: 18px;
 }
-.header-actions {
-  display: flex;
-  flex: 0 0 auto;
-  flex-wrap: wrap;
-  justify-content: flex-end;
-  align-items: center;
-  gap: 6px 0;
-  max-width: 48%;
-}
+.header-actions { display: none; }  /* 已被 header-nav + header-tools 替代 */
 .wake-status {
   margin-left: 10px;
   font-size: 12px;
@@ -835,14 +841,62 @@ body {
   max-width: 100vw;
 }
 
-/* 设置入口按钮 */
-.settings-btn { margin-left: 8px; }
+/* 悬浮窗（无遮罩的 el-dialog）*/
+.floating-dialog {
+  box-shadow: 0 20px 60px rgba(0, 0, 0, 0.18) !important;
+  border-radius: 12px !important;
+  overflow: hidden;
+}
+.floating-dialog .el-dialog__header {
+  cursor: move;
+  user-select: none;
+  background: #fafbfc;
+  border-bottom: 1px solid #ebeef5;
+  padding: 12px 16px;
+}
+.floating-dialog .el-dialog__header:hover {
+  background: #f3f4f6;
+}
+
+/* 设置入口按钮已移入工具箱下拉 */
+
+/* Header 新布局 */
+.header-nav {
+  flex: 0 0 auto;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin-left: 16px;
+}
+.header-tools {
+  flex: 0 0 auto;
+  margin-left: auto;
+}
+.tools-trigger {
+  width: 36px !important;
+  height: 36px !important;
+  padding: 0 !important;
+  font-size: 18px !important;
+  line-height: 1 !important;
+}
+.header-care-tools {
+  display: flex;
+  gap: 6px;
+  flex-wrap: wrap;
+  margin-left: auto;
+}
 
 /* ── 安心模式：全局放大字号 ─────────────────────────────── */
 body.mode-care { font-size: 18px; }
 body.mode-care .app-title { font-size: 21px; line-height: 1.4; }
 body.mode-care .app-header { align-items: flex-start; }
-body.mode-care .header-actions { max-width: 43%; }
+body.mode-care .header-care-tools .el-button {
+  font-size: 15px !important;
+  min-height: 44px;
+  padding: 8px 14px;
+  font-weight: 600;
+}
+/* removed */
 body.mode-care .app-subtitle { font-size: 13px; }
 
 /* ── 安心模式：极简主页（两大入口） ─────────────────────── */
@@ -1048,12 +1102,6 @@ body.mode-care .app-subtitle { font-size: 13px; }
 .ca-empty-icon { font-size: 66px; }
 .ca-empty-sub { font-size: 21px; font-weight: 400; color: #8795a8; }
 
-body.mode-care .care-back-btn {
-  font-size: 21px;
-  min-height: 48px;
-  padding: 10px 20px;
-  font-weight: 700;
-}
 body.mode-care .settings-btn { font-size: 19px; min-height: 46px; }
 body.mode-care .app-footer { font-size: 13px; }
 /* 安心模式对话页：头部固定，主体占满剩余视口，不出现整页滚动。 */
@@ -1150,4 +1198,132 @@ body.mode-care .train-row { padding: 20px; margin-bottom: 14px; border-width: 2p
   .ca-event-actions { justify-content: stretch; padding: 0 18px 18px; }
   .ca-small-btn { flex: 1 1 100px; }
 }
+
+/* ════════════════════════════════════════════════════════════
+   温和增量优化（Element Plus 默认蓝基础上微调，不换色不搞渐变）
+   ════════════════════════════════════════════════════════════ */
+
+/* 背景更干净一点（#f5f7fa → #f7f8fa，几乎看不出差别但更高级）*/
+body { background: #f7f8fa; }
+
+/* 全局字体更顺滑 */
+* { -webkit-font-smoothing: antialiased; }
+
+/* 按钮统一圆角 + 温和 hover（不变形，只变颜色）*/
+.el-button {
+  border-radius: 6px !important;
+  font-weight: 500 !important;
+  transition: background-color .15s, border-color .15s, color .15s !important;
+}
+/* primary 按钮 hover 只变深一点 */
+.el-button--primary:hover { filter: brightness(.96); }
+/* plain 按钮 hover 浅底色 */
+.el-button--primary.is-plain:hover {
+  background: var(--el-color-primary-light-9) !important;
+}
+/* focus 不残留浅蓝背景 */
+.el-button:focus { background: inherit !important; }
+.el-button--primary:focus { background: var(--el-color-primary) !important; }
+.el-button--primary.is-plain:focus { background: #fff !important; }
+
+/* 卡片/面板：统一圆角 + 细边框 + 柔和阴影 */
+.el-card {
+  border-radius: 10px !important;
+  border: 1px solid #ebeef5 !important;
+  box-shadow: 0 1px 3px rgba(0,0,0,.04) !important;
+}
+
+/* el-dialog：更圆一点 + header 柔和 */
+.el-dialog {
+  border-radius: 12px !important;
+  overflow: hidden;
+}
+.el-dialog__header {
+  padding: 14px 20px 10px !important;
+  border-bottom: 1px solid #f0f2f5;
+  background: #fafbfc;
+}
+.el-dialog__title {
+  font-weight: 600 !important;
+  font-size: 15px !important;
+}
+
+/* el-input / el-select：focus 光晕更柔和 */
+.el-input__wrapper.is-focus,
+.el-select__wrapper.is-focused {
+  box-shadow: 0 0 0 1px var(--el-color-primary) inset,
+              0 0 0 3px rgba(64,158,255,.08) !important;
+}
+
+/* el-tag 统一圆角 */
+.el-tag { border-radius: 4px !important; }
+
+/* el-dropdown / el-popconfirm：细边框 */
+.el-popper {
+  border: 1px solid #ebeef5 !important;
+  box-shadow: 0 6px 20px rgba(0,0,0,.08) !important;
+  border-radius: 8px !important;
+}
+
+/* Header 区域：加一条底部细分割线，视觉更稳 */
+.app-header {
+  border-bottom: 1px solid #ebeef5;
+  padding-bottom: 14px;
+  margin-bottom: 16px;
+}
+
+/* 主体面板（calendar / events）：圆角 + 边框 + 阴影，跟 el-card 统一 */
+.calendar-section,
+.events-section {
+  border-radius: 10px;
+  border: 1px solid #ebeef5;
+  box-shadow: 0 1px 3px rgba(0,0,0,.04);
+}
+
+/* 悬浮窗对话框（Phase 功能：手语/表情/记忆）*/
+.floating-dialog {
+  box-shadow: 0 16px 48px rgba(0,0,0,.15) !important;
+}
+
+/* el-table：表头更柔和 */
+.el-table th.el-table__cell {
+  background: #fafbfc !important;
+  font-weight: 600 !important;
+  color: #606266 !important;
+}
+
+/* el-date-picker / el-picker：圆角统一 */
+.el-date-editor,
+.el-picker-panel {
+  border-radius: 8px !important;
+}
+
+/* 滚动条更细（Windows）*/
+::-webkit-scrollbar { width: 8px; height: 8px; }
+::-webkit-scrollbar-thumb {
+  background: #dcdfe6;
+  border-radius: 4px;
+}
+::-webkit-scrollbar-thumb:hover { background: #c0c4cc; }
+::-webkit-scrollbar-track { background: transparent; }
+
+/* 悬浮窗标题栏（SignPanel 等 Phase 面板）*/
+.floating-dialog .el-dialog__header {
+  cursor: move;
+  user-select: none;
+}
+
+/* tooltip：字体更清晰 */
+.el-tooltip__popper { font-size: 12px !important; }
+
+/* 空状态文字：更柔和 */
+.el-empty__description p { color: #909399 !important; }
+
+/* 按钮内图标：垂直居中 + 右边一点间距 */
+.el-button .el-icon {
+  vertical-align: middle;
+  margin-right: 3px;
+  font-size: 16px;
+}
+.el-button span { vertical-align: middle; }
 </style>

@@ -123,9 +123,13 @@ def _is_highlight(holiday: Optional[str]) -> bool:
     return holiday in _HIGHLIGHT_HOLIDAYS
 
 
+# ─── 内存缓存（同一月内秒返回） ─────────────────────────────────────
+_enrich_cache = {}   # {"2026-12": { date_str: {...}, ... }}
+
+
 def get_month_enrichment(year: int, month: int) -> Dict[str, dict]:
     """
-    获取指定月份每一天的富化数据。
+    获取指定月份每一天的富化数据（带内存缓存，同一月内微秒返回）。
 
     返回:
       {
@@ -139,6 +143,10 @@ def get_month_enrichment(year: int, month: int) -> Dict[str, dict]:
         ...
       }
     """
+    cache_key = f'{year}-{month}'
+    if cache_key in _enrich_cache:
+        return _enrich_cache[cache_key]
+
     result = {}
     # 计算该月天数
     if month == 12:
@@ -180,4 +188,5 @@ def get_month_enrichment(year: int, month: int) -> Dict[str, dict]:
             'weekend': weekend,
         }
 
+    _enrich_cache[cache_key] = result
     return result

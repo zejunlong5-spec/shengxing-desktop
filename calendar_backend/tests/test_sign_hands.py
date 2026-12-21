@@ -89,7 +89,7 @@ def test_classify_finger_math_demo():
     lm[1] = [0.34, 0.55]
     lm[2] = [0.31, 0.48]
     lm[3] = [0.28, 0.42]
-    lm[4] = [0.26, 0.38]
+    lm[4] = [0.26, 0.36]
 
     detect_result = {
         "available": True,
@@ -100,7 +100,7 @@ def test_classify_finger_math_demo():
     cls = sign_hands.classify_gesture(detect_result)
     assert len(cls) == 1
     assert cls[0]["label"] == "open_palm", cls
-    assert cls[0]["zh"] == "手掌展开", cls
+    assert cls[0]["zh"] == "🖐️ 手掌展开", cls
 
     # 改一下：把 index/middle 指尖 y 改成比 PIP 大（收缩）
     lm[8][1] = 0.05 + 0.02 + 0.01  # index tip.y > pip.y（收缩）

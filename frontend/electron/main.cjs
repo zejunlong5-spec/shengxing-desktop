@@ -94,6 +94,11 @@ app.disableHardwareAcceleration()
 // 拖垮主进程（比进程外崩渲染更糟），也回退。仅保留 disable-gpu 绕开 D3D 设备；
 // 渲染进程崩溃由下面的 attachCrashRecovery 自动 reload 兜底。
 app.commandLine.appendSwitch('disable-gpu')
+// 音频/视频崩溃连锁带崩整个进程树：AudioService → VideoCapture → render → GPU → Network
+// 让音频进程内运行（虽主进程崩代价高，但比进程外连锁崩全集群好）
+app.commandLine.appendSwitch('disable-features', 'AudioServiceOutOfProcess,MediaServiceSeparation')
+// --no-sandbox：某些音频驱动（ToDesk Virtual Audio / Senary Audio）在沙箱内创建进程时会崩
+app.commandLine.appendSwitch('no-sandbox')
 // 崩溃自动恢复：TDR/音频服务崩溃导致渲染进程 exitCode -1 时，窗口会白屏但主进程仍在，
 // 自动 reload 让页面复活（带冷却防崩溃-重载死循环）。主进程若也被 TDR 拖垮则由外部重启兜底。
 const _reloadCooldown = {}
@@ -404,15 +409,19 @@ function buildBackendEnv() {
   if (ffmpegDir) env.PATH = ffmpegDir + ';' + (env.PATH || '')
   env.PYTHONIOENCODING = 'utf-8'
   env.PYTHONUTF8 = '1'
-  // 注入开发 venv site-packages（RapidOCR/onnxruntime 等）
-  // fastapi/starlette/pydantic 已对齐版本，避免路由参数冲突
-  const devSitePkgs = 'D:/timeplay/TimePlay/calendar_backend/.venv/Lib/site-packages'
-  try {
-    if (fs.existsSync(devSitePkgs)) {
-      const existing = env.PYTHONPATH || ''
-      env.PYTHONPATH = devSitePkgs + (existing ? ';' + existing : '')
-    }
-  } catch (e) { /* ignore */ }
+  // 所有 Python 依赖已通过 pip 装进生产 python-runtime/site-packages
+  // （重装声行时 site-packages 会被覆盖，以下流程可快速恢复：
+  //   D:\timeplay\ShengXing\resources\calendar_backend\python-runtime\python.exe
+  //     -m pip install --break-system-packages -r dev-requirements.txt
+  //   先用 venv: python -m pip freeze > dev-requirements.txt 导出）
+  // PYTHONPATH 不再需要注入开发 venv site-packages
+  // const devSitePkgs = 'D:/timeplay/TimePlay/calendar_backend/.venv/Lib/site-packages'
+  // try {
+  //   if (fs.existsSync(devSitePkgs)) {
+  //     const existing = env.PYTHONPATH || ''
+  //     env.PYTHONPATH = devSitePkgs + (existing ? ';' + existing : '')
+  //   }
+  // } catch (e) { /* ignore */ }
   // 数据库默认持久化到 userData；显式 DB_PATH（进程环境或用户 .env）优先。
   // 只有默认 userData 库才执行首次迁移，绝不能覆盖外部测试/自定义库。
   try {
@@ -460,6 +469,31 @@ function isPortOpen(port) {
     })
     req.on('error', () => resolve(false))
     req.on('timeout', () => { req.destroy(); resolve(false) })
+  })
+}
+
+// ── 探测端口是否完全空闲（既不 LISTENING 也不 TIME_WAIT）──────────────
+// 比 isPortOpen 更准确：TIME_WAIT 状态下 connect 会立即返回 ECONNREFUSED → 视为 free。
+// LISTENING 状态下 connect 成功 → 视为 occupied。
+function portIsFree(port) {
+  const net = require('net')
+  return new Promise((resolve) => {
+    const sock = new net.Socket()
+    let done = false
+    const finish = (free) => {
+      if (done) return
+      done = true
+      try { sock.destroy() } catch (e) {}
+      resolve(free)
+    }
+    sock.setTimeout(800)
+    sock.once('connect', () => finish(false))   // LISTENING → 已被占
+    sock.once('timeout', () => finish(true))    // 超时 → 视为 free
+    sock.once('error', (err) => {
+      // ECONNREFUSED / EHOSTDOWN → TIME_WAIT / 无监听 → free
+      finish(true)
+    })
+    try { sock.connect(port, BACKEND_HOST) } catch (e) { finish(true) }
   })
 }
 
@@ -618,13 +652,24 @@ async function startBackendOnce(generation) {
     const health = await checkBackendHealth()
     logBackend(`清理连错库的残留后端 pid=${health && health.pid}\n`)
     await killPidTree(health && health.pid)
-    // 等待端口释放（最多 ~8s）
-    for (let i = 0; i < 16 && await isPortOpen(BACKEND_PORT); i++) {
+    // ── 关键修复：Windows TIME_WAIT 陷阱 ──────────────────────
+    // Windows 上杀进程后端口会进入 TIME_WAIT 状态 120s，uvicorn 此时 bind 会报 Errno 10048。
+    // 先等 3s 让操作系统开始回收，再用 portIsFree 探测（比 isPortOpen 更准 — TIME_WAIT 会返回 true）。
+    // 最多等 60s，等不到就强制 spawn（让 uvicorn 报 bind 失败，supervisor 下轮重启会再等）。
+    await new Promise((r) => setTimeout(r, 3000))
+    let waited = 0
+    for (let i = 0; i < 120; i++) {
+      const free = await portIsFree(BACKEND_PORT)
+      if (free) {
+        logBackend(`端口 ${BACKEND_PORT} 已释放（等待 ${waited}ms）\n`)
+        break
+      }
+      waited += 500
       await new Promise((r) => setTimeout(r, 500))
     }
-    if (await isPortOpen(BACKEND_PORT)) {
-      logBackend('残留后端端口仍未释放，放弃启动（避免误连空库）\n')
-      return false
+    if (await portIsFree(BACKEND_PORT) === false && await isPortOpen(BACKEND_PORT) === false) {
+      logBackend(`端口 ${BACKEND_PORT} 处于 TIME_WAIT 状态（等待 ${waited}ms），强制拉起 uvicorn…\n`)
+      // 不 return false — 让 spawn 继续；uvicorn 可能在 TIME_WAIT 下 bind 成功（取决于 Windows 版本）
     }
   }
   if (!fs.existsSync(path.join(BACKEND_DIR, 'main.py'))) {
@@ -643,11 +688,14 @@ async function startBackendOnce(generation) {
   const pyArgs = ['-m', 'uvicorn', 'main:app', '--host', BACKEND_HOST, '--port', String(BACKEND_PORT)]
   const args = [...launcher.args, ...pyArgs]
   logBackend(`启动后端 [${launcher.label}]：${launcher.cmd} ${args.join(' ')}\n`)
+  logBackend(`  cwd=${BACKEND_DIR}  main.py_exists=${fs.existsSync(path.join(BACKEND_DIR,'main.py'))}  sign_seq_exists=${fs.existsSync(path.join(BACKEND_DIR,'sign_sequence.py'))}\n`)
   backendProc = spawn(launcher.cmd, args, {
     cwd: BACKEND_DIR,
     env: buildBackendEnv(),
     windowsHide: true,
+    detached: true,         // backend 独立于 Electron 主进程：GPU crash/主进程崩时 backend 继续活
   })
+  backendProc.unref()        // 让 backend 不在 Node 事件循环里保持活跃；主进程崩后不受牵连
   backendProc.stdout.on('data', logBackend)
   backendProc.stderr.on('data', logBackend)
   writeWatchdogState()   // 把后端 pid 同步给 watchdog，主进程崩后好清理残留
@@ -777,6 +825,9 @@ function quitApp() {
   diag('quitApp: 退出应用，关闭主窗口与桌宠')
   try { if (petWindow && !petWindow.isDestroyed()) petWindow.close() } catch (e) {}
   try { if (mainWindow && !mainWindow.isDestroyed()) mainWindow.close() } catch (e) {}
+  // 注：用户显式退出时 killBackend() 是合理的（clean shutdown），
+  // 但 backend 由 backend_guard 守护的话会自动重拉。如果希望完全退出不重启 backend，
+  // 可以让 backend_guard 检测到 normal-stop.flag 时跳过 spawn。
   killBackend()
   app.quit()
 }
@@ -1534,7 +1585,13 @@ registerComputerControlIpc({ app, diag })
 // ── 桌宠状态转发：主窗口语音状态 → pet 切形象状态 ─────────────────
 ipcMain.on('pet:set-state', (_evt, state) => {
   petCurrentState = state  // 主进程也存一份，动态 clamp 用
-  if (petWindow && !petWindow.isDestroyed()) petWindow.webContents.send('pet:state', state)
+  diag('[DEBUG] pet:set-state received: ' + state + ' petWindow=' + !!petWindow)
+  if (petWindow && !petWindow.isDestroyed()) {
+    diag('[DEBUG] → forwarding to pet window')
+    petWindow.webContents.send('pet:state', state)
+  } else {
+    diag('[DEBUG] ⚠️ petWindow 不存在或已销毁！')
+  }
 })
 // 桌宠被点击 → 通知主窗口触发语音唤醒
 ipcMain.on('pet:clicked', () => {
@@ -2033,8 +2090,14 @@ if (!_gotLock) {
   })
 
   app.on('window-all-closed', () => {
-    killBackend()
+    // 不杀 backend：backend 由外部 backend_guard 守护（开机自启 + 独立巡检），
+    // Electron 只负责 UI，退出/崩溃时 backend 继续服务；下次 Electron 启动会复用。
+    // 但如果 backendProc 是 Electron 自己 spawn 的（还没 detached 或 guard 还没接管），
+    // 让 killBackend 内部先探测复用再决定是否杀。
     app.quit()
   })
-  app.on('before-quit', () => { markNormalStop(); killBackend() })
+  app.on('before-quit', () => {
+    markNormalStop()
+    // 同上：不 killBackend，交给外部守护
+  })
 }

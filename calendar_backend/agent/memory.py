@@ -53,7 +53,7 @@ def remember(category: str, key: str, value: str,
     if not key or not value:
         return False
     with get_db() as conn:
-        conn.execute(
+        cur = conn.execute(
             """
             INSERT INTO user_memory (user_id, category, key, value)
             VALUES (?, ?, ?, ?)
@@ -63,22 +63,62 @@ def remember(category: str, key: str, value: str,
             """,
             (user_id, category, key, value),
         )
+        memory_id = cur.lastrowid
+        if not memory_id:
+            # ON CONFLICT 触发 → 需要查现有 id
+            row = conn.execute(
+                "SELECT id FROM user_memory WHERE user_id=? AND category=? AND key=?",
+                (user_id, category, key),
+            ).fetchone()
+            memory_id = row[0] if row else None
+        # 异步存向量（embedding API 可能慢，不阻塞写入）
+        if memory_id:
+            _upsert_vec_async(memory_id, f"{key}={value}")
     return True
 
 
+def _upsert_vec_async(memory_id: int, text: str) -> None:
+    """后台线程调 embedding API，存向量。失败静默降级。"""
+    import threading
+    def _do():
+        try:
+            from agent.embedding import embed
+            blob = embed(text)
+            if not blob:
+                return
+            from db import get_db
+            with get_db() as conn:
+                conn.execute(
+                    """
+                    INSERT INTO user_memory_vec(memory_id, embedding) VALUES(?, ?)
+                    ON CONFLICT(memory_id) DO UPDATE SET embedding=excluded.embedding
+                    """,
+                    (memory_id, blob),
+                )
+        except Exception:  # noqa: BLE001
+            pass
+    threading.Thread(target=_do, daemon=True).start()
+
+
 def recall(category: Optional[str] = None, key: Optional[str] = None,
-           query: Optional[str] = None, user_id: str = DEFAULT_USER) -> List[Dict[str, Any]]:
+           query: Optional[str] = None, user_id: str = DEFAULT_USER,
+           limit: int = 10) -> List[Dict[str, Any]]:
     """查记忆。
     - 传 category/key：精确匹配
-    - 传 query：先走 FTS5 BM25 全文搜索（语义关键词），失败退回 LIKE
+    - 传 query：向量相似度优先（sqlite-vec），失败降级 FTS5 BM25
     - 都不传：返回全部
     """
-    # ── FTS5 BM25 语义搜索优先 ──
+    # ── 向量语义召回优先 ──
     if query and not category and not key:
-        results = _fts_search(query, user_id)
-        if results is not None:
+        results = _vec_search(query, user_id, limit=limit)
+        if results:
             return results
-        # FTS5 没命中任何记忆？退回 LIKE
+        # 向量没命中 → FTS5 兜底
+        results = _fts_search(query, user_id)
+        if results:
+            return results
+        # 都没命中 → LIKE 兜底
+        pass  # fall through 到下面的 LIKE 精确匹配
 
     sql = "SELECT category, key, value, updated_at FROM user_memory WHERE user_id = ?"
     params: List[Any] = [user_id]
@@ -96,6 +136,43 @@ def recall(category: Optional[str] = None, key: Optional[str] = None,
     with get_db() as conn:
         rows = conn.execute(sql, params).fetchall()
     return [dict(r) for r in rows]
+
+
+def _vec_search(query: str, user_id: str, limit: int = 10) -> Optional[List[Dict[str, Any]]]:
+    """sqlite-vec 向量相似度召回，L2 距离越小越相似。失败返回 None（调用方降级）。"""
+    try:
+        from agent.embedding import embed
+        from db import get_db
+        q_blob = embed(query, use_cache=False, timeout=5.0)
+        if not q_blob:
+            return None
+        with get_db() as conn:
+            # sqlite-vec 扩展每连接需 load
+            try:
+                import sqlite_vec  # type: ignore
+                conn.enable_load_extension(True)
+                sqlite_vec.load(conn)
+                conn.enable_load_extension(False)
+            except Exception:  # noqa: BLE001
+                return None
+            rows = conn.execute(
+                """
+                SELECT m.category, m.key, m.value, m.updated_at,
+                       vec_distance_cosine(v.embedding, ?) AS cosine_dist
+                FROM user_memory_vec v
+                JOIN user_memory m ON m.id = v.memory_id AND m.user_id = ?
+                ORDER BY cosine_dist ASC
+                LIMIT ?
+                """,
+                (q_blob, user_id, limit),
+            ).fetchall()
+        if rows:
+            logger = __import__("loguru", fromlist=["logger"]).logger
+            logger.debug(f"vec recall: query='{query[:20]}' → {len(rows)} 条")
+            return [dict(r) for r in rows]
+    except Exception:  # noqa: BLE001
+        pass
+    return None
 
 
 def _fts_search(query: str, user_id: str) -> Optional[List[Dict[str, Any]]]:

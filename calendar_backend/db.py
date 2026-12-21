@@ -81,6 +81,14 @@ CREATE UNIQUE INDEX IF NOT EXISTS idx_memory_uniq ON user_memory(user_id, catego
 CREATE VIRTUAL TABLE IF NOT EXISTS user_memory_fts
     USING fts5(key, value, category, content=user_memory, content_rowid=id);
 
+-- sqlite-vec 向量记忆：语义相似度召回（解决 FTS5 "窗户"→"靠窗" 做不到的问题）
+-- embedding-3 返回 1024 维 float32，存 BLOB（sqlite-vec 自动识别）
+CREATE TABLE IF NOT EXISTS user_memory_vec (
+    memory_id   INTEGER PRIMARY KEY,
+    embedding   BLOB,                        -- 1024*4=4096 bytes float32 LE
+    FOREIGN KEY (memory_id) REFERENCES user_memory(id) ON DELETE CASCADE
+);
+
 -- 智能助手会话历史持久化（跨重启不丢，桌宠/助手共用同一 session_id）
 CREATE TABLE IF NOT EXISTS chat_sessions (
     id              TEXT PRIMARY KEY,                         -- session_id（前端/后端生成）
@@ -111,6 +119,8 @@ def init_db():
         # 若放在 get_db() 里每连接都设，会反复抢写锁，高并发下可能阻塞。
         conn.execute("PRAGMA journal_mode=WAL")
         conn.executescript(_DDL)
+        # sqlite-vec：加载扩展（向量记忆用）
+        _try_load_vec(conn)
         # 兼容旧库：为已存在的 stations 表补 country 列（旧版本没有该字段）
         cols = {r["name"] for r in conn.execute("PRAGMA table_info(stations)").fetchall()}
         if cols and "country" not in cols:
@@ -120,7 +130,98 @@ def init_db():
         conn.execute(
             "CREATE INDEX IF NOT EXISTS idx_station_country ON stations(country, station_type)"
         )
+        # FTS5 触发器：同步 user_memory → user_memory_fts
+        _ensure_fts_triggers(conn)
+        # 迁移：已有记忆补向量（sqlite-vec 表可能刚建）
+        _maybe_migrate_vec(conn)
     logger.info(f"数据库初始化完成: {DB_PATH}")
+
+
+def _try_load_vec(conn: sqlite3.Connection) -> None:
+    """尝试加载 sqlite-vec 扩展，失败不影响主流程（缺依赖时向量召回自动降级）。"""
+    try:
+        import sqlite_vec  # type: ignore
+        conn.enable_load_extension(True)
+        sqlite_vec.load(conn)
+        conn.enable_load_extension(False)
+        # 验证 vec_distance_L2 可用（embedding-3 是 2048 维，2048*4=8192 bytes）
+        conn.execute("SELECT vec_distance_L2(?, ?)", (b"0" * 8192, b"0" * 8192))
+        logger.info("sqlite-vec 扩展加载成功")
+    except Exception as e:  # noqa: BLE001
+        logger.warning(f"sqlite-vec 不可用（向量记忆降级为 FTS5）: {e}")
+
+
+def _ensure_fts_triggers(conn: sqlite3.Connection) -> None:
+    """确保 FTS5 触发器存在（INSERT/UPDATE/DELETE user_memory 时同步到 fts 表）。"""
+    # 先查有没有
+    cur = conn.execute("SELECT name FROM sqlite_master WHERE name='trg_ai_fts_insert'")
+    if cur.fetchone():
+        return
+    # INSERT
+    conn.execute("""
+        CREATE TRIGGER trg_ai_fts_insert AFTER INSERT ON user_memory BEGIN
+            INSERT INTO user_memory_fts(rowid, key, value, category)
+            VALUES (new.id, new.key, new.value, new.category);
+        END
+    """)
+    # UPDATE
+    conn.execute("""
+        CREATE TRIGGER trg_ai_fts_delete AFTER DELETE ON user_memory BEGIN
+            INSERT INTO user_memory_fts(user_memory_fts, rowid, key, value, category)
+            VALUES('delete', old.id, old.key, old.value, old.category);
+        END
+    """)
+    conn.execute("""
+        CREATE TRIGGER trg_ai_fts_update AFTER UPDATE ON user_memory BEGIN
+            INSERT INTO user_memory_fts(user_memory_fts, rowid, key, value, category)
+            VALUES('delete', old.id, old.key, old.value, old.category);
+            INSERT INTO user_memory_fts(rowid, key, value, category)
+            VALUES (new.id, new.key, new.value, new.category);
+        END
+    """)
+    logger.info("FTS5 同步触发器已创建")
+
+
+def _maybe_migrate_vec(conn: sqlite3.Connection) -> None:
+    """已有记忆若没向量，后台异步补（不阻塞启动）。
+
+    已手动迁移过的场景可注释掉，避免启动时调 embedding API 阻塞。
+    """
+    import os
+    # 生产环境跳过自动迁移，手动迁移更可控
+    if os.getenv("DB_PATH", "").lower().find("shengying") >= 0:
+        return
+    try:
+        cur = conn.execute("""
+            SELECT m.id, m.key || '=' || m.value AS text
+            FROM user_memory m
+            LEFT JOIN user_memory_vec v ON v.memory_id = m.id
+            WHERE v.memory_id IS NULL
+        """)
+        missing = cur.fetchall()
+        if not missing:
+            return
+        def _do_migrate():
+            try:
+                from agent.embedding import embed_batch
+                logger.info(f"向量迁移: {len(missing)} 条记忆待补向量")
+                texts = [r["text"] for r in missing]
+                blobs = embed_batch(texts)
+                with get_db() as conn2:
+                    for row, blob in zip(missing, blobs):
+                        if blob:
+                            conn2.execute(
+                                "INSERT INTO user_memory_vec(memory_id, embedding) VALUES(?, ?)",
+                                (row["id"], blob),
+                            )
+                ok = sum(1 for b in blobs if b)
+                logger.info(f"向量迁移完成: {ok}/{len(missing)} 条补成功")
+            except Exception as e:  # noqa: BLE001
+                logger.warning(f"向量迁移失败: {e}")
+        import threading
+        threading.Thread(target=_do_migrate, daemon=True).start()
+    except Exception as e:  # noqa: BLE001
+        logger.debug(f"vec 迁移跳过: {e}")
 
 @contextmanager
 def get_db():

@@ -79,12 +79,6 @@ const STATE_ANIM = {
   goodbye: 'anim-wave',        // 道别：挥手
   hover: 'anim-hover',         // 悬停：上浮轻摇
   dragging: 'anim-drag',       // 拖动：被拎起
-  // Phase 7: 表情识别联动（新状态，不碰现有形象图片）
-  expr_smile: 'anim-smile',         // 微笑：轻微放大
-  expr_frown: 'anim-frown',         // 皱眉：轻微倾斜+缩小
-  expr_surprise: 'anim-surprise',   // 惊讶：快速放大+回弹
-  expr_blink: 'anim-blink',         // 眨眼：快速缩放
-  expr_mouth_open: 'anim-bounce',   // 张嘴：上下弹跳
 }
 
 let avatar, curImg, bubbleEl, menuEl
@@ -348,17 +342,6 @@ function injectStyles(){
       50%    { transform: translateY(-9px) scale(1.09) rotate(2deg); }
     }
     .pop{ animation: pop .32s cubic-bezier(.2,1.4,.4,1) !important; }
-    /* Phase 7: 表情识别联动 — 5 个新状态动画，只改 transform/scale/opacity，不换形象图片 */
-    @keyframes smileA    { 0%,100%{transform:scale(1)} 50%{transform:scale(1.08)} }
-    @keyframes frownA    { 0%,100%{transform:scale(1) rotate(0)} 50%{transform:scale(.95) rotate(-3deg)} }
-    @keyframes surpriseA { 0%,100%{transform:scale(1)} 30%{transform:scale(1.15)} 60%{transform:scale(.97)} }
-    @keyframes blinkA    { 0%,100%{transform:scale(1) scaleY(1)} 45%,55%{transform:scale(1) scaleY(.15)} 50%{transform:scale(1.1) scaleY(.12)} }
-    @keyframes bounceA   { 0%,100%{transform:translateY(0) scale(1)} 50%{transform:translateY(-6px) scale(1.03)} }
-    .anim-smile    { animation: smileA 2.0s ease-in-out infinite; }
-    .anim-frown    { animation: frownA 1.6s ease-in-out infinite; }
-    .anim-surprise { animation: surpriseA 0.6s ease-out; animation-fill-mode: both; }
-    .anim-blink    { animation: blinkA 3.5s ease-in-out infinite; }
-    .anim-bounce   { animation: bounceA 1.0s ease-in-out infinite; }
   `
   document.head.appendChild(s)
 }
@@ -496,6 +479,7 @@ function init(){
   })()
   setupTestHarness()   // 项3/项2 测试入口（控制台调用 + 环境变量自启自检，正常用户零影响）
 
+
   // 主动简报常驻调度：默认关闭；到点后若忙碌会在下个 30s 轮询重试，当天成功后去重。
   try { briefingScheduler.start() } catch (e) { log('briefing scheduler start failed', e) }
   try {
@@ -622,6 +606,18 @@ function resetImgStyle(){ if(curImg){ curImg.style.transform=''; curImg.style.an
 const MENU_ITEMS = [
   { label:'打开微信',        action:'open-wechat', state:'gesture' },
   { label:'打开QQ',          action:'open-qq', state:'gesture' },
+  { label:'打开浏览器',      action:'open-browser', state:'gesture' },
+  { label:'打开记事本',      action:'open-notepad', state:'gesture' },
+  { label:'打开计算器',      action:'open-calculator', state:'gesture' },
+  { label:'打开文件管理器',  action:'open-explorer', state:'gesture' },
+  { sep:true },
+  { label:'🔊 调大音量',     action:'vol-up', state:'gesture' },
+  { label:'🔉 调小音量',     action:'vol-down', state:'gesture' },
+  { label:'🔇 静音/取消静音',action:'vol-mute', state:'gesture' },
+  { sep:true },
+  { label:'▶️ 播放/暂停',    action:'media-play', state:'gesture' },
+  { label:'⏭️ 下一首',       action:'media-next', state:'gesture' },
+  { label:'⏮️ 上一首',       action:'media-prev', state:'gesture' },
   { sep:true },
   { label:'截取当前屏幕',    action:'screenshot', state:'thinking' },
   { label:'开始录屏',        action:'start-screen-record', state:'recording' },
@@ -689,8 +685,12 @@ function hideMenu(){
   reportHitRects()                            // 菜单消失 → 重报矩形
 }
 const MENU_APP_ACTIONS = Object.freeze({
-  'open-wechat': { appId: 'wechat', label: '微信' },
-  'open-qq': { appId: 'qq', label: 'QQ' },
+  'open-wechat':    { appId: 'wechat',    label: '微信' },
+  'open-qq':        { appId: 'qq',        label: 'QQ' },
+  'open-browser':   { appId: 'browser',    label: '浏览器' },
+  'open-notepad':   { appId: 'notepad',    label: '记事本' },
+  'open-calculator':{ appId: 'calculator', label: '计算器' },
+  'open-explorer':  { appId: 'explorer',  label: '文件管理器' },
 })
 async function openAppFromMenu(action){
   const target = MENU_APP_ACTIONS[action]
@@ -717,18 +717,73 @@ function onMenuAction(action, state){
   if(state) setState(state)
   if(action === 'open-main'){ window.electron?.petOpenMain?.(); return }
   if(action === 'hide-pet'){
-    // 先播一句"好的，我先躲起来了"再隐藏
     speakOut('好的，我先躲起来了。', false).catch(()=>{})
     setTimeout(()=>{ window.electron?.petHide?.() }, 800)
     return
   }
   if(action === 'quit'){ setTimeout(()=>{ window.electron?.petQuit?.() }, 350); return }
   if(voiceBusy){
-    // 不要静默丢弃菜单请求，也不能覆盖正在生成的回复；单击小伴仍可明确取消本轮。
     showBubble('上一条还在处理，点一下小伴可以停止。', 2200)
     return
   }
   if(MENU_APP_ACTIONS[action]){ openAppFromMenu(action); return }
+
+  // ── 音量 / 媒体控制（走 computerAction，完成后 speakOut 播报）──
+  const VOLUME_MAP = {
+    'vol-up':   { electron: 'volume_up',   label: '已调高音量' },
+    'vol-down': { electron: 'volume_down', label: '已调低音量' },
+    'vol-mute': { electron: 'volume_mute', label: '已切换静音' },
+  }
+  const MEDIA_MAP = {
+    'media-play': { electron: 'media_play_pause', label: '已切换播放或暂停' },
+    'media-next': { electron: 'media_next',       label: '已切换到下一首' },
+    'media-prev': { electron: 'media_previous',   label: '已切换到上一首' },
+  }
+
+  const volCmd = VOLUME_MAP[action]
+  if(volCmd){
+    setState('thinking')
+    showBubble(volCmd.label + '…', 1500)
+    window.electron?.computerAction?.({ action: volCmd.electron })
+      .then(async r => {
+        const reply = r?.ok ? (r?.message || volCmd.label) : (r?.error || volCmd.label + '失败')
+        showBubble(reply, 2000)
+        setState('speaking')
+        await speakOut(reply, false)
+        scheduleBubbleHide(null, 2000, 'idle')
+      })
+      .catch(async e => {
+        const reply = volCmd.label + '失败：' + (e?.message || e)
+        showBubble(reply, 2200)
+        setState('speaking')
+        await speakOut(reply, false)
+        scheduleBubbleHide(null, 2200, 'idle')
+      })
+    return
+  }
+
+  const mediaCmd = MEDIA_MAP[action]
+  if(mediaCmd){
+    setState('thinking')
+    showBubble(mediaCmd.label + '…', 1500)
+    window.electron?.computerAction?.({ action: mediaCmd.electron })
+      .then(async r => {
+        const reply = r?.ok ? (r?.message || mediaCmd.label) : (r?.error || mediaCmd.label + '失败')
+        showBubble(reply, 2000)
+        setState('speaking')
+        await speakOut(reply, false)
+        scheduleBubbleHide(null, 2000, 'idle')
+      })
+      .catch(async e => {
+        const reply = mediaCmd.label + '失败：' + (e?.message || e)
+        showBubble(reply, 2200)
+        setState('speaking')
+        await speakOut(reply, false)
+        scheduleBubbleHide(null, 2200, 'idle')
+      })
+    return
+  }
+
   // 截屏/录屏：走现成的 computerAction IPC，完成后 speakOut 播报
   if(action === 'screenshot'){
     setState('thinking')

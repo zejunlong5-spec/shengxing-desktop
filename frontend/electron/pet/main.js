@@ -50,12 +50,22 @@ try {
   window.electron?.settingsRequest?.()
 } catch (_) { /* 非 Electron 环境 */ }
 
-const IMGS = { idle, listening, speaking, confirm, gesture, puzzled,
-  recording, thinking, welcome, reminder, navigate, located, error, goodbye, hover, dragging }
+// 所有状态图片映射；Phase 7 表情状态复用 idle.png（不换素材，只走 CSS 动画）
+const IMGS = {
+  idle, listening, speaking, confirm, gesture, puzzled,
+  recording, thinking, welcome, reminder, navigate, located, error, goodbye, hover, dragging,
+  // Phase 7 NEW: 表情识别联动 — 复用 idle.png 作为底图（只用 CSS transform 动画）
+  expr_smile: idle, expr_frown: idle, expr_surprise: idle,
+  expr_blink: idle, expr_mouth_open: idle,
+}
 const VALID = new Set(Object.keys(IMGS))
-// 所有动画 class，切换状态时统一清理，避免残留
-const ALL_ANIM = ['anim-breathe','anim-talk','anim-sway','anim-tilt','anim-nod',
-  'anim-hover','anim-drag','anim-pulse','anim-think','anim-wave','anim-ring','anim-point','anim-droop']
+// 所有动画 class（切换状态时统一清理，避免残留）
+const ALL_ANIM = [
+  'anim-breathe','anim-talk','anim-sway','anim-tilt','anim-nod',
+  'anim-hover','anim-drag','anim-pulse','anim-think','anim-wave','anim-ring','anim-point','anim-droop',
+  // Phase 7 NEW 表情动画
+  'anim-smile','anim-frown','anim-surprise','anim-blink','anim-bounce',
+]
 
 // 打包(file://)直连本地后端；dev 走 vite 代理
 const API = String(import.meta.env.VITE_API_BASE || '').replace(/\/+$/, '')

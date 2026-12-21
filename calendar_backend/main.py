@@ -6,8 +6,24 @@ try:
 except Exception:
     pass
 
+# ── 关键修复：Windows TIME_WAIT 陷阱 ────────────────────────────────
+# 杀残留后端后端口会进入 TIME_WAIT 状态（Windows 默认 120s），
+# asyncio 默认的 SO_REUSEADDR 在 Windows 上行为不一致，显式设置。
+import socket
+_original_socket_init = socket.socket.__init__
+def _socket_init_with_reuse(self, family=-1, type=-1, proto=-1, fileno=None):
+    _original_socket_init(self, family, type, proto, fileno)
+    try:
+        self.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    except Exception:
+        pass
+socket.socket.__init__ = _socket_init_with_reuse
+
 from dotenv import load_dotenv
-load_dotenv()
+# 显式指定 .env 路径（Electron spawn pythonw 时 cwd 可能不是 calendar_backend）
+import os as _os
+_env_path = _os.path.join(_os.path.dirname(_os.path.abspath(__file__)), ".env")
+load_dotenv(_env_path)
 
 import os
 import asyncio
@@ -56,14 +72,23 @@ def _refresh_stations_safe():
 
 
 def _warmup_asr_safe():
-    """后台预加载 Whisper，避免用户第一句话承担数十秒的模型冷启动。"""
+    """后台预加载 ASR 模型，避免用户第一句话承担冷启动。"""
+    from config import ASR_BACKEND
     try:
-        from whisper_asr import _get_model
-        _get_model()
-        logger.info("ASR Whisper 预热完成")
+        if ASR_BACKEND == "funasr":
+            from funasr_asr import _check_available
+            if _check_available():
+                logger.info("ASR FunASR 预热完成（exe + 模型就绪）")
+            else:
+                logger.warning("ASR FunASR 预热：exe/模型缺失，将在首次识别时报错")
+        elif ASR_BACKEND == "whisper":
+            from whisper_asr import _get_model
+            _get_model()
+            logger.info("ASR Whisper 预热完成")
+        else:
+            logger.info(f"ASR {ASR_BACKEND} 无需预热（云端/轻量后端）")
     except Exception as e:
-        # 预热失败不能阻止后端启动；真正识别时仍会按原逻辑重试/降级。
-        logger.warning(f"ASR Whisper 预热失败（不影响服务启动）: {e}")
+        logger.warning(f"ASR {ASR_BACKEND} 预热失败（不影响服务启动）: {e}")
 
 
 @asynccontextmanager

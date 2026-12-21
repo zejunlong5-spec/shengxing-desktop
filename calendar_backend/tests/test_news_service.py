@@ -25,14 +25,14 @@ def make_payload():
     return {
         "search_result": [
             {
-                "title": "今日要闻一",
+                "title": "国产大飞机完成新航线试飞",
                 "link": "https://news.example.com/a?utm_source=test",
-                "content": "素材一的真实事实。",
+                "content": "记者从相关部门获悉，国产大飞机近日顺利完成新航线试飞任务，各项指标表现稳定，后续将按计划推进商业运营准备工作，为旅客提供更多出行选择。",
                 "media": "示例新闻网",
                 "publish_date": "2026-12-11 07:30",
             },
             {
-                "title": "今日要闻一",
+                "title": "国产大飞机完成新航线试飞",
                 "link": "https://news.example.com/a",
                 "content": "重复标题。",
                 "media": "重复来源",
@@ -56,7 +56,7 @@ def make_payload():
 def test_normalize_filters_deduplicates_and_preserves_sources():
     items = normalize_search_results(make_payload(), NOW)
     assert len(items) == 1
-    assert items[0]["title"] == "今日要闻一"
+    assert items[0]["title"] == "国产大飞机完成新航线试飞"
     assert items[0]["url"] == "https://news.example.com/a"
     assert items[0]["media"] == "示例新闻网"
     assert items[0]["published_at"] == "2026-12-11"
@@ -200,7 +200,7 @@ def test_search_request_uses_recent_day_and_never_logs_key(monkeypatch):
     items = news_service._search_web(NOW)
     assert len(items) == 1
     assert captured["url"].endswith("/web_search")
-    assert captured["timeout"] == 20
+    assert captured["timeout"] == 10
     assert captured["body"]["search_recency_filter"] == "oneDay"
     assert captured["body"]["search_intent"] is False
     assert len(captured["bodies"]) == 2

@@ -199,9 +199,12 @@ export const useCalendarStore = defineStore('calendar', {
           if (result.mode === 'needs-restore-confirm' && Array.isArray(result.remote)) {
             await this._askRestore(result)
           }
-          this.fetchDayEvents(this.selectedDate)
-          this.fetchMonthEvents()
-          this.fetchEnrichment()
+          // 三个并行请求（IndexedDB + enrichment HTTP 同时发，不让等完一个再一个）
+          await Promise.all([
+            this.fetchDayEvents(this.selectedDate),
+            this.fetchMonthEvents(),
+            this.fetchEnrichment(),
+          ])
         } else {
           this.syncError = result.error?.message || '同步失败'
         }

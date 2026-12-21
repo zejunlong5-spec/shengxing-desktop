@@ -1,5 +1,8 @@
 // 声行 preload：向渲染进程暴露受控的主进程能力
+// 🛠️ DEBUG 诊断日志 — 如果 DevTools Console 没看到这条，说明 preload 根本没加载
+console.error('🟦 [PRELOAD] 脚本开始执行')
 const { contextBridge, ipcRenderer } = require('electron')
+console.error('🟦 [PRELOAD] require 成功, contextBridge=' + !!contextBridge)
 
 contextBridge.exposeInMainWorld('electron', {
   /** 对话前按需恢复本地后端；状态只读，不接受命令或路径。 */

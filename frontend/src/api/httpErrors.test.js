@@ -41,7 +41,8 @@ describe('HTTP startup error feedback', () => {
   beforeEach(() => {
     vi.clearAllMocks()
     vi.useFakeTimers()
-    vi.setSystemTime(new Date('2026-12-15T12:00:00'))
+    // 越过启动期静默窗口（APP_STARTED_AT + 10s），否则 generic network failure 会被静默吞掉
+    vi.setSystemTime(new Date(Date.now() + 60_000))
   })
 
   it('dedupes simultaneous generic network failures', async () => {

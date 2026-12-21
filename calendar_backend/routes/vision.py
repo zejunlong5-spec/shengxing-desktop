@@ -164,8 +164,17 @@ async def _ocr_polish(ocr_text: str, original_prompt: str) -> str:
     )
     msgs = [{"role": "user", "content": polish_prompt}]
     result = await chat(msgs, temperature=0.1, max_tokens=200, tools=None)
-    # chat() 返回 LLMResponse 对象，.text 属性是纯文本
-    return getattr(result, "text", None) or str(result)
+    # chat() 返回 LLMResponse，正常回答在 .content；关掉 thinking 后推理模型也能正常返回
+    text = getattr(result, "content", "") or str(result)
+    if text.startswith("LLMResponse("):
+        # fallback：实在拿不到 content，尝试 raw.choices[0].message.reasoning_content
+        try:
+            raw = getattr(result, "raw", None)
+            if raw and raw.choices:
+                text = (raw.choices[0].message.reasoning_content or "").strip() or text
+        except Exception:
+            pass
+    return text.strip()
 
 
 class ReadScreenReq(BaseModel):

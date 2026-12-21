@@ -167,7 +167,9 @@ def test_all_city_routes_failed_is_not_zero_results(airport_rows, monkeypatch):
         raise RuntimeError("provider outage")
 
     monkeypatch.setattr(flights_routes.fliggy_client, "search_flights", fail_route)
-    resp = flights_routes.search_flights_route(from_code="成都", to_code="武汉", date="2026-12-19")
+    from datetime import date as _date, timedelta as _timedelta
+    future_date = (_date.today() + _timedelta(days=7)).isoformat()
+    resp = flights_routes.search_flights_route(from_code="成都", to_code="武汉", date=future_date)
     data = resp["data"]
     assert data["count"] == 0
     assert data["query_status"] == "query_failed"
@@ -175,7 +177,7 @@ def test_all_city_routes_failed_is_not_zero_results(airport_rows, monkeypatch):
 
     monkeypatch.setattr(flights_routes, "search_flights_route", lambda **kwargs: resp)
     agent_result = json.loads(_query_flights({
-        "from_city": "成都", "to_city": "武汉", "date": "2026-12-19",
+        "from_city": "成都", "to_city": "武汉", "date": future_date,
     }))
     assert agent_result["ok"] is False
     assert "未能确认" in agent_result["msg"]

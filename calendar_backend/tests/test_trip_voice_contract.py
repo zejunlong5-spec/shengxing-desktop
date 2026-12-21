@@ -45,7 +45,7 @@ def test_recognize_trip_returns_codes_and_airport_mode(monkeypatch):
     client = TestClient(app)
     response = client.post(
         "/api/voice/recognize-trip?mode=airport",
-        files={"file": ("trip.wav", io.BytesIO(b"fake-wav"), "audio/wav")},
+        files={"file": ("trip.wav", io.BytesIO(b"RIFF\x24\x00\x00\x00WAVEfmt " + b"\x00" * 32), "audio/wav")},
     )
 
     assert response.status_code == 200

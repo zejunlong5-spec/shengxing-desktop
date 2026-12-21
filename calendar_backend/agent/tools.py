@@ -1244,6 +1244,36 @@ _SCHEMAS: List[Dict] = [
             },
         },
     },
+    {
+        "type": "function",
+        "function": {
+            "name": "search_workflow",
+            "description": "从用户录制的工作流里语义搜索匹配项（向量相似度）。当用户说「打开微信」「打开浏览器」「我录过的那个流程」「帮我找 XXX 工作流」时调用，找到就可以让 run_workflow 直接执行。找不到返回空列表。",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "query": {"type": "string", "description": "自然语言描述，如「打开微信发消息」「浏览器搜索天气」"},
+                    "limit": {"type": "integer", "default": 3, "description": "返回 top N，默认 3"},
+                },
+                "required": ["query"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "run_workflow",
+            "description": "执行一个已录制的工作流（用户之前录过的操作序列，如打开微信、搜索天气、发消息等）。先调 search_workflow 拿到 workflow_id，再把 id 传这里执行。执行在本机上同步跑（速度可调），前端会弹窗显示状态。",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "workflow_id": {"type": "integer", "description": "search_workflow 返回的 workflow id"},
+                    "speed": {"type": "number", "default": 1.0, "description": "回放速度倍率：0.5=慢放，1.0=正常，2.0=加速"},
+                },
+                "required": ["workflow_id"],
+            },
+        },
+    },
 ]
 
 # ── 读网页：标记一个 url 交给前端内嵌浏览器打开并朗读（Python 拿不到 DOM）──
@@ -1259,6 +1289,64 @@ def _read_webpage(args: Dict) -> str:
         "你只需简短回应（如「好的，我来读一下这个页面」），绝不要自己编造页面内容——"
         "正文由前端阅读器真实提取后朗读。",
     )
+
+
+# ── 工作流向量搜索 + 执行 ──
+def _search_workflow(args: Dict) -> str:
+    query = (args.get("query") or "").strip()
+    limit = int(args.get("limit", 3))
+    if not query:
+        return _err("需要 query 参数（自然语言描述）")
+    try:
+        from workflow.storage import search_workflow as _sw
+        rows = _sw(query, limit=limit)
+        items = [
+            {
+                "id": r["id"],
+                "name": r["name"],
+                "description": r.get("description", "")[:60],
+                "step_count": r.get("step_count", 0),
+                "score": round(float(r.get("score", 0)), 3),
+            }
+            for r in rows
+        ]
+        return _ok(
+            {"count": len(items), "items": items, "query": query},
+            f"找到 {len(items)} 个匹配的工作流（向量搜索）",
+        )
+    except Exception as e:
+        logger.exception("search_workflow 失败")
+        return _err(f"搜索工作流失败: {e}")
+
+
+def _run_workflow(args: Dict) -> str:
+    wid = args.get("workflow_id")
+    speed = float(args.get("speed", 1.0))
+    if not wid:
+        return _err("需要 workflow_id（先调 search_workflow 拿 id）")
+    try:
+        from workflow.storage import get_workflow
+        from workflow.replayer import play_workflow
+        wf = get_workflow(int(wid))
+        if not wf:
+            return _err(f"workflow #{wid} 不存在")
+        if not wf.get("steps"):
+            return _err(f"workflow #{wid} 没有录制步骤")
+        # 异步执行（不阻塞 agent 响应）
+        import threading
+        def _do():
+            try:
+                play_workflow(int(wid), speed=speed)
+            except Exception as _e:
+                logger.exception(f"run_workflow #{wid} 失败: {_e}")
+        threading.Thread(target=_do, daemon=True).start()
+        return _ok(
+            {"workflow_id": int(wid), "name": wf["name"], "step_count": wf["step_count"], "speed": speed},
+            f"开始执行「{wf['name']}」（{wf['step_count']} 步，{speed}x 速度），执行完会给你结果。",
+        )
+    except Exception as e:
+        logger.exception("run_workflow 失败")
+        return _err(f"执行工作流失败: {e}")
 
 
 _HANDLERS: Dict[str, Callable] = {
@@ -1278,6 +1366,8 @@ _HANDLERS: Dict[str, Callable] = {
     "remember": _remember,
     "recall": _recall,
     "read_webpage": _read_webpage,
+    "search_workflow": _search_workflow,
+    "run_workflow": _run_workflow,
 }
 
 

@@ -40,6 +40,10 @@ _RUNNING_MODE_CLASS = None
 _INIT_OK = False
 _INIT_ERROR = None
 
+# GestureRecognizer 单例（可选，初始化失败就跳过）
+_GESTURE_RECOGNIZER = None
+_GESTURE_TASK_PATH = os.path.join(os.path.dirname(__file__), "models", "gesture_recognizer.task")
+
 _MODELS_DIR = os.path.join(os.path.dirname(__file__), "models")
 _TASK_PATH = os.path.join(_MODELS_DIR, "hand_landmarker.task")
 # 官方固定 URL（Google Storage）
@@ -90,9 +94,43 @@ def _probe() -> None:
             _download_task()
         _INIT_OK = True
         logger.info(f"sign_hands init OK, mediapipe={_MP_VERSION}, task={os.path.getsize(_TASK_PATH)} bytes")
+
+        # 尝试初始化 GestureRecognizer（可选，失败不阻塞主功能）
+        _init_gesture_recognizer()
     except Exception as e:  # noqa: BLE001
         _INIT_ERROR = f"{type(e).__name__}: {e}"
         logger.error(f"sign_hands init FAILED: {_INIT_ERROR}")
+
+
+def _init_gesture_recognizer() -> None:
+    """懒加载 GestureRecognizer 单例（官方 7 类神经网络分类）。
+
+    前置条件：_INIT_OK 已 True，_GESTURE_TASK_PATH 存在。
+    初始化失败 → 启发式 fallback，不影响主流程。
+    """
+    global _GESTURE_RECOGNIZER
+    if _GESTURE_RECOGNIZER is not None:
+        return
+    if not os.path.exists(_GESTURE_TASK_PATH):
+        logger.debug("GestureRecognizer task 文件不存在，跳过（启发式 fallback）")
+        return
+    try:
+        from mediapipe.tasks.python import vision
+        gr = vision.GestureRecognizer.create_from_options(
+            vision.GestureRecognizerOptions(
+                base_options=_BASE_OPTIONS_CLASS(model_asset_path=_GESTURE_TASK_PATH),
+                running_mode=_RUNNING_MODE_CLASS.IMAGE
+                if hasattr(_RUNNING_MODE_CLASS, "IMAGE")
+                else _RUNNING_MODE_CLASS.VISION_IMAGE_MODE,
+                num_hands=2,
+                min_hand_detection_confidence=0.05,
+                min_hand_presence_confidence=0.05,
+            )
+        )
+        _GESTURE_RECOGNIZER = gr
+        logger.info(f"GestureRecognizer init OK (task={os.path.getsize(_GESTURE_TASK_PATH)} bytes)")
+    except Exception as e:  # noqa: BLE001
+        logger.warning(f"GestureRecognizer init failed (启发式 fallback): {e}")
 
 
 def _download_task() -> None:
@@ -164,6 +202,17 @@ def _decode_frame(frame_input: Any) -> np.ndarray:
             return cv2.cvtColor(frame_input, cv2.COLOR_BGRA2RGB)
         return frame_input[:, :, ::-1].copy()  # BGR→RGB
     raise TypeError(f"不支持的 frame_input 类型: {type(frame_input)}")
+
+
+# ── landmarks 工具 ───────────────────────────────────────────────
+
+def landmarks_to_vector(landmarks: Dict[int, Dict[str, float]]) -> np.ndarray:
+    """21 landmarks dict → 63D flat array。sign_collect / sign_sequence 都用。"""
+    vec = []
+    for i in range(21):
+        lm = landmarks.get(i, {"x": 0, "y": 0, "z": 0})
+        vec.extend([lm.get("x", 0), lm.get("y", 0), lm.get("z", 0)])
+    return np.array(vec, dtype=np.float32)
 
 
 # ── 检测主入口 ───────────────────────────────────────────────────
@@ -296,96 +345,197 @@ def _norm_vec(landmarks: List[Dict[str, float]]) -> np.ndarray:
     return arr.flatten()
 
 
-# 静态手势 → 小伴建议对话映射（启发式分类完直接带过去，前端拿来触发对话）
-_AGENT_PROMPT = {
-    "open_palm": "你好，今天想做什么？",
-    "fist":     "加油！我支持你！",
-    "thumbs_up": "👍 好的，我马上帮你办。",
-    "peace":    "耶！有什么开心事？",
-    "rock_on":  "🤘 太棒了！继续加油！",
-    "point":    "你是指这个方向吗？",
-    "victory":  "✌️ 太棒了，我们胜利啦！",
-    "thumbs_down": "看起来你不太高兴，怎么了？",
+# MediaPipe 官方 7 种 canned gestures → 中文 + 小伴对话
+_MP_GESTURE_MAP = {
+    "Open_Palm":    ("🖐️ 手掌展开",  "你好，今天想做什么？"),
+    "Closed_Fist":  ("👊 拳头",     "加油！我支持你！"),
+    "Pointing_Up":  ("☝️ 指上",     "你在指什么？"),
+    "Thumb_Up":     ("👍 点赞",     "好的，我马上帮你办。"),
+    "Thumb_Down":   ("👎 不好",     "看起来你不太高兴，怎么了？"),
+    "Victory":      ("✌️ 剪刀",     "耶！有什么开心事？"),
+    "ILoveYou":     ("🤟 爱你",     "我也爱你！❤️"),
 }
 
+# 启发式 → 中文 + 对话（更丰富的组合覆盖）
+_HEURISTIC_MAP = {
+    # (thumb, index, middle, ring, pinky, thumb_up?, thumb_tip_near_index_tip?)
+    # → (label, zh, agent_prompt)
+}
 
-def classify_gesture(detect_result: Dict[str, Any]) -> List[Dict[str, Any]]:
-    """把 detect_hands 的输出做启发式静态分类 + 建议对话。
+def _classify_heuristic(lm: List[Dict[str, float]]) -> Dict[str, Any]:
+    """基于 21 landmarks 的精细启发式分类。
 
-    规则（基于 21 landmarks 的相对位置）：
-      - 手指伸展：tip.y < pip.y（图像坐标 y 向下为正，tip 更靠上）
-      - 拇指方向：tip.x 与 ip.x 比较 + 手腕方向（判断大拇指向上/向下）
-      - 手掌是否正对：wrist 到中指尖向量的 y 分量判断
+    关键思路：
+      1. 5 指伸展 boolean 组合 → 第一层粗分
+      2. 拇指方向（tip 相对 IP 的位置）→ 区分向上/向下
+      3. 拇指 tip ↔ 食指 tip 距离 → 判断 OK 圈
+      4. 食指方向（tip 相对 MCP）→ 判断是水平指还是上指
+    """
+    arr = np.array([(l["x"], l["y"]) for l in lm], dtype=np.float32)
+    tips = arr[[4, 8, 12, 16, 20]]
+    pips = arr[[3, 6, 10, 14, 18]]
+    wrist = arr[0]
+    mcp = arr[[1, 5, 9, 13, 17]]
+
+    extended = tips[:, 1] < (pips[:, 1] - 0.04)
+    t, i, m, r, p_ = [bool(x) for x in extended]  # thumb, index, middle, ring, pinky
+
+    # 辅助特征
+    thumb_up = tips[0][1] < (pips[0][1] - 0.05)       # thumb tip 比 IP 上 → 向上
+    thumb_index_dist = float(np.linalg.norm(tips[0] - tips[1]))  # 拇指 tip ↔ 食指 tip
+    thumb_near_index = thumb_index_dist < 0.12        # 拇指食指靠近 → OK 圈
+    index_up = tips[1][1] < (mcp[1][1] - 0.05)        # 食指 tip 比 MCP 上 → 向上
+    index_right = tips[1][0] > (mcp[1][0] + 0.03)    # 食指 tip 在 MCP 右边 → 水平指右
+    index_left = tips[1][0] < (mcp[1][0] - 0.03)      # 食指 tip 在 MCP 左边 → 水平指左
+    palm_dir_y = float((mcp[2] - wrist)[1])           # 手掌整体方向 y 分量
+
+    fingers = sum([i, m, r, p_])
+
+    label, zh, prompt = "unknown", "未知手势", None
+
+    # ═══════════════════════════════════════════════════════════
+    # 1. 全握拳
+    if not t and fingers == 0:
+        label, zh, prompt = "fist", "👊 拳头", "加油！我支持你！"
+
+    # 2. 全张开（5 指全伸）
+    elif t and fingers == 4:
+        label, zh, prompt = "open_palm", "🖐️ 手掌展开", "你好，今天想做什么？"
+
+    # 3. 食指 + 中指 + 无名指 + 小指（4 指伸，拇指收）
+    elif not t and fingers == 4:
+        label, zh, prompt = "open_hand", "✋ 摊开", "好的，我明白了。"
+
+    # 4. 拇指 + 食指 → 关键分支（OK vs 点赞+指 vs 其他）
+    elif t and i and not m and not r and not p_:
+        if thumb_near_index:
+            # 拇指食指 tip 靠近形成圆圈 → OK
+            label, zh, prompt = "ok", "👌 OK", "好的，收到！"
+        elif thumb_up and (index_left or index_right):
+            # 拇指上 + 食指水平伸（不握拳）→ 🖒 "棒/好"（中国手语"好"）
+            label, zh, prompt = "good", "🖒 棒", "👍 好的，太棒了！"
+        elif not thumb_up:
+            # 拇指下 + 食指伸 → 可能是 "6"（中国手语数字）
+            label, zh, prompt = "number_6", "6️⃣ 数字 6", "这是数字 6。"
+        elif thumb_up and index_up:
+            # 拇指上 + 食指上 → 也像点赞，但不完全是
+            label, zh, prompt = "thumbs_up", "👍 点赞", "好的，我马上帮你办。"
+        else:
+            label, zh, prompt = "thumbs_up", "👍 点赞", "好的，我马上帮你办。"
+
+    # 5. 只有拇指伸（其他收）→ 纯点赞/点踩
+    elif t and fingers == 0:
+        label = "thumbs_up" if thumb_up else "thumbs_down"
+        zh = "👍 点赞" if thumb_up else "👎 不好"
+        prompt = "好的，我马上帮你办。" if thumb_up else "看起来你不太高兴，怎么了？"
+
+    # 6. 只有食指伸 → 指向
+    elif not t and i and not m and not r and not p_:
+        label, zh, prompt = "point", "☝️ 指向", "你是指这个方向吗？"
+
+    # 7. 食指 + 中指 → 剪刀/peace（或 ✌️）
+    elif not t and i and m and not r and not p_:
+        label, zh, prompt = "peace", "✌️ 剪刀", "耶！有什么开心事？"
+
+    # 8. 食指 + 小指 → 🤘 摇滚
+    elif not t and i and not m and not r and p_:
+        label, zh, prompt = "rock_on", "🤘 摇滚", "🤘 太棒了！继续加油！"
+
+    # 9. 拇指 + 食指 + 中指 → "7" 或 "OK with extra"
+    elif t and i and m and not r and not p_:
+        if thumb_near_index:
+            label, zh, prompt = "ok", "👌 OK", "好的，收到！"
+        else:
+            label, zh, prompt = "fingers_three", "🤙 三指", "好的，没问题！"
+
+    # 10. 拇指 + 小指 → 📞 "打电话"
+    elif t and not i and not m and not r and p_:
+        label, zh, prompt = "call", "📞 打电话", "你要给谁打电话吗？"
+
+    # 11. 食指 + 中指 + 小指（拇指收）→ ✌️ 另一种胜利
+    elif not t and i and m and not r and p_:
+        label, zh, prompt = "victory", "✌️ 胜利", "✌️ 太棒了，我们胜利啦！"
+
+    # 12. 拇指 + 食指 + 小指（中指、无名指收）→ 🤟 "我爱你"
+    elif t and i and not m and not r and p_:
+        label, zh, prompt = "iloveyou", "🤟 爱你", "我也爱你！❤️"
+
+    # 13. 拇指 + 中指 + 小指 → 🤙 "hang loose / 六"
+    elif t and not i and not m and not r and p_:
+        # 这个组合实际上是 thumbs_up+pinky，不太常见
+        label, zh, prompt = "thumbs_up", "👍 点赞", "好的，我马上帮你办。"
+
+    # 14. 四指收但拇指伸 → 已在 #5
+    # 15. 两指以上伸但不匹配任何模式 → 尽力识别
+
+    return {
+        "label": label, "zh": zh, "agent_prompt": prompt,
+    }
+
+
+def classify_gesture(detect_result: Dict[str, Any], frame_input: Any = None) -> List[Dict[str, Any]]:
+    """手势分类 — 双保险：先 MediaPipe GestureRecognizer，不行 fallback 启发式。
+
+    Args:
+        detect_result: detect_hands 返回值
+        frame_input:   可选，原始图像（bytes/base64/np.ndarray）。
+                       提供了就跑 GestureRecognizer；不提供只用启发式。
     """
     if not detect_result.get("available") or detect_result.get("num_hands", 0) == 0:
         return []
+
     out: List[Dict[str, Any]] = []
-    for h in detect_result["hands"]:
+    for h_idx, h in enumerate(detect_result["hands"]):
+        # ── 第一优先级：MediaPipe GestureRecognizer（神经网络）──
+        mp_result = None
+        if _GESTURE_RECOGNIZER is not None and frame_input is not None:
+            try:
+                rgb = _decode_frame(frame_input)
+                if float(rgb.mean()) < 80:
+                    lab = cv2.cvtColor(rgb, cv2.COLOR_RGB2LAB)
+                    l_img, a_img, b_img = cv2.split(lab)
+                    l_img = cv2.createCLAHE(clipLimit=4.0, tileGridSize=(8, 8)).apply(l_img)
+                    rgb = cv2.cvtColor(cv2.merge([l_img, a_img, b_img]), cv2.COLOR_LAB2RGB)
+                mp_img = _IMAGE_CLASS(image_format=_IMAGE_FORMAT_CLASS.SRGB, data=rgb)
+                mp_res = _GESTURE_RECOGNIZER.recognize(mp_img)
+                if mp_res.gestures and mp_res.gestures[h_idx]:
+                    top = mp_res.gestures[h_idx][0]
+                    cat = top.category_name
+                    if cat and cat != "None" and top.score > 0.4:
+                        mp_result = (cat, float(top.score))
+            except Exception as e:  # noqa: BLE001
+                logger.debug(f"GestureRecognizer fallback: {e}")
+
+        if mp_result:
+            cat, score = mp_result
+            zh, prompt = _MP_GESTURE_MAP.get(cat, (cat, None))
+            out.append({
+                "handedness": h["handedness"], "label": cat, "zh": zh,
+                "finger_extended": None, "confidence": score,
+                "agent_prompt": prompt, "method": "mediapipe_gesture_recognizer",
+            })
+            continue
+
+        # ── Fallback：精细启发式 ────────────────────────────────────
         lm = h["landmarks"]
         arr = np.array([(l["x"], l["y"]) for l in lm], dtype=np.float32)
         tips = arr[[4, 8, 12, 16, 20]]
         pips = arr[[3, 6, 10, 14, 18]]
-        wrist = arr[0]
-        mcp = arr[[1, 5, 9, 13, 17]]
 
-        # 手指伸展（容差 -0.04：手掌正对镜头时 tip/pip y 差小，放宽判定）
         extended = tips[:, 1] < (pips[:, 1] - 0.04)
-        thumb_ext = bool(extended[0])
-        idx_e, mid_e, ring_e, pinky_e = bool(extended[1]), bool(extended[2]), bool(extended[3]), bool(extended[4])
-        fingers = sum([idx_e, mid_e, ring_e, pinky_e])
+        finger_ext = {
+            "thumb": bool(extended[0]), "index": bool(extended[1]),
+            "middle": bool(extended[2]), "ring": bool(extended[3]),
+            "pinky": bool(extended[4]),
+        }
 
-        # 拇指方向：tip.x - ip.x（右手正值=向右/向上，左手相反 — 用 handedness 校正）
-        handed = h["handedness"].lower()
-        thumb_tip_x = tips[0][0]
-        thumb_ip_x  = pips[0][0]
-        # 手腕 → 中指 MCP 向量：判断手掌朝向
-        palm_dir = mcp[2] - wrist    # 中指 MCP 相对 wrist 的方向
-        palm_up  = palm_dir[1] < -0.05   # y 分量负 = 手掌朝上
-
-        label, zh = "unknown", "未知手势"
-
-        # 1. 全握拳
-        if fingers == 0 and not thumb_ext:
-            label, zh = "fist", "👊 拳头"
-        # 2. 全张开（5 指全伸）
-        elif fingers == 4 and thumb_ext:
-            label, zh = "open_palm", "🖐️ 手掌展开"
-        # 3. 大拇指单独伸出 → 向上/向下
-        elif fingers == 0 and thumb_ext:
-            thumb_up = tips[0][1] < (pips[0][1] - 0.05)  # tip 更靠上 → 向上
-            label, zh = ("thumbs_up", "👍 点赞") if thumb_up else ("thumbs_down", "👎 不好")
-        # 4. 食指 + 中指（剪刀/peace）
-        elif idx_e and mid_e and not ring_e and not pinky_e:
-            label, zh = "peace", "✌️ 剪刀"
-        # 5. 食指 + 小指（摇滚 🤘）
-        elif idx_e and not mid_e and not ring_e and pinky_e:
-            label, zh = "rock_on", "🤘 摇滚"
-        # 6. 只有食指伸（指）
-        elif idx_e and not mid_e and not ring_e and not pinky_e:
-            label, zh = "point", "☝️ 指向"
-        # 7. 食指 + 中指 + 小指（victory with thumb in）
-        elif idx_e and mid_e and not ring_e and pinky_e:
-            label, zh = "victory", "✌️ 胜利"
-        # 8. 拇指 + 食指（OK 👌）
-        elif thumb_ext and idx_e and not mid_e and not ring_e and not pinky_e:
-            # 进一步确认拇指 tip 靠近食指 tip → OK
-            dist = np.linalg.norm(tips[0] - tips[1])
-            if dist < 0.15:
-                label, zh = "ok", "👌 OK"
-            else:
-                label, zh = "point", "☝️ 指向"
-
+        h_result = _classify_heuristic(lm)
         out.append({
             "handedness": h["handedness"],
-            "label": label,
-            "zh": zh,
-            "finger_extended": {
-                "thumb": thumb_ext, "index": idx_e, "middle": mid_e,
-                "ring": ring_e, "pinky": pinky_e,
-            },
-            "confidence": 0.6,
-            # ↓ 小伴建议对话 — 前端拿到后触发对话气泡
-            "agent_prompt": _AGENT_PROMPT.get(label, None),
+            "label": h_result["label"], "zh": h_result["zh"],
+            "finger_extended": finger_ext, "confidence": 0.6,
+            "agent_prompt": h_result["agent_prompt"],
+            "method": "heuristic",
         })
     return out
 

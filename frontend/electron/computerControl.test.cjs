@@ -224,7 +224,7 @@ test('screenshot 校验 PNG 并写入专用目录', async () => {
     assert.ok(fs.existsSync(r.path))
     const bytes = fs.readFileSync(r.path)
     assert.equal(bytes.subarray(0, 8).toString('hex'), '89504e470d0a1a0a')
-    assert.equal(path.basename(path.dirname(r.path)), '声行')
+    assert.equal(path.basename(path.dirname(r.path)), '屏幕截图')
   } finally {
     fs.rmSync(root, { recursive: true, force: true })
   }

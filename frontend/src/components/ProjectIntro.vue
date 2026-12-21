@@ -94,7 +94,7 @@
       <p class="block-text">{{ agentTeamOverview.desc }}</p>
 
       <div class="shortcut-group">
-        <h4>14 角色分工（由 team_daemon.py 每 60s 一轮调度，只读巡检不杀进程不改数据库）</h4>
+        <h4>{{ agentTeamRoles.length }} 角色分工（由 team_daemon.py 每 60s 一轮调度，只读巡检不杀进程不改数据库；每个角色的 Skill 与知识库真实存放在仓库 <code>agent-team/skills/&lt;角色&gt;/SKILL.md</code> 与 <code>agent-team/knowledge-base/</code>）</h4>
         <table class="shortcut-table">
           <thead>
             <tr><th class="sc-key">角色</th><th class="sc-role">定位</th><th class="sc-desc">具体职责 / 产出</th></tr>
@@ -128,8 +128,33 @@
         协作产出写入位置：角色状态 → <code>%APPDATA%\声行\team_live_status.md</code>，守护日志 →
         <code>team_daemon.log</code>，异常派单 → <code>role_inbox/&lt;角色&gt;.jsonl</code>，事件流 →
         <code>team_events.jsonl</code>，Git 改进先进 <code>patch_queue</code>（声行重启后应用）。
-        编排文件位于工作区 <code>.trae/agent-team/</code>（<code>COORDINATOR.md</code> / <code>roles/</code> / <code>scripts/team_daemon.py</code>），
-        各角色专属 Skill 在 <code>.trae/skills/</code> 与 <code>~/.trae-cn/skills/</code>。
+        编排脚本与角色 Skill 内置于应用资源目录，随声行一同打包发布。
+      </p>
+    </section>
+
+    <!-- ── 03c 近期改动与能力边界（诚实声明） ─────────────────── -->
+    <section class="intro-block">
+      <h3><span>🧾</span>近期改动与能力边界</h3>
+      <div class="shortcut-group">
+        <h4>近期主要改动（简表，细节见仓库 <code>agent-team/knowledge-base/02-recent-changes.md</code>）</h4>
+        <table class="shortcut-table">
+          <thead>
+            <tr><th class="sc-key">方向</th><th class="sc-desc">改动要点</th></tr>
+          </thead>
+          <tbody>
+            <tr><td class="sc-key">语义记忆</td><td class="sc-desc">智谱 embedding-3 向量 + sqlite-vec 向量表，与 FTS5 / LIKE 融合召回；依赖缺失时自动降级，不阻塞启动</td></tr>
+            <tr><td class="sc-key">流式语音</td><td class="sc-desc">新增 WebSocket 流式 ASR（FunASR 两层引擎，失败回退批处理）；录音状态机重写，保留停止短语与 VAD 自动停</td></tr>
+            <tr><td class="sc-key">工作流</td><td class="sc-desc">录制与回放（独立 SQLite），支持向量检索；Agent 可检索并执行已录制工作流</td></tr>
+            <tr><td class="sc-key">桌宠与读屏</td><td class="sc-desc">事件触发桌宠状态并自动回落；修复读屏润色读取响应字段错误；修复后端重启端口占用与 .env 加载路径</td></tr>
+            <tr><td class="sc-key">体验治理</td><td class="sc-desc">后台进程统一无窗口启动；弹窗巡检按完整路径放行声行自身进程，避免误杀导致重启循环</td></tr>
+            <tr><td class="sc-key">AgentTeam</td><td class="sc-desc">18 个角色的 Skill 与知识库以真实文件落地在仓库 <code>agent-team/</code>，随代码版本管理</td></tr>
+          </tbody>
+        </table>
+      </div>
+      <p class="block-note">
+        <strong>能力边界：</strong>手语识别目前仅支持有限静态手势（数字、点赞、剪刀、OK、张开、握拳等），仍在测试与数据积累阶段，
+        <strong>不能替代中国手语翻译，也尚未为聋哑人解决沟通问题</strong>；桌宠表情联动可用，但"识别用户表情"仍属实验；
+        生产链路没有本地微调模型。当前主要受众是<strong>老年人、视障人士，以及希望更省事地完成日常事务的人</strong>。
       </p>
     </section>
 
@@ -336,20 +361,24 @@ const agentTeam = { roles: 18, skills: 31, intervalSec: 60, round: 4, updatedAt:
 
 // 角色分工与调度表（结构稳定，手改后手动跑 doc-sync 同步一次；doc-sync 不会覆盖标记块外的数组）
 const agentTeamRoles = [
-  { name: '经理 team_daemon',   role: '调度总控',    duty: `每 ${agentTeam.intervalSec}s 一轮，按周期派单、写状态到 team_live_status` },
-  { name: '清理师',             role: '整理与推送',  duty: '--clean 清白名单缓存 / --organize --apply 带 [tag]_YYYYMMDD_ 归档 / --doc-sync 同步 README 与介绍页 / --push 双端 git add -A → commit → push' },
-  { name: '巡警 watchdog',      role: '只读巡检',    duty: '每 5min 巡检后端健康 / Python 同步 / DB / crash，异常写告警日志，只读不杀进程' },
-  { name: '后端工程师',         role: '探测与修复',  duty: '每 10min backend_probe.py 9/9 通过性探测（健康 + 4 工具 + 车站 + LLM + DB 完整性 + user_memory）' },
-  { name: '前端工程师',         role: '静态探测',    duty: '每 30min frontend_probe.py 检查 dist / main-*.js / pet-*.js / electron main+preload 语法' },
-  { name: 'QA 回归',            role: '端到端回归',  duty: '每 30min qa_probe.py 6/6 通过性回归（健康 + 工具注册 + 事件 CRUD，自动删除测试事件）' },
-  { name: '语音体验官',         role: '语音体检',    duty: '每 60min 检查 ASR/TTS 成功率与延迟、音频设备错误、唤醒词日志' },
-  { name: '安全审计师',         role: '密钥与隐私',  duty: '每 60min 扫描 API key 泄漏、敏感文件、Git 历史、个人记忆数据边界' },
-  { name: '发布管理员',         role: 'Patch 队列',  duty: '每 60min 检查 patch_queue（清理师只清不改；改进先进队列，声行重启后生效）' },
-  { name: '文档管理员',         role: '文档同步',    duty: '每 60min 扫描 README / 介绍页与当前能力一致性；角色/Skill 事实由 doc_sync 自动同步' },
-  { name: 'AI 训练师',          role: '离线蒸馏',    duty: '不在生产进程内训练；离线蒸馏用 shengxing-distill-route，收集对话与工具调用数据生成训练集' },
-  { name: '记忆训练师',         role: '记忆质量',    duty: '每 60min 审计 user_memory 质量、挖掘新记忆候选、评估 recall 命中率' },
-  { name: '优化师',             role: '侦察与巡检',  duty: '每 60min optimizer_probe.py 3/3 巡检（patch_queue / Git remote / training）；每 6h 加 GitHub 侦察' },
-  { name: '角色守护',           role: '自动修复',    duty: '每 15min role_guardian.py --fix 补知识库入口、刷新快照' },
+  { name: '📋 团队经理',       role: '调度总控',    duty: `每 ${agentTeam.intervalSec}s 一轮，按周期派单、监督在岗与交付、写状态到 team_live_status` },
+  { name: '🏗️ 架构师',         role: '架构与体检',  duty: 'DB 完整性、Python 同步、运行时体检、后端入口与端口治理（TIME_WAIT / .env 路径）' },
+  { name: '💻 后端开发',       role: '后端能力',    duty: '日程/火车/机票/记忆/语音/手语/工作流路由与 Agent 工具；pytest 回归' },
+  { name: '🎨 前端开发',       role: '前端与桌面',  duty: 'Vue 界面、Electron 主进程与 watchdog、桌宠、录音流式语音；vite + 安装包构建' },
+  { name: '🧪 测试工程师',     role: '回归门禁',    duty: 'pytest / vitest / node --test 三层回归与发布前冒烟' },
+  { name: '🔍 质量审校',       role: '根因与知识库',duty: 'crash.log 解读、根因定位、维护 03-bugs-and-fixes 踩坑记录' },
+  { name: '🚀 优化师',         role: '巡检与侦察',  duty: '巡检策略、GitHub 开源侦察、patch_queue 管理与体验优化建议' },
+  { name: '🧹 后台清理师',     role: '清理与推送',  duty: '安全清缓存与残留 .bak/_asar_*、整理目录、同步 README 与介绍页、双端推送' },
+  { name: '🧠 AI 训练师',      role: '效果与蒸馏',  duty: '对话样本采集、工具调用成功率评估、提示词/规则优化、离线蒸馏评测' },
+  { name: '🧩 记忆训练大师',   role: '记忆质量',    duty: '审计 user_memory、挖掘候选记忆、评估 FTS5 与向量召回命中率' },
+  { name: '🎙️ 语音体验官',     role: '语音体检',    duty: 'ASR/TTS 路由探活、ws-stream 流式会话、延迟与成功率、音频设备检查' },
+  { name: '🔐 安全审计师',     role: '密钥与隐私',  duty: '扫描 API key 泄漏、敏感文件与推送风险、个人记忆数据边界' },
+  { name: '📦 发布管理员',     role: '发布与回滚',  duty: '发布就绪检查、最新安装包构建与安装、重启前备份、版本与回滚点' },
+  { name: '📚 文档管理员',     role: '文档一致',    duty: 'README/介绍页/解说稿与代码一致、去夸大、维护知识库与能力边界' },
+  { name: '🐕 后台巡警',       role: '只读巡检',    duty: '定时只读巡检后端健康 / Python 同步 / DB / crash，异常写告警日志，不杀进程不重启' },
+  { name: '🚫 弹窗盯哨',       role: '无弹窗保障',  duty: '巡检控制台黑窗来源，维护路径白名单与无窗口 spawn，避免打扰用户' },
+  { name: '✅ 功能验证师',     role: '端到端验证',  duty: '确定性验证 10 大能力域，失败自动派单；轻量项不弹窗' },
+  { name: '🔢 版本守护',       role: '版本对比',    duty: '对比开发/生产/远端 HEAD，落后时报告并触发同步构建' },
 ]
 const agentTeamSchedule = [
   { every: '每 1 轮（60s）',   task: '经理刷新 team_live_status.md / json' },

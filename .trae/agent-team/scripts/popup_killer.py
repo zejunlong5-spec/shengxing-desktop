@@ -33,13 +33,17 @@ def log(msg):
 
 
 def enum_all():
-    """零 spawn 枚举所有进程：{pid: {'name': str, 'parent': int}}"""
+    """零 spawn 枚举所有进程：{pid: {'name': str, 'parent': int, 'path': str}}"""
     arr = (wintypes.DWORD * 4096)(); cb = wintypes.DWORD()
     if not PSAPI.EnumProcesses(ctypes.byref(arr), ctypes.sizeof(arr), ctypes.byref(cb)):
         return {}
     count = cb.value // ctypes.sizeof(wintypes.DWORD)
     ptr_size = ctypes.sizeof(ctypes.c_void_p)
     poff = 40 if ptr_size == 8 else 16
+    # 完整路径查询
+    KERNEL32.QueryFullProcessImageNameW.argtypes = [wintypes.HANDLE, wintypes.DWORD,
+                                                     wintypes.LPWSTR, ctypes.POINTER(wintypes.DWORD)]
+    KERNEL32.QueryFullProcessImageNameW.restype = wintypes.BOOL
     out = {}
     for i in range(count):
         pid = arr[i]
@@ -47,13 +51,19 @@ def enum_all():
         h = KERNEL32.OpenProcess(0x1000 | 0x0010, False, pid)
         if not h: continue
         nb = ctypes.create_unicode_buffer(260)
+        path_str = ""
         if PSAPI.GetModuleBaseNameW(h, None, nb, 260):
             n = nb.value
             pbi = ctypes.create_string_buffer(48)
             nt = ctypes.WinDLL('ntdll')
             nt.NtQueryInformationProcess(h, 0, pbi, 48, ctypes.byref(wintypes.DWORD()))
             pp = ctypes.cast(ctypes.addressof(pbi) + poff, ctypes.POINTER(wintypes.DWORD))[0]
-            out[pid] = {'name': n.lower(), 'parent': pp}
+            # 查完整路径（用 QueryFullProcessImageNameW）
+            buf = ctypes.create_unicode_buffer(1024)
+            sz = wintypes.DWORD(1024)
+            if KERNEL32.QueryFullProcessImageNameW(h, 0, buf, ctypes.byref(sz)):
+                path_str = buf.value.lower()
+            out[pid] = {'name': n.lower(), 'parent': pp, 'path': path_str}
         KERNEL32.CloseHandle(h)
     return out
 
@@ -65,6 +75,12 @@ _SYSTEM_WHITELIST = {
     'sihost.exe', 'ctfmon.exe', 'fontdrvhost.exe', 'siserver.exe',
 }
 _IDE_WHITELIST_SUBSTR = ('trae', 'vscode', 'code', 'eclipse', 'jetbrains')  # Trae / VSCode 等 IDE
+# python.exe 如果 exe 路径包含这些关键字 → 放过（声行后端、team_daemon、开发工具）
+_PYTHON_PATH_WHITELIST = (
+    'shengxing', 'timeplay', 'calendar_backend', 'agent-team',
+    'python-runtime', '.venv', 'llama', 'llama.cpp', 'llama-cpp',
+    'ollama', 'llama_factory', 'llama-factory', 'funasr',
+)
 _CONSOLE_KILL_TARGETS = {
     'conhost.exe', 'cmd.exe', 'powershell.exe', 'pwsh.exe',
     'git.exe', 'ssh.exe', 'bash.exe', 'node.exe', 'wsl.exe', 'python.exe',
@@ -110,6 +126,16 @@ def kill_console_hosts():
             continue
         if is_whitelisted(pid, by_pid):
             continue
+        # python.exe 路径白名单：如果 exe 路径包含声行/TimePlay/venv 等关键字 → 放过
+        if n == 'python.exe' and p.get('path'):
+            path_lower = p['path']
+            skip = False
+            for kw in _PYTHON_PATH_WHITELIST:
+                if kw in path_lower:
+                    skip = True
+                    break
+            if skip:
+                continue
         # 放过我自己（pythonw.exe 本身）和直接子进程（taskkill 的 conhost）
         if pid == my_pid: continue
         parent_is_me = p.get('parent') == my_pid

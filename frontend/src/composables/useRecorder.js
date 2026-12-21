@@ -5,49 +5,27 @@ import { getUserMediaWithPreferredMic } from '@/utils/micDevice'
 
 // ─── WAV 编码（浏览器端，无需 ffmpeg） ──────────────────────────
 
-/**
- * AudioBuffer → WAV Blob（16-bit PCM, 单声道）
- * 免 ffmpeg 依赖，后端 pydub/Whisper 均可直接解码 WAV。
- */
+/** AudioBuffer → WAV Blob（16-bit PCM, 单声道） */
 function encodeWAV(audioBuffer) {
   const numChannels = audioBuffer.numberOfChannels
   const sampleRate = audioBuffer.sampleRate
   const length = audioBuffer.length * numChannels * 2
   const buffer = new ArrayBuffer(44 + length)
   const view = new DataView(buffer)
-
-  function wstr(off, s) {
-    for (let i = 0; i < s.length; i++) view.setUint8(off + i, s.charCodeAt(i))
-  }
-
-  // RIFF header
-  wstr(0, 'RIFF')
-  view.setUint32(4, 36 + length, true)
-  wstr(8, 'WAVE')
-
-  // fmt chunk (PCM)
-  wstr(12, 'fmt ')
-  view.setUint32(16, 16, true)
-  view.setUint16(20, 1, true)
-  view.setUint16(22, numChannels, true)
-  view.setUint32(24, sampleRate, true)
+  const wstr = (off, s) => { for (let i = 0; i < s.length; i++) view.setUint8(off + i, s.charCodeAt(i)) }
+  wstr(0, 'RIFF'); view.setUint32(4, 36 + length, true)
+  wstr(8, 'WAVE'); wstr(12, 'fmt ')
+  view.setUint32(16, 16, true); view.setUint16(20, 1, true)
+  view.setUint16(22, numChannels, true); view.setUint32(24, sampleRate, true)
   view.setUint32(28, sampleRate * numChannels * 2, true)
-  view.setUint16(32, numChannels * 2, true)
-  view.setUint16(34, 16, true)
-
-  // data chunk
-  wstr(36, 'data')
-  view.setUint32(40, length, true)
-
-  const channels = Array.from({ length: numChannels }, (_, c) =>
-    audioBuffer.getChannelData(c)
-  )
+  view.setUint16(32, numChannels * 2, true); view.setUint16(34, 16, true)
+  wstr(36, 'data'); view.setUint32(40, length, true)
+  const channels = Array.from({ length: numChannels }, (_, c) => audioBuffer.getChannelData(c))
   let offset = 44
   for (let i = 0; i < audioBuffer.length; i++) {
     for (let c = 0; c < numChannels; c++) {
       const s = Math.max(-1, Math.min(1, channels[c][i]))
-      view.setInt16(offset, s < 0 ? s * 0x8000 : s * 0x7fff, true)
-      offset += 2
+      view.setInt16(offset, s < 0 ? s * 0x8000 : s * 0x7fff, true); offset += 2
     }
   }
   return new Blob([buffer], { type: 'audio/wav' })
@@ -58,19 +36,24 @@ async function convertToWav(webmBlob) {
   const arrayBuf = await webmBlob.arrayBuffer()
   const audioCtx = new AudioContext({ sampleRate: 16000 })
   const audioBuf = await audioCtx.decodeAudioData(arrayBuf)
-  const wavBlob = encodeWAV(audioBuf)
-  audioCtx.close()
+  const wavBlob = encodeWAV(audioBuf); audioCtx.close()
   return wavBlob
+}
+
+// ─── WS URL：跟 Electron 后端走同主机 ──────────────────────────
+
+function _wsUrl(port = 8000) {
+  const loc = window.location
+  const host = loc.hostname || '127.0.0.1'
+  return `ws://${host}:${port}/api/voice/ws-stream`
 }
 
 // ─── 录音逻辑 ──────────────────────────────────────────────────
 
 export function useRecorder(options = {}) {
   const store = useCalendarStore()
-
-  // 外部回调：VAD 自动停止时，识别结果通过这里交给调用方（手动停止仍走 stopRecording 的 Promise）
   const _onResult = typeof options.onResult === 'function' ? options.onResult : null
-  // 主聊天只需要文本；日程页仍使用 recognizeVoice 的结构化 NLP 结果。
+  const _onPartial = typeof options.onPartial === 'function' ? options.onPartial : null
   const _recognize = typeof options.recognize === 'function' ? options.recognize : recognizeVoice
   const _recognizeEarly = typeof options.recognizeEarly === 'function' ? options.recognizeEarly : null
   const _isEarlyStopText = typeof options.isEarlyStopText === 'function' ? options.isEarlyStopText : null
@@ -82,35 +65,133 @@ export function useRecorder(options = {}) {
   let recordingStream = null
   let maxDurationTimer = null
   let _resolveCompletion = null
-  let _completion = null      // 本轮从 onstop 到识别结束的唯一 Promise
-  // 音量监测：判断是否录到静音（麦克风没采到声 / 被占用）
+  let _completion = null
   let _monitorCtx = null
   let _monitorRAF = null
   let _maxVolume = 0
-  // VAD（语音活动检测）：说完停顿后自动停止并发送，盲人无需找停止按钮
-  let _vadState = 'waiting'   // waiting → speaking → stopped
-  let _silenceStart = null    // 进入静音的时间戳
-  let _manualStop = false     // true=手动停止走 Promise；false=VAD 自动停止走 onResult
-  let _generation = 0         // 使被取消/被新一轮录音取代的旧异步回调失效
-  let _starting = null        // getUserMedia 进行中的启动 Promise，防止重复点击抢麦
-  let _stopping = false       // 已请求停止；onstop 可能尚未触发，重复点击仍返回 _completion
+  let _vadState = 'waiting'
+  let _silenceStart = null
+  let _manualStop = false
+  let _generation = 0
+  let _starting = null
+  let _stopping = false
   let _pcmProcessor = null
   let _pcmSilentGain = null
   let _pcmRing = []
   let _partialTimer = null
   let _partialInFlight = false
-  const MAX_DURATION = 15_000 // 15 秒，与 Day1 voice_validator 60s 上限留余量
-  const SPEECH_THRESHOLD = 18 // 判定开口说话的音量峰值（开口检测要灵敏，用瞬时峰值）
-  const SILENCE_DURATION = 1500 // 静音持续多久自动停止（毫秒）
-  // VAD 静音判定改用「RMS 滑动窗口平均 + 自适应噪声基线」：
-  // 原来用瞬时峰值，嘈杂环境下一帧杂音就会重置静音计时，导致说完迟迟不停止。
-  const VAD_WINDOW = 24        // RMS 滑动窗口帧数（@60fps 约 400ms），平滑突发杂音
-  const NOISE_LEARN = 0.985    // 噪声基线低通系数（越大跟踪越慢），嘈杂环境阈值自动抬高
-  const SILENCE_MARGIN = 1.9   // 静音阈值 = 噪声基线 × 该系数
-  const SILENCE_RMS_FLOOR = 4  // 静音阈值下限（极安静环境保底）
-  const SILENCE_RMS_CEIL = 18  // 静音阈值上限（避免说话声把基线拉高后误判句中停顿）
 
-  // 用 AnalyserNode 实时采音量峰值；不录音也能跑，失败不影响主流程
+  // ── WebSocket 流式相关 ──────────────────────────────────
+  let _ws = null
+  let _wsReady = false        // 已收到 ready 帧
+  let _wsPartialText = ''    // 累积 partial（覆盖式，后端流式是 replace 模式）
+  let _wsFallback = false     // WS 连不上/后端层 1 不可用时为 true，退回批处理
+  let _wsSamplesSent = 0     // 已发给后端的采样点（用于 flush 时计算 duration_ms）
+  let _onWsFinal = null      // onstop 等待 WS final 帧时的回调
+  const WS_SAMPLE_RATE = 16000
+
+  const MAX_DURATION = 15_000
+  const SPEECH_THRESHOLD = 18
+  const SILENCE_DURATION = 1500
+  const VAD_WINDOW = 24
+  const NOISE_LEARN = 0.985
+  const SILENCE_MARGIN = 1.9
+  const SILENCE_RMS_FLOOR = 4
+  const SILENCE_RMS_CEIL = 18
+
+  // ─── WebSocket 连接 ──────────────────────────────────────
+
+  function _openWS() {
+    _wsFallback = false
+    _wsPartialText = ''
+    _wsSamplesSent = 0
+    if (_ws) { try { _ws.close() } catch {} ; _ws = null }
+    try {
+      _ws = new WebSocket(_wsUrl())
+      _ws.binaryType = 'arraybuffer'
+      _wsReady = false
+
+      const genAtOpen = _generation
+
+      _ws.onopen = () => {
+        if (!_ws || genAtOpen !== _generation) return
+        _ws.send(JSON.stringify({ type: 'init' }))
+      }
+
+      _ws.onmessage = (evt) => {
+        if (genAtOpen !== _generation) return
+        if (typeof evt.data !== 'string') return
+        try {
+          const msg = JSON.parse(evt.data)
+          switch (msg.type) {
+            case 'ready':
+              _wsReady = true
+              break
+            case 'partial': {
+              const text = msg.text || ''
+              if (text !== _wsPartialText) {
+                _wsPartialText = text
+                _onPartial?.({ text, is_final: false, backend: msg.backend })
+              }
+              break
+            }
+            case 'final': {
+              const text = msg.text || ''
+              const result = {
+                text,
+                confidence: 0.85,
+                duration_ms: msg.duration_ms,
+                streaming: true,
+              }
+              if (_onWsFinal) { const cb = _onWsFinal; _onWsFinal = null; cb(result) }
+              break
+            }
+            case 'error': {
+              console.warn('[ws-stream] error:', msg.msg)
+              _wsFallback = true
+              if (_onWsFinal) { const cb = _onWsFinal; _onWsFinal = null; cb(null) }
+              break
+            }
+          }
+        } catch { /* 坏 JSON 忽略 */ }
+      }
+
+      _ws.onerror = () => { /* 等 onclose 处理 */ }
+      _ws.onclose = () => {
+        if (genAtOpen !== _generation) return
+        if (!_wsReady) _wsFallback = true
+        if (_onWsFinal) { const cb = _onWsFinal; _onWsFinal = null; cb(null) }
+        _ws = null
+      }
+    } catch (e) {
+      _wsFallback = true
+      _ws = null
+    }
+  }
+
+  function _closeWS(sendFinish = true) {
+    if (!_ws) return
+    try {
+      if (sendFinish && _wsReady && _ws.readyState === WebSocket.OPEN) {
+        _ws.send(JSON.stringify({ type: 'finish' }))
+      }
+      // 等后端 final，最多 3s
+    } catch { /* ignore */ }
+    // 不立即 close，让 onclose 处理状态
+  }
+
+  /** Int16 Float32 采样 → Int16 PCM 二进制块 */
+  function _toInt16PCM(samples) {
+    const buf = new Int16Array(samples.length)
+    for (let i = 0; i < samples.length; i++) {
+      const s = Math.max(-1, Math.min(1, samples[i]))
+      buf[i] = s < 0 ? s * 0x8000 : s * 0x7fff
+    }
+    return buf.buffer
+  }
+
+  // ─── 音量监测（复用现有 VAD） ─────────────────────────────
+
   function _startVolumeMonitor(stream) {
     _maxVolume = 0
     try {
@@ -122,231 +203,176 @@ export function useRecorder(options = {}) {
       analyser.fftSize = 512
       src.connect(analyser)
       const buf = new Uint8Array(analyser.fftSize)
-      let _rmsWindow = []   // 最近 VAD_WINDOW 帧的 RMS，用于滑动窗口平均
-      let _noiseRms = 0     // 自适应噪声基线（缓慢跟踪环境底噪）
+      let _rmsWindow = []; let _noiseRms = 0
       const tick = () => {
         analyser.getByteTimeDomainData(buf)
-        let peak = 0
-        let sumSq = 0
+        let peak = 0; let sumSq = 0
         for (let i = 0; i < buf.length; i++) {
-          const v = buf[i] - 128        // 有符号振幅 -128..127
-          const a = v < 0 ? -v : v
-          if (a > peak) peak = a
-          sumSq += v * v
+          const v = buf[i] - 128; const a = v < 0 ? -v : v
+          if (a > peak) peak = a; sumSq += v * v
         }
-        const rms = Math.sqrt(sumSq / buf.length)   // 均方根能量 0..128
+        const rms = Math.sqrt(sumSq / buf.length)
         if (peak > _maxVolume) _maxVolume = peak
-
-        // 自适应噪声基线：低通跟踪底噪，嘈杂环境阈值自动抬高
         if (_noiseRms === 0) _noiseRms = rms
         else _noiseRms = _noiseRms * NOISE_LEARN + rms * (1 - NOISE_LEARN)
-        const silenceThresh = Math.min(
-          Math.max(_noiseRms * SILENCE_MARGIN, SILENCE_RMS_FLOOR),
-          SILENCE_RMS_CEIL
-        )
-
-        // 滑动窗口平均 RMS：抑制单次突发杂音，避免一帧噪音就重置静音计时
-        _rmsWindow.push(rms)
-        if (_rmsWindow.length > VAD_WINDOW) _rmsWindow.shift()
+        const silenceThresh = Math.min(Math.max(_noiseRms * SILENCE_MARGIN, SILENCE_RMS_FLOOR), SILENCE_RMS_CEIL)
+        _rmsWindow.push(rms); if (_rmsWindow.length > VAD_WINDOW) _rmsWindow.shift()
         let winSum = 0
         for (let i = 0; i < _rmsWindow.length; i++) winSum += _rmsWindow[i]
         const avgRms = winSum / _rmsWindow.length
-
-        // VAD：开口用瞬时峰值（灵敏）；说完用窗口平均 RMS 持续低于阈值 1.5s 判定
         if (_vadState !== 'stopped') {
-          if (_vadState === 'waiting') {
-            if (peak >= SPEECH_THRESHOLD) {
-              _vadState = 'speaking'
-              _silenceStart = null
-            }
-          } else if (_vadState === 'speaking') {
+          if (_vadState === 'waiting' && peak >= SPEECH_THRESHOLD) { _vadState = 'speaking'; _silenceStart = null }
+          else if (_vadState === 'speaking') {
             if (avgRms < silenceThresh) {
               const now = performance.now()
-              if (_silenceStart == null) {
-                _silenceStart = now
-              } else if (now - _silenceStart >= SILENCE_DURATION) {
-                _vadState = 'stopped'
-                _autoStop()
-                return // 已触发停止，不再继续采样
-              }
-            } else {
-              _silenceStart = null // 平均能量回升，重置静音计时
-            }
+              if (_silenceStart == null) _silenceStart = now
+              else if (now - _silenceStart >= SILENCE_DURATION) { _vadState = 'stopped'; _autoStop(); return }
+            } else _silenceStart = null
           }
         }
         _monitorRAF = requestAnimationFrame(tick)
       }
       tick()
-    } catch { /* 监测失败不影响录音 */ }
+    } catch { }
   }
   function _stopVolumeMonitor() {
     if (_monitorRAF) { cancelAnimationFrame(_monitorRAF); _monitorRAF = null }
     if (_partialTimer) { clearInterval(_partialTimer); _partialTimer = null }
     try { _pcmProcessor?.disconnect() } catch {}
     try { _pcmSilentGain?.disconnect() } catch {}
-    _pcmProcessor = null
-    _pcmSilentGain = null
-    _pcmRing = []
-    if (_monitorCtx) {
-      try { _monitorCtx.close() } catch {}
-      _monitorCtx = null
-    }
+    _pcmProcessor = null; _pcmSilentGain = null; _pcmRing = []
+    if (_monitorCtx) { try { _monitorCtx.close() } catch {}; _monitorCtx = null }
   }
 
-  function _startFinishPhraseMonitor(stream, generation) {
-    if (!_recognizeEarly || !_isFinishPhrase || !_monitorCtx) return
+  // ─── ScriptProcessor：重采样 + 同时喂 WS PCM + 本地 finish phrase ──
+
+  function _startAudioProcessing(stream, generation) {
+    if (!_monitorCtx) return
     try {
       const source = _monitorCtx.createMediaStreamSource(stream)
-      const processor = _monitorCtx.createScriptProcessor(4096, 1, 1)
+      // 2048 帧 @ ~48kHz → 约 43ms 一块，够密
+      const processor = _monitorCtx.createScriptProcessor(2048, 1, 1)
       const silent = _monitorCtx.createGain()
       silent.gain.value = 0
       const inputRate = _monitorCtx.sampleRate || 48000
-      const targetRate = 16000
-      _pcmProcessor = processor
-      _pcmSilentGain = silent
-      _pcmRing = []
+      const targetRate = WS_SAMPLE_RATE
+      _pcmProcessor = processor; _pcmSilentGain = silent; _pcmRing = []
+
       processor.onaudioprocess = (event) => {
+        if (generation !== _generation || _stopping) return
         const input = event.inputBuffer.getChannelData(0)
+        // 重采样
         const ratio = inputRate / targetRate
         const length = Math.floor(input.length / ratio)
+        const int16 = new Int16Array(length)
         for (let i = 0; i < length; i++) {
-          const sample = Math.max(-1, Math.min(1, input[Math.floor(i * ratio)] || 0))
-          _pcmRing.push(sample < 0 ? sample * 32768 : sample * 32767)
+          const s = Math.max(-1, Math.min(1, input[Math.floor(i * ratio)] || 0))
+          int16[i] = s < 0 ? s * 32768 : s * 32767
         }
+        // 本地 finish phrase 检测 ring（保留旧逻辑）
+        const pcmRing = Array.from(int16)
         const max = targetRate * 6
+        _pcmRing.push(...pcmRing)
         if (_pcmRing.length > max) _pcmRing.splice(0, _pcmRing.length - max)
-      }
-      // 零增益 sink 只驱动音频处理，不会把麦克风播放到扬声器。
-      source.connect(processor)
-      processor.connect(silent)
-      silent.connect(_monitorCtx.destination)
-
-      const buildWav = (samples) => {
-        const buffer = new ArrayBuffer(44 + samples.length * 2)
-        const view = new DataView(buffer)
-        const write = (offset, text) => {
-          for (let i = 0; i < text.length; i++) view.setUint8(offset + i, text.charCodeAt(i))
-        }
-        write(0, 'RIFF'); view.setUint32(4, 36 + samples.length * 2, true)
-        write(8, 'WAVE'); write(12, 'fmt '); view.setUint32(16, 16, true)
-        view.setUint16(20, 1, true); view.setUint16(22, 1, true)
-        view.setUint32(24, targetRate, true); view.setUint32(28, targetRate * 2, true)
-        view.setUint16(32, 2, true); view.setUint16(34, 16, true)
-        write(36, 'data'); view.setUint32(40, samples.length * 2, true)
-        samples.forEach((sample, index) => view.setInt16(44 + index * 2, sample, true))
-        return new Blob([buffer], { type: 'audio/wav' })
-      }
-
-      const poll = async () => {
-        if (_partialInFlight || _stopping || generation !== _generation) return
-        if (store.voiceState !== 'recording' || _pcmRing.length < targetRate) return
-        _partialInFlight = true
-        try {
-          const samples = _pcmRing.slice(-targetRate * 4)
-          const response = await _recognizeEarly(buildWav(samples))
-          const text = response?.data?.text || ''
-          if (generation !== _generation || _stopping || store.voiceState !== 'recording') return
-          if (_isFinishPhrase(text)) {
-            _onFinishPhrase?.(text)
-            _autoStop()
-          }
-        } catch {
-          // 本地结束短语只是加速通道；失败时仍由 VAD/15 秒上限和 Whisper 收尾。
-        } finally {
-          _partialInFlight = false
+        // ── 实时发 WebSocket（二进制 PCM）──
+        if (_wsReady && !_wsFallback && _ws?.readyState === WebSocket.OPEN) {
+          _ws.send(int16.buffer)
+          _wsSamplesSent += length
         }
       }
-      _partialTimer = setInterval(poll, 1000)
-    } catch {
-      // 不支持 ScriptProcessor 时保留原有 VAD 录音，不影响正常说话。
-    }
+
+      source.connect(processor); processor.connect(silent); silent.connect(_monitorCtx.destination)
+    } catch { /* ScriptProcessor 不支持时保留旧 VAD 逻辑 */ }
   }
 
-  // VAD 自动停止：不设 _deferred，识别结果通过 _onResult 回调交给调用方
+  function _buildWavFromRing(samples) {
+    const targetRate = WS_SAMPLE_RATE
+    const buffer = new ArrayBuffer(44 + samples.length * 2)
+    const view = new DataView(buffer)
+    const w = (o, t) => { for (let i = 0; i < t.length; i++) view.setUint8(o + i, t.charCodeAt(i)) }
+    w(0, 'RIFF'); view.setUint32(4, 36 + samples.length * 2, true); w(8, 'WAVE'); w(12, 'fmt ')
+    view.setUint32(16, 16, true); view.setUint16(20, 1, true); view.setUint16(22, 1, true)
+    view.setUint32(24, targetRate, true); view.setUint32(28, targetRate * 2, true)
+    view.setUint16(32, 2, true); view.setUint16(34, 16, true); w(36, 'data')
+    view.setUint32(40, samples.length * 2, true)
+    samples.forEach((s, i) => view.setInt16(44 + i * 2, s, true))
+    return new Blob([buffer], { type: 'audio/wav' })
+  }
+
+  // ─── 定时 finish phrase 检测（旧逻辑，保留作 fallback）────────
+
+  function _startFinishPhrasePolling(generation) {
+    if (!_recognizeEarly || !_isFinishPhrase) return
+    const poll = async () => {
+      if (_partialInFlight || _stopping || generation !== _generation) return
+      if (store.voiceState !== 'recording' || _pcmRing.length < WS_SAMPLE_RATE) return
+      // WS 流式启用时 finish phrase 已由后端覆盖，前端不再轮询
+      if (_wsReady && !_wsFallback) return
+      _partialInFlight = true
+      try {
+        const samples = _pcmRing.slice(-WS_SAMPLE_RATE * 4)
+        const response = await _recognizeEarly(_buildWavFromRing(samples))
+        const text = response?.data?.text || ''
+        if (generation !== _generation || _stopping || store.voiceState !== 'recording') return
+        if (_isFinishPhrase(text)) { _onFinishPhrase?.(text); _autoStop() }
+      } catch { } finally { _partialInFlight = false }
+    }
+    _partialTimer = setInterval(poll, 1000)
+  }
+
   function _autoStop() {
     if (!mediaRecorder || store.voiceState !== 'recording') return
     clearTimeout(maxDurationTimer)
     _manualStop = false
     _stopping = true
-    try { mediaRecorder.stop() } catch { /* onstop/重复停止兜底 */ }
+    try { mediaRecorder.stop() } catch { }
   }
 
+  // ─── startRecording ──────────────────────────────────────
+
   async function startRecording() {
-    // getUserMedia 可能等待用户授权数秒。期间必须保持 starting/recording 状态，
-    // 否则按钮看似可再次点击，实际上会并发打开多个麦克风。
     if (_starting || _stopping || _completion) return null
-    if (store.voiceState === 'processing' || store.voiceState === 'speaking') {
-      store.setVoiceState('idle')
-    }
+    if (store.voiceState === 'processing' || store.voiceState === 'speaking') store.setVoiceState('idle')
     if (store.voiceState !== 'idle') return null
 
     const generation = ++_generation
     store.setVoiceState('recording')
+
+    // 尝试连接 WebSocket（不阻塞：连不上就走 fallback）
+    _openWS()
+
     const start = (async () => {
       let stream
       try {
         stream = await getUserMediaWithPreferredMic({
-          audio: {
-            channelCount: 1,
-            sampleRate: 16000,
-            echoCancellation: true,
-            noiseSuppression: true,
-          },
+          audio: { channelCount: 1, sampleRate: 16000, echoCancellation: true, noiseSuppression: true },
         })
       } catch (err) {
         if (generation === _generation) {
-          if (err?.name === 'NotAllowedError') {
-            ElMessage.warning('请允许麦克风权限后重试')
-          } else {
-            ElMessage.error('无法访问麦克风，请检查设备')
-          }
+          ElMessage.warning(err?.name === 'NotAllowedError' ? '请允许麦克风权限后重试' : '无法访问麦克风')
           store.setVoiceState('idle')
         }
         return null
       }
-      // 用户在授权等待期间关闭了聊天/取消录音：立即释放迟到的麦克风流。
-      if (generation !== _generation) {
-        stream.getTracks().forEach((t) => t.stop())
-        return null
-      }
+      if (generation !== _generation) { stream.getTracks().forEach(t => t.stop()); return null }
 
       recordingStream = stream
       chunks = []
       _stopping = false
       _completion = new Promise((resolve) => { _resolveCompletion = resolve })
-      _vadState = 'waiting'
-      _silenceStart = null
-      _manualStop = false
+      _vadState = 'waiting'; _silenceStart = null; _manualStop = false
       _startVolumeMonitor(stream)
-      _startFinishPhraseMonitor(stream, generation)
+      _startAudioProcessing(stream, generation)
+      _startFinishPhrasePolling(generation)
+
       let recorder
-      try {
-        recorder = new MediaRecorder(stream, { mimeType: getSupportedMimeType() })
-      } catch (err) {
-        console.error('录音器启动失败', err)
-        ElMessage.error('录音器启动失败，请重试')
-        releaseStream()
-        _stopVolumeMonitor()
-        _resolveCompletion?.(null)
-        _completion = null
-        _resolveCompletion = null
-        _stopping = false
-        mediaRecorder = null
-        if (generation === _generation) store.setVoiceState('idle')
-        return null
-      }
+      try { recorder = new MediaRecorder(stream, { mimeType: _mime() }) }
+      catch { ElMessage.error('录音器启动失败'); _cleanupOnFail(); return null }
       mediaRecorder = recorder
-
-      recorder.ondataavailable = (e) => {
-        if (generation === _generation && e.data.size > 0) chunks.push(e.data)
-      }
-
-      recorder.onerror = (event) => {
-        console.error('录音器错误', event?.error || event)
-      }
+      recorder.ondataavailable = (e) => { if (generation === _generation && e.data.size > 0) chunks.push(e.data) }
+      recorder.onerror = () => { }
 
       recorder.onstop = () => {
-        // cancelRecording 已递增 generation 并释放资源；旧 onstop 不得再识别或改状态。
         if (generation !== _generation) return
         clearTimeout(maxDurationTimer)
         releaseStream()
@@ -367,7 +393,7 @@ export function useRecorder(options = {}) {
           return result
         }
         ;(async () => {
-          // 过滤过短录音（< 0.3 秒，与 Day1 voice_validator 一致）
+          // 过滤过短录音
           if (rawBlob.size < 1000) {
             if (generation === _generation) {
               store.setVoiceState('idle')
@@ -383,6 +409,25 @@ export function useRecorder(options = {}) {
               if (!manual) _onResult?.(null)
             }
             return finish(null)
+          }
+
+          // ── WebSocket 流式路径（仅当连接就绪且未降级）──
+          const usedWS = _wsReady && !_wsFallback && _ws && _ws.readyState === WebSocket.OPEN
+          if (usedWS) {
+            const wsResult = await new Promise((resolve) => {
+              const timer = setTimeout(() => { _onWsFinal = null; resolve(null) }, 2500)
+              _onWsFinal = (result) => { clearTimeout(timer); resolve(result) }
+              _closeWS(true)
+            })
+            try { _ws?.close() } catch { }
+            _ws = null
+            if (generation !== _generation) return null
+            if (wsResult) {
+              store.setVoiceState('processing')
+              if (!manual && _onResult) _onResult(wsResult)
+              return finish(wsResult)
+            }
+            // 超时 / WS 报错 —— 走批处理兜底
           }
 
           if (generation === _generation) store.setVoiceState('processing')
@@ -419,123 +464,70 @@ export function useRecorder(options = {}) {
         })()
       }
 
-      try {
-        recorder.start()
-      } catch (err) {
-        console.error('录音启动失败', err)
-        ElMessage.error('无法开始录音，请重试')
-        releaseStream()
-        _stopVolumeMonitor()
-        _resolveCompletion?.(null)
-        _completion = null
-        _resolveCompletion = null
-        _stopping = false
-        mediaRecorder = null
-        store.setVoiceState('idle')
-        return null
-      }
+      try { recorder.start() }
+      catch { ElMessage.error('录音器启动失败'); _cleanupOnFail(); return null }
 
-      // 超时自动停止并识别，不能像旧实现那样直接丢弃已录的 15 秒音频。
       maxDurationTimer = setTimeout(() => {
         if (generation === _generation && store.voiceState === 'recording') {
           ElMessage.info('录音已达最长时间（15秒），正在识别')
-          _manualStop = false
-          _vadState = 'stopped'
-          try { recorder.stop() } catch { /* onstop/重复停止兜底 */ }
+          _manualStop = false; _vadState = 'stopped'
+          try { recorder.stop() } catch { }
         }
       }, MAX_DURATION)
       return recorder
     })()
 
     _starting = start
-    try {
-      return await start
-    } finally {
-      if (_starting === start) _starting = null
-    }
+    try { return await start } finally { if (_starting === start) _starting = null }
+  }
+
+  function _cleanupOnFail() {
+    _stopVolumeMonitor(); releaseStream()
+    _resolveCompletion?.(null); _completion = null; _resolveCompletion = null; _stopping = false
+    mediaRecorder = null; if (mediaRecorder) try { mediaRecorder.stop() } catch {}
+    store.setVoiceState('idle')
   }
 
   async function stopRecording() {
-    // 授权尚未完成时点击停止：取消本次启动并释放可能迟到的流。
-    if (_starting) {
-      cancelRecording()
-      await _starting.catch(() => null)
-      return null
-    }
-    if (_completion) {
-      // 即使 VAD 已先触发 stop，也改由本次调用方消费结果，避免重复发送。
-      _manualStop = true
-    }
-    if (!mediaRecorder || store.voiceState !== 'recording') {
-      return _completion || null
-    }
-
-    clearTimeout(maxDurationTimer)
-    _manualStop = true
-    _vadState = 'stopped'
-    _stopping = true
-    try {
-      if (mediaRecorder.state === 'recording') mediaRecorder.stop()
-    } catch (err) {
-      console.error('停止录音失败', err)
-      store.setVoiceState('idle')
-      _resolveCompletion?.(null)
-      _completion = null
-      _resolveCompletion = null
-      _stopping = false
-    }
+    if (_starting) { cancelRecording(); await _starting.catch(() => null); return null }
+    if (_completion) { _manualStop = true }
+    if (!mediaRecorder || store.voiceState !== 'recording') return _completion || null
+    clearTimeout(maxDurationTimer); _manualStop = true; _vadState = 'stopped'; _stopping = true
+    try { if (mediaRecorder.state === 'recording') mediaRecorder.stop() }
+    catch { store.setVoiceState('idle'); _resolveCompletion?.(null); _completion = null; _resolveCompletion = null; _stopping = false }
     return _completion
   }
 
   function cancelRecording() {
     _generation += 1
-    clearTimeout(maxDurationTimer)
-    maxDurationTimer = null
-    // 立即结算正在等待的 stopRecording()，否则组件会一直停在 voiceBusy；
-    // 之后旧 ASR 的 finish() 仍持有自己的 resolve，但不会再操作全局状态。
+    clearTimeout(maxDurationTimer); maxDurationTimer = null
     const complete = _resolveCompletion
-    _completion = null
-    _resolveCompletion = null
-    _stopping = false
+    _completion = null; _resolveCompletion = null; _stopping = false
+    _onWsFinal = null
     complete?.(null)
-    _vadState = 'stopped'
-    _silenceStart = null
+    _vadState = 'stopped'; _silenceStart = null
     _stopVolumeMonitor()
+    _closeWS(false)
+    if (_ws) { try { _ws.close() } catch {}; _ws = null }
     if (mediaRecorder) {
-      const recorder = mediaRecorder
-      mediaRecorder = null
-      recorder.onstop = null
-      recorder.ondataavailable = null
-      recorder.onerror = null
-      if (recorder.state === 'recording') {
-        try { recorder.stop() } catch { /* already stopped */ }
-      }
+      const recorder = mediaRecorder; mediaRecorder = null
+      recorder.onstop = null; recorder.ondataavailable = null; recorder.onerror = null
+      if (recorder.state === 'recording') try { recorder.stop() } catch {}
     }
-    releaseStream()
-    chunks = []
-    store.setVoiceState('idle')
+    releaseStream(); chunks = []; store.setVoiceState('idle')
   }
 
   function releaseStream() {
-    if (recordingStream) {
-      recordingStream.getTracks().forEach((t) => t.stop())
-      recordingStream = null
-    }
+    if (recordingStream) { recordingStream.getTracks().forEach(t => t.stop()); recordingStream = null }
   }
 
-  function getSupportedMimeType() {
+  function _mime() {
     const types = ['audio/webm;codecs=opus', 'audio/webm', 'audio/mp4']
-    for (const t of types) {
-      if (MediaRecorder.isTypeSupported(t)) return t
-    }
+    for (const t of types) if (MediaRecorder.isTypeSupported(t)) return t
     return ''
   }
 
-  // 调用方处理完识别结果后调用，把 voiceState 从 processing 置回 idle，
-  // 确保下一次录音不会被 startRecording 的 idle 拦截卡死。
-  function finishRecording() {
-    store.setVoiceState('idle')
-  }
+  function finishRecording() { store.setVoiceState('idle') }
 
   return { startRecording, stopRecording, cancelRecording, finishRecording }
 }

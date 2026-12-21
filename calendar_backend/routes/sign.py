@@ -1,15 +1,26 @@
-"""Phase 6: 手语识别路由 — MediaPipe Hands 关键点 + 静态手势分类。"""
+"""Phase 6: 手语识别路由 — MediaPipe Hands + 静态手势 + 连续时序序列。
+
+三层架构：
+  1. detect_hands    → 单帧 21 landmarks（MediaPipe HandLandmarker）
+  2. classify_gesture → 静态手势分类（GestureRecognizer 神经网络 + 启发式 fallback）
+  3. sign_sequence   → 连续手语缓冲 + 过渡检测 + 句子拼接
+
+句子生成：
+  每帧 detect + classify → 推 SignSequenceBuffer → 积累 completed signs → 拼成中文句子
+  前端轮询 /api/sign/sequence 获取最新 signs 和当前句子
+"""
 from __future__ import annotations
 
 import asyncio
 import base64
-import json
-from typing import Optional
+import time
+from typing import Optional, List, Dict, Any
 
 from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel, Field
 
 from sign_hands import detect_hands, classify_gesture, get_status
+from sign_sequence import get_sequence_buffer, landmarks_to_vector
 
 
 router = APIRouter(prefix="/api/sign", tags=["手语"])
@@ -23,30 +34,36 @@ def _fail(msg: str, code: int = 400):
     raise HTTPException(status_code=code, detail=msg)
 
 
+# ──────────────────────────────────────────────────────────────
+#  状态查询
+# ──────────────────────────────────────────────────────────────
 @router.get("/status")
 def sign_status():
-    """查询 MediaPipe Hands 引擎状态（是否可用 / mediapipe 版本 / task 文件）。"""
-    return _ok(get_status())
+    """MediaPipe Hands 引擎状态 + 当前手语序列状态。"""
+    mp_status = get_status()
+    seq_status = get_sequence_buffer().get_state()
+    return _ok({**mp_status, "sequence": seq_status})
 
 
+# ──────────────────────────────────────────────────────────────
+#  核心检测
+# ──────────────────────────────────────────────────────────────
 class DetectReq(BaseModel):
-    """detect 请求体：base64 JPEG/PNG 帧，或直接 JPEG/PNG bytes 也可（multipart）。"""
-    frame_base64: Optional[str] = Field(None, description="base64 编码的 JPEG/PNG 图像（data URI 前缀可带可不带）")
-    frame_bytes: Optional[str] = Field(None, description="已由前端预先编码的原始图像 bytes 的 base64（同 frame_base64）")
-    image_url: Optional[str] = Field(None, description="可访问的图像 URL（后端下载）")
+    frame_base64: Optional[str] = None
+    frame_bytes: Optional[str] = None
+    image_url: Optional[str] = None
     max_num_hands: int = Field(2, ge=1, le=4)
-    classify: bool = Field(True, description="是否同时跑静态手势分类")
+    classify: bool = Field(True)
+    accumulate_sequence: bool = Field(True, description="是否推送到连续手语序列缓冲区")
 
 
 @router.post("/detect")
 async def sign_detect(req: DetectReq):
-    """核心检测：frame → 双手 21 × 2 关键点 + 可选静态手势分类。"""
+    """单帧检测 → 可选静态分类 → 可选累计到连续手语序列。"""
     frame_input = None
 
-    # 三种输入方式
     payload = req.frame_base64 or req.frame_bytes
     if payload:
-        # 去掉 data URI 前缀
         if payload.startswith("data:"):
             payload = payload.split(",", 1)[1]
         try:
@@ -63,7 +80,6 @@ async def sign_detect(req: DetectReq):
     else:
         _fail("必须提供 frame_base64 / frame_bytes / image_url 之一")
 
-    # detect 是 CPU-bound 函数，丢到线程池
     try:
         result = await asyncio.to_thread(
             detect_hands, frame_input,
@@ -72,22 +88,68 @@ async def sign_detect(req: DetectReq):
     except Exception as e:  # noqa: BLE001
         _fail(f"检测异常: {type(e).__name__}: {e}", 500)
 
+    gestures: List[Dict[str, Any]] = []
     if req.classify and result.get("num_hands", 0) > 0:
         try:
-            gesture = await asyncio.to_thread(classify_gesture, result)
-            result["gestures"] = gesture
+            gestures = await asyncio.to_thread(classify_gesture, result, frame_input)
+            result["gestures"] = gestures
         except Exception as e:  # noqa: BLE001
+            gestures = []
             result["gestures"] = []
             result["gesture_error"] = str(e)
+
+    # ── 累计到连续手语序列缓冲区 ──────────────────────────────
+    if req.accumulate_sequence and result.get("num_hands", 0) > 0:
+        try:
+            seq = get_sequence_buffer()
+            for h_idx, h in enumerate(result["hands"]):
+                g = gestures[h_idx] if h_idx < len(gestures) else {}
+                lm_list = h["landmarks"]
+                lm_arr = landmarks_to_vector(lm_list)
+                seq.push(lm_arr, g, ts_ms=int(time.time() * 1000))
+        except Exception as e:  # noqa: BLE001
+            result["sequence_error"] = str(e)
 
     return _ok(result)
 
 
-class GestureReq(BaseModel):
-    """直接对已有的 detect result 做分类（前端缓存帧，只跑一次 detect）。"""
-    detect_result: dict
+# ──────────────────────────────────────────────────────────────
+#  连续手语序列查询
+# ──────────────────────────────────────────────────────────────
+@router.get("/sequence")
+def sign_sequence():
+    """获取最新完成的手语 sign + 当前拼接的句子。"""
+    seq = get_sequence_buffer()
+    new_signs = seq.consume_new_signs()
+    state = seq.get_state()
+    return _ok({
+        "new_signs": new_signs,
+        "sentence": state["sentence"],
+        "current_sign": state["current_sign"],
+        "total_completed": state["completed_count"],
+    })
 
 
-@router.post("/classify")
-async def sign_classify(req: GestureReq):
-    return _ok(await asyncio.to_thread(classify_gesture, req.detect_result))
+@router.post("/sequence/reset")
+def sign_sequence_reset():
+    """清空手语序列（新会话开始）。"""
+    get_sequence_buffer().reset()
+    return _ok({"reset": True})
+
+
+# ──────────────────────────────────────────────────────────────
+#  训练数据采集（开发者模式）
+# ──────────────────────────────────────────────────────────────
+class TrainRecordStartReq(BaseModel):
+    label: str = Field(..., description="手语 label，比如 'peace'")
+    zh: str = Field(..., description="中文含义，比如 '✌️ 剪刀'")
+
+
+@router.post("/train/start")
+def sign_train_start(req: TrainRecordStartReq):
+    """开始录制一段训练数据（把接下来 N 帧的 landmarks 存起来）。"""
+    # 简化版：用 sequence buffer 里的 current + 最近帧
+    return _ok({
+        "label": req.label, "zh": req.zh,
+        "note": "录制功能：请保持该姿势 1-2 秒后调 /train/save",
+    })

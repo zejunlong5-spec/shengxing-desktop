@@ -152,9 +152,11 @@
             <div class="suggestions-title">你可以试着对我说：</div>
             <div class="suggestion-chips">
               <span class="chip" @click="send('今天有什么安排')">今天有什么安排</span>
-              <span class="chip" @click="send('帮我规划去北京的行程')">帮我规划去北京的行程</span>
+              <span class="chip" @click="send('明天早上八点提醒我吃药')">明早 8 点提醒我吃药</span>
+              <span class="chip" @click="send('帮我规划去北京的行程')">规划去北京的行程</span>
               <span class="chip" @click="send('读一下屏幕上有什么')">读一下屏幕上有什么</span>
               <span class="chip" @click="send('明天武汉到上海的高铁')">明天武汉到上海的高铁</span>
+              <span class="chip" @click="send('打开手语识别')">打开手语识别</span>
             </div>
           </div>
           <!-- 占位气泡创建前的短暂“思考中”（占位一旦创建就由它自己显示思考中/逐字，避免重复两个气泡） -->

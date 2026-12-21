@@ -45,6 +45,13 @@ CREATE TABLE IF NOT EXISTS workflow_steps (
     FOREIGN KEY (workflow_id) REFERENCES workflows(id) ON DELETE CASCADE
 );
 CREATE INDEX IF NOT EXISTS idx_steps_wf ON workflow_steps(workflow_id, step_index);
+
+-- sqlite-vec 向量表（用户说"打开微信" → 搜 name+description 向量）
+CREATE TABLE IF NOT EXISTS workflow_vec (
+    workflow_id INTEGER PRIMARY KEY,
+    embedding   BLOB,                        -- 2048*4=8192 bytes float32 LE
+    FOREIGN KEY (workflow_id) REFERENCES workflows(id) ON DELETE CASCADE
+);
 """
 
 _lock = threading.Lock()
@@ -68,6 +75,14 @@ def init_db() -> None:
     _WORKFLOW_DB_PATH.parent.mkdir(parents=True, exist_ok=True)
     with _conn() as conn:
         conn.executescript(_DDL)
+        # 加载 sqlite-vec 扩展（workflows.db 独立文件，每连接需 load）
+        try:
+            import sqlite_vec  # type: ignore
+            conn.enable_load_extension(True)
+            sqlite_vec.load(conn)
+            conn.enable_load_extension(False)
+        except Exception as _e:
+            logger.debug(f"workflow sqlite-vec 未就绪: {_e}")
     logger.info(f"workflow db 就绪: {_WORKFLOW_DB_PATH}")
 
 
@@ -195,3 +210,95 @@ def import_json(text: str, name: Optional[str] = None) -> Optional[int]:
             )
         _update_summary(conn, wid)
     return wid
+
+
+# ════════════════════════════════════════════════════════════════
+# 向量搜索（sqlite-vec cosine）
+# ════════════════════════════════════════════════════════════════
+
+def _load_vec(conn: sqlite3.Connection) -> bool:
+    """每连接加载 sqlite-vec 扩展（workflows.db 独立文件）。"""
+    try:
+        import sqlite_vec  # type: ignore
+        conn.enable_load_extension(True)
+        sqlite_vec.load(conn)
+        conn.enable_load_extension(False)
+        return True
+    except Exception:
+        return False
+
+
+def embed_workflow(workflow_id: int) -> bool:
+    """为指定 workflow 生成并存储 embedding（name + description）。"""
+    try:
+        from agent.embedding import embed as _embed
+    except Exception:
+        return False
+
+    with _conn() as conn:
+        row = conn.execute("SELECT name, description FROM workflows WHERE id=?",
+                           (workflow_id,)).fetchone()
+        if not row:
+            return False
+        text = f"{row[0]} {row[1]}".strip()
+        if not text:
+            return False
+        q_blob = _embed(text, timeout=8.0)
+        if not q_blob:
+            return False
+        _load_vec(conn)
+        conn.execute(
+            """INSERT INTO workflow_vec(workflow_id, embedding) VALUES(?, ?)
+               ON CONFLICT(workflow_id) DO UPDATE SET embedding=excluded.embedding""",
+            (workflow_id, q_blob),
+        )
+    return True
+
+
+def search_workflow(query: str, limit: int = 5) -> List[Dict[str, Any]]:
+    """向量语义搜索 workflow。失败降级 LIKE。"""
+    try:
+        from agent.embedding import embed as _embed
+        q_blob = _embed(query, use_cache=False, timeout=5.0)
+        if not q_blob:
+            raise RuntimeError("embed failed")
+    except Exception:
+        # 降级：LIKE 搜索
+        with _conn() as conn:
+            rows = conn.execute(
+                """SELECT id, name, description, step_count, duration_ms,
+                          1.0 AS score, 0.0 AS cosine_dist
+                   FROM workflows WHERE name LIKE ? OR description LIKE ?
+                   ORDER BY updated_at DESC LIMIT ?""",
+                (f"%{query}%", f"%{query}%", limit),
+            ).fetchall()
+            cols = ("id", "name", "description", "step_count", "duration_ms",
+                    "score", "cosine_dist")
+            return [dict(zip(cols, r)) for r in rows]
+
+    with _conn() as conn:
+        _load_vec(conn)
+        rows = conn.execute(
+            """SELECT w.id, w.name, w.description, w.step_count, w.duration_ms,
+                      1.0 - vec_distance_cosine(v.embedding, ?)/2.0 AS score,
+                      vec_distance_cosine(v.embedding, ?) AS cosine_dist
+               FROM workflow_vec v
+               JOIN workflows w ON w.id = v.workflow_id
+               ORDER BY cosine_dist ASC LIMIT ?""",
+            (q_blob, q_blob, limit),
+        ).fetchall()
+    cols = ("id", "name", "description", "step_count", "duration_ms", "score", "cosine_dist")
+    return [dict(zip(cols, r)) for r in rows]
+
+
+def embed_all_workflows() -> int:
+    """迁移：为所有现有 workflow 生成 embedding。返回成功数。"""
+    n = 0
+    with _conn() as conn:
+        ids = [r[0] for r in conn.execute("SELECT id FROM workflows").fetchall()]
+    for wid in ids:
+        if embed_workflow(wid):
+            n += 1
+    if n:
+        logger.info(f"workflow 向量迁移完成: {n}/{len(ids)}")
+    return n
