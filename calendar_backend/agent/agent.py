@@ -2398,6 +2398,12 @@ async def run_agent(
                 f"tool {name} args={args} -> {len(result)} chars "
                 f"({time.time() - t0:.2f}s) ok={ok}"
             )
+            # Phase 4c: 若用户正在录制工作流，自动捕获本轮 LLM 工具调用
+            try:
+                from workflow.recorder import record_tool_call as _wf_rec
+                _wf_rec(name, args, ok)
+            except Exception:  # noqa: BLE001 — 录制挂了不影响工具执行
+                pass
             return name, args, result, ok
 
         # gather 按输入顺序返回结果，与 resp.tool_calls 一一对应

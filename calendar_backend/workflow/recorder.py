@@ -28,8 +28,13 @@ def is_recording() -> bool:
         return _recording is not None
 
 
-def start_recording(name: str, description: str = "") -> Dict[str, Any]:
-    """开始录制：清空缓冲，记录起始时间。返回 {ok, workflow_id}。"""
+def start_recording(name: str, description: str = "",
+                    capture_tool_calls: bool = True) -> Dict[str, Any]:
+    """开始录制。
+
+    capture_tool_calls=True 时 agent 轮 LLM 工具调用会被自动捕获成
+    tool_call action；前端 WorkflowPanel 默认开启。
+    """
     global _recording
     with _recording_lock:
         if _recording is not None:
@@ -38,12 +43,13 @@ def start_recording(name: str, description: str = "") -> Dict[str, Any]:
         _recording = {
             "workflow_id": wid,
             "name": name,
+            "capture_tool_calls": bool(capture_tool_calls),
             "started_at": time.time(),
             "last_step_at": time.time(),
             "step_index": 0,
-            "steps": [],  # [{action, params, delay_ms, window_title}]
+            "steps": [],
         }
-        logger.info(f"workflow 录制开始: id={wid} name='{name}'")
+        logger.info(f"workflow 录制开始: id={wid} name='{name}' capture_tool_calls={capture_tool_calls}")
         return {"ok": True, "workflow_id": wid}
 
 
@@ -75,6 +81,52 @@ def record_step(action: str, params: Dict[str, Any],
         _recording["steps"].append(step)
         _recording["step_index"] += 1
         return {"ok": True, "step_index": step["step_index"]}
+
+
+# ── Phase 4c: 从 agent tool_calls 自动捕获 ─────────────────────
+
+def record_tool_call(tool_name: str, tool_args: Dict[str, Any],
+                     tool_ok: bool = True) -> Optional[int]:
+    """由 agent.py 工具执行后调用——把 LLM 调的业务工具录成 tool_call action。
+
+    Returns: step_index（None 表示没在录制或已关自动捕获）
+    """
+    # 轻量：不用持锁判断，_is_recording 先做 fast-path
+    if not _is_recording_fastpath():
+        return None
+    with _recording_lock:
+        if _recording is None or not _recording.get("capture_tool_calls", True):
+            return None
+        # 同样应用上限
+        elapsed = time.time() - _recording["started_at"]
+        if elapsed > MAX_RECORD_SECONDS or _recording["step_index"] >= MAX_RECORD_STEPS:
+            _auto_stop("tool_call 触发自动停止")
+            return None
+
+        now = time.time()
+        delay_ms = int((now - _recording["last_step_at"]) * 1000)
+        _recording["last_step_at"] = now
+
+        step = {
+            "action": "tool_call",
+            "params": {
+                "tool_name": tool_name,
+                "tool_args": tool_args or {},
+                "tool_ok": bool(tool_ok),
+            },
+            "delay_ms": delay_ms,
+            "window_title": "",
+            "step_index": _recording["step_index"],
+        }
+        _recording["steps"].append(step)
+        idx = _recording["step_index"]
+        _recording["step_index"] += 1
+        return idx
+
+
+def _is_recording_fastpath() -> bool:
+    """不加锁的快速检查——失败就是没在录，省下 hot path 的锁开销。"""
+    return _recording is not None
 
 
 def stop_recording() -> Dict[str, Any]:

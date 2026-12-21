@@ -18,11 +18,12 @@ router = APIRouter(prefix="/api/workflow", tags=["workflow"])
 class StartReq(BaseModel):
     name: str = Field(..., max_length=80)
     description: str = Field("", max_length=200)
+    capture_tool_calls: bool = True  # Phase 4c: 自动捕获 agent LLM 工具调用
 
 
 @router.post("/start")
 def start_recording(req: StartReq):
-    result = recorder.start_recording(req.name, req.description)
+    result = recorder.start_recording(req.name, req.description, req.capture_tool_calls)
     if not result.get("ok"):
         return {"ok": False, **result}
     return {"ok": True, **result}
