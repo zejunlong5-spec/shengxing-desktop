@@ -93,13 +93,9 @@ def is_whitelisted(pid, by_pid):
         for sub in _IDE_WHITELIST_SUBSTR:
             if sub in n:
                 return True
-    # 放过我自己（popup_killer 是 pythonw.exe，spawn 的 taskkill 会临时产生 conhost）
-    if os.getpid() in by_pid:
-        my_parent = by_pid.get(os.getpid(), {}).get('parent', 0)
-        if my_parent:
-            # 往上走 1-2 层如果是我自己的 pythonw → 放过（taskkill 的 conhost）
-            for n in chain[:2]:
-                pass  # 让 taskkill 的 conhost 不被误杀其实更好
+        # 放过声行自己（shengxing / 声行 Electron 应用）
+        if 'shengxing' in n or '声' in n or n == 'electron.exe':
+            return True
     return False
 
 
