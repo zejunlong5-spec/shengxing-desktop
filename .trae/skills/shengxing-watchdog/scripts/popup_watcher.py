@@ -169,9 +169,14 @@ def scan_once():
         # python.exe 是 CONSOLE 子系统，肯定弹（守护/后端应该用 pythonw）
         # 如果 parent 链有 Doubao → 肯定弹（monitor_popups.ps1 / MCP）
         is_doubao = _is_doubao_parent(pid, by_pid)
+        # 如果 parent 链有 Trae/VSCode IDE → 是 shell integration，不是弹窗
+        is_ide = _is_trae_parent(pid, by_pid)
 
         # 名字自带 CONSOLE 子系统的进程（cmd/powershell/bash/git/node/python 本身就弹）
         if name in ("cmd.exe", "powershell.exe", "bash.exe", "git.exe", "python.exe"):
+            # IDE shell integration → 放过
+            if is_ide:
+                continue
             # 如果是我们自己允许的忽略
             if not is_allowed({"Name": name, "CommandLine": ""}):
                 anomalies.append({
@@ -179,11 +184,14 @@ def scan_once():
                     "cmdline": f"[{name} CONSOLE]" + (" (Doubao)" if is_doubao else ""),
                 })
         # node.exe 如果 parent 是豆包也弹
-        elif name == "node.exe" and is_doubao:
-            anomalies.append({
-                "name": name, "pid": pid, "parent": parent,
-                "cmdline": "[node.exe] (Doubao MCP)",
-            })
+        elif name == "node.exe":
+            if is_ide:
+                continue
+            if is_doubao:
+                anomalies.append({
+                    "name": name, "pid": pid, "parent": parent,
+                    "cmdline": "[node.exe] (Doubao MCP)",
+                })
     return anomalies
 
 def write_report(anomalies):
@@ -210,12 +218,10 @@ def write_report(anomalies):
         f.write("\n".join(lines))
 
 def _is_doubao_parent(pid, procs_by_pid):
-    """判断一个进程的祖先链里有没有 Doubao/DoubaoWork
-    procs_by_pid: {pid: process_dict}，必须提前构建好
-    """
+    """判断一个进程的祖先链里有没有 Doubao/DoubaoWork"""
     visited = set()
     cur = pid
-    for _ in range(8):  # 最多追 8 层，防止循环
+    for _ in range(8):
         if cur in visited or cur == 0:
             return False
         visited.add(cur)
@@ -224,6 +230,26 @@ def _is_doubao_parent(pid, procs_by_pid):
             return False
         name = (p.get("Name") or "").lower()
         if name in ("doubao.exe", "doubaowork.exe"):
+            return True
+        cur = p.get("ParentProcessId", 0)
+    return False
+
+def _is_trae_parent(pid, procs_by_pid):
+    """判断一个进程的祖先链里有没有 Trae / VSCode / 通用 IDE shell integration
+    这些 IDE 自带的 bash.exe / powershell.exe / node.exe 是正常的 shell integration，
+    不是弹窗。Trae NativeExtensionService.exe 的 parent 是 Trae CN.exe。
+    """
+    visited = set()
+    cur = pid
+    for _ in range(8):
+        if cur in visited or cur == 0:
+            return False
+        visited.add(cur)
+        p = procs_by_pid.get(cur)
+        if not p:
+            return False
+        name = (p.get("Name") or "").lower()
+        if any(kw in name for kw in ("trae", "vscode", "code.exe", "jetbrains", "nativeextension")):
             return True
         cur = p.get("ParentProcessId", 0)
     return False

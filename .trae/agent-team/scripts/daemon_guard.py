@@ -25,13 +25,24 @@ def log(msg):
 
 
 def alive(pid):
-    """PID 是否为活着的守护（pythonw.exe）—— 零 spawn（ctypes）"""
+    """PID 是否为活着的守护（pythonw.exe）—— 零 spawn（ctypes）
+
+    返回值:
+      True  → 活着（pythonw.exe）
+      False → 确定死了（PID 不存在 或 不是 pythonw.exe）
+      None  → 不确定（AccessDenied，可能是权限问题）
+    """
     try:
         kernel32 = ctypes.WinDLL('kernel32', use_last_error=True)
         psapi = ctypes.WinDLL('psapi', use_last_error=True)
         kernel32.OpenProcess.restype = wintypes.HANDLE
-        h = kernel32.OpenProcess(0x1000 | 0x0010, False, pid)
+        kernel32.GetLastError.restype = wintypes.DWORD
+        h = kernel32.OpenProcess(0x1000 | 0x0010, False, pid)  # PROCESS_QUERY_LIMITED
+        err = kernel32.GetLastError()
         if not h:
+            # ERROR_ACCESS_DENIED (5) 或 ERROR_INVALID_PARAMETER (87=PID 不存在)
+            if err == 5:
+                return None  # 不确定，可能是 PID 被更高权限进程占了
             return False
         nb = ctypes.create_unicode_buffer(260)
         name = ""
@@ -42,7 +53,7 @@ def alive(pid):
             kernel32.CloseHandle(h)
         return name == "pythonw.exe"
     except Exception:
-        return False
+        return None
 
 
 def main():
@@ -52,9 +63,16 @@ def main():
             pid = int(open(PIDFILE).read().strip())
         except Exception:
             pid = None
-    if pid and alive(pid):
-        return  # 存活，静默返回
 
+    alive_result = alive(pid) if pid else False
+    if alive_result is True:
+        return  # 确定活着，静默返回
+    if alive_result is None and pid:
+        # AccessDenied，不确定——保守不拉新守护（PID 可能还活着只是权限不够）
+        log(f"守护状态不确定（AccessDenied pid={pid}），保守不拉新守护")
+        return
+
+    # 确定死了 → 拉起新守护
     pyw = os.path.join(os.path.dirname(sys.executable), "pythonw.exe")
     if not os.path.exists(pyw):
         pyw = sys.executable
