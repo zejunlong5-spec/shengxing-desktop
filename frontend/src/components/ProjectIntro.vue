@@ -286,7 +286,7 @@ const stats = ref({ events: {}, voice: {}, system: {} })
 const statsVisible = ref(false)
 
 // AGENT_TEAM:BEGIN（由 cleaner.py --doc-sync 自动维护，勿手改）
-const agentTeam = { roles: 14, skills: 25, intervalSec: 60, round: 229, updatedAt: '2026-12-21 08:14' }
+const agentTeam = { roles: 14, skills: 25, intervalSec: 60, round: 239, updatedAt: '2026-12-21 09:59' }
 // AGENT_TEAM:END
 
 const pains = [
