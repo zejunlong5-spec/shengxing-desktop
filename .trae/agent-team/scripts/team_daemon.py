@@ -232,9 +232,13 @@ def round_once(state):
         else:
             roles["QA回归"] = {"ts": now(), "status": "IDLE", "detail": "声行未运行，跳过"}
 
-        # 电脑控制功能验证师（13 项：6 应用 + 6 媒体 + 截图）
-        # 用 node 跑 .cjs（直接 require computerControl.cjs → executeAction）
-        code_n, out_n = run_node(FUNCTION_CHECK, timeout=120)
+        # 电脑控制功能验证师（13 项）
+        # 默认 --dry-run：跳过 open_app 避免弹一堆窗口
+        # 只有手动跑 pythonw team_daemon.py --force 时才真开应用
+        force_flag = "--force" in sys.argv
+        code_n, out_n = run_node(FUNCTION_CHECK,
+                                 ["--force"] if force_flag else ["--dry-run"],
+                                 timeout=120)
         roles["功能验证师"] = {"ts": now(), "status": "OK" if code_n == 0 else "WARN",
                                "detail": (out_n.strip().splitlines() or [""])[-1][:80]
                                          if out_n.strip() else ("OK" if code_n == 0 else "FAIL")}

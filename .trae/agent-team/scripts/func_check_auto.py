@@ -50,12 +50,16 @@ def find_node():
     return "node"
 
 def run_check():
-    """跑 check_all.cjs → 返回 (rc, 摘要)"""
+    """跑 check_all.cjs --dry-run（跳过 open_app，不弹窗）
+    只有手动传 --force 才真开应用
+    """
     if not os.path.exists(CHECK_CJS):
         return 1, f"check_all.cjs 不存在: {CHECK_CJS}"
     node = find_node()
+    force = "--force" in sys.argv
     try:
-        r = subprocess.run([node, CHECK_CJS], capture_output=True, text=True,
+        args = [node, CHECK_CJS] + (["--force"] if force else ["--dry-run"])
+        r = subprocess.run(args, capture_output=True, text=True,
                           encoding="utf-8", errors="replace", timeout=120,
                           creationflags=CREATE_NO_WINDOW)
         out = (r.stdout or "") + (r.stderr or "")

@@ -77,19 +77,26 @@ const options = {
   }),
 }
 
+const DRY_RUN = process.argv.includes('--dry-run') || process.argv.includes('--no-open-app')
+const FORCE = process.argv.includes('--force') || process.argv.includes('--real')
+
 async function run() {
   const { executeAction, APP_WHITELIST, APP_LABELS, ACTIONS } = ccModule
 
   const testCases = []
 
-  // 1) 所有白名单应用
-  for (const appId of APP_WHITELIST) {
-    testCases.push({
-      name: `open_app(${appId})`,
-      payload: { action: 'open_app', appId },
-      // wechat/qq/notepad/calculator/explorer/browser 都在这台机器上实测通过
-      critical: ['wechat', 'qq'].includes(appId),  // wechat/qq 是高频入口，失败要立即派单
-    })
+  // 1) 所有白名单应用（dry-run 时跳过，不弹窗）
+  if (!DRY_RUN) {
+    for (const appId of APP_WHITELIST) {
+      testCases.push({
+        name: `open_app(${appId})`,
+        payload: { action: 'open_app', appId },
+        critical: ['wechat', 'qq'].includes(appId),
+      })
+    }
+  } else {
+    console.log('🧪 dry-run 模式：跳过 open_app（不会弹出任何应用窗口）')
+    console.log('   如需真开应用测试，用 --force 参数')
   }
 
   // 2) 音量 + 媒体（都轻量，不会开任何东西）
