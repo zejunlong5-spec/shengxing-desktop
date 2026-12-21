@@ -217,3 +217,45 @@ async def summarize_page(body: SummarizePageReq):
     """把网页正文整合成一段口语化关键解读（关键数据用【】标注）供朗读；exclude 非空时只做补充。"""
     result = await summarize_for_speech(body.text, exclude=body.exclude or "")
     return ok(result)
+
+
+# ── Phase 1：UIAutomation 控件树（电脑控制精准增强）─────────────────────
+
+class ControlsReq(BaseModel):
+    max_depth: Optional[int] = Field(8, ge=1, le=15)
+    max_controls: Optional[int] = Field(80, ge=5, le=300)
+
+
+@router.get("/controls")
+async def list_controls(max_depth: int = 8, max_controls: int = 80):
+    """读取当前前台窗口的 UIAutomation 控件树，返回带编号的扁平列表。"""
+    from agent.control_tree import list_active_window_controls
+    result = list_active_window_controls(
+        max_depth=max_depth, max_controls=max_controls
+    )
+    if result["ok"]:
+        return ok(result)
+    # 失败也返回，让前端知道 fallback 了什么
+    return ok(result, code=40000 if result.get("fallback") else 50000)
+
+
+class ClickControlReq(BaseModel):
+    control_id: Optional[int] = Field(None, ge=1, description="list_controls 返回的编号")
+    automation_id: Optional[str] = Field(None, max_length=200)
+    control_type: Optional[str] = Field(None, max_length=50)
+    name_contains: Optional[str] = Field(None, max_length=100)
+
+
+@router.post("/controls/click")
+async def click_control(body: ClickControlReq):
+    """精准点击活动窗口中的一个控件。任一定位方式命中即可。"""
+    from agent.control_tree import click_control
+    result = click_control(
+        control_id=body.control_id,
+        automation_id=body.automation_id,
+        control_type=body.control_type,
+        name_contains=body.name_contains,
+    )
+    if result["ok"]:
+        return ok(result)
+    return ok(result, code=40000 if result.get("fallback") else 50000)

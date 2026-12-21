@@ -31,3 +31,6 @@ pyttsx3==2.98
 
 # 日志
 loguru==0.7.3
+
+# Phase 1: 电脑控制精准增强（UIAutomation 控件树 + 编号定位）
+pywinauto==0.6.8              # Windows UI Automation 读取 + 精准点击（仅 Windows）
