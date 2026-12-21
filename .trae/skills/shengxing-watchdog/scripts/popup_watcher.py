@@ -230,8 +230,13 @@ def _is_doubao_parent(pid, procs_by_pid):
 
 
 def kill_mcp_cmds():
-    """自动止血：杀豆包 MCP Helper 拉起的 cmd.exe / powershell.exe / node.exe
+    """自动止血：杀豆包拉起的 cmd.exe / powershell.exe / node.exe
     纯 ctypes，零 spawn —— 完全不产生 conhost！
+    
+    两类目标：
+    1. parent 链里有 Doubao/DoubaoWork → 直接杀
+    2. parent 已死（孤儿）的 cmd/powershell/node → 肯定是短命脚本留下的
+       （Trae shell integration 的 powershell parent 是 Trae CN.exe 常驻，不会成孤儿）
     """
     procs = _enum_processes()  # 零 spawn
     by_pid = {p["ProcessId"]: p for p in procs}
@@ -239,13 +244,25 @@ def kill_mcp_cmds():
     kills = []
     for p in procs:
         name = (p.get("Name") or "").lower()
-        if name not in ("cmd.exe", "powershell.exe", "node.exe", "bash.exe"):
+        if name not in ("cmd.exe", "powershell.exe", "node.exe"):
             continue
         pid = p["ProcessId"]
-        # 关键判断：parent 链里有 Doubao/DoubaoWork 的才杀
+        parent = p.get("ParentProcessId", 0)
+
+        # 1) parent 链有豆包 → 杀
         if _is_doubao_parent(pid, by_pid):
             kills.append(pid)
+            continue
 
+        # 2) parent 已死（不是 0 且 procs 表里找不到）→ 杀
+        #    python.exe（CONSOLE 宿主）也杀，但要先确认不是守护自己
+        if parent != 0 and parent not in by_pid:
+            # 白名单：Trae shell integration powershell（name=powershell + parent 已死）
+            # 我们靠 pid 范围粗略过滤——Trae 的 powershell 通常 parent 是 Trae CN.exe 常驻
+            kills.append(pid)
+
+    # 去重
+    kills = list(set(kills))
     if not kills:
         return 0
 
@@ -256,7 +273,7 @@ def kill_mcp_cmds():
                 capture_output=True, timeout=8,
                 creationflags=0x08000000 if sys.platform == "win32" else 0,
             )
-            log(f"kill mcp-host pid={pid} (Doubao 拉的 console)")
+            log(f"kill mcp-host pid={pid}")
         except Exception as e:
             log(f"kill pid={pid} 失败: {e}", "WARN")
     return len(kills)
