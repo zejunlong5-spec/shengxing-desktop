@@ -21,7 +21,8 @@ def mask(s):
 def git(args):
     try:
         return subprocess.run(["git", "-C", REPO] + args, capture_output=True,
-                              text=True, timeout=15).stdout.strip()
+                              text=True, timeout=15,
+                              creationflags=0x08000000 if sys.platform == "win32" else 0).stdout.strip()
     except Exception as e:
         return f"ERR: {e}"
 

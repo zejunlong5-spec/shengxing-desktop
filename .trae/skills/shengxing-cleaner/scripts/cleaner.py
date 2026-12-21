@@ -485,10 +485,17 @@ def organize(apply=False):
 
 # ───────────────── git 推送 ─────────────────
 
+def _silent_run(args, timeout=30, **kw):
+    """Windows 上 subprocess.run 的安全封装：git.exe / bash.exe 都是 CONSOLE 子系统
+    必须加 CREATE_NO_WINDOW 否则必弹黑色命令行窗口！"""
+    cf = 0x08000000 if sys.platform == "win32" else 0
+    return subprocess.run(args, timeout=timeout,
+                          creationflags=cf, **kw)
+
 def _collect_diff_summary(repo):
     """收集工作区改动摘要：added / modified / deleted / renamed 各多少"""
-    r = subprocess.run(["git", "-C", repo, "status", "--porcelain"],
-                       capture_output=True, text=True, timeout=10)
+    r = _silent_run(["git", "-C", repo, "status", "--porcelain"],
+                    capture_output=True, text=True, timeout=10)
     added = modified = deleted = renamed = 0
     for line in r.stdout.strip().splitlines():
         if not line:
@@ -557,8 +564,8 @@ def push():
     _sync_trae_from_workspace(repo)
 
     try:
-        remotes = subprocess.run(["git", "-C", repo, "remote", "-v"],
-                                 capture_output=True, text=True, timeout=10).stdout
+        remotes = _silent_run(["git", "-C", repo, "remote", "-v"],
+                              capture_output=True, text=True, timeout=10).stdout
         log("remotes:\n" + _mask_url(remotes.strip()))
 
         # 1) 统计改动
@@ -566,17 +573,17 @@ def push():
         log(f"工作区改动: +{a} ~{m} -{d} R{r}（共 {total} 项）")
 
         # 2) add 所有（含 untracked / deleted / modified）
-        subprocess.run(["git", "-C", repo, "add", "-A"], timeout=30)
+        _silent_run(["git", "-C", repo, "add", "-A"], timeout=30)
 
         # 3) 无论有没有改动都 commit（git commit 无改动会自动跳过）
         summary = f"+{a} ~{m} -{d} R{r}"
         msg = f"auto-sync: 全量推送 {datetime.datetime.now():%Y-%m-%d %H:%M} | {summary}"
-        rc = subprocess.run(["git", "-C", repo, "commit", "-m", msg],
-                            capture_output=True, text=True, timeout=60, encoding="utf-8")
+        rc = _silent_run(["git", "-C", repo, "commit", "-m", msg],
+                         capture_output=True, text=True, timeout=60, encoding="utf-8")
         if rc.returncode == 0:
             # 拿到刚 commit 的 short sha
-            sha = subprocess.run(["git", "-C", repo, "rev-parse", "--short", "HEAD"],
-                                 capture_output=True, text=True, timeout=5).stdout.strip()
+            sha = _silent_run(["git", "-C", repo, "rev-parse", "--short", "HEAD"],
+                              capture_output=True, text=True, timeout=5).stdout.strip()
             log(f"✅ 新提交 {sha}: {msg}")
         else:
             out = (rc.stdout or rc.stderr).strip()
@@ -587,11 +594,11 @@ def push():
 
         # 4) 推 origin（GitHub）
         # 先看 push 前领先多少（push 后 rev-list 会变 0，所以提前拿）
-        ahead_before = subprocess.run(
+        ahead_before = _silent_run(
             ["git", "-C", repo, "rev-list", "--count", "origin/main..HEAD"],
             capture_output=True, text=True, timeout=5).stdout.strip() or "0"
-        r1 = subprocess.run(["git", "-C", repo, "push", "origin", "main"],
-                            capture_output=True, text=True, timeout=120, encoding="utf-8")
+        r1 = _silent_run(["git", "-C", repo, "push", "origin", "main"],
+                         capture_output=True, text=True, timeout=120, encoding="utf-8")
         if r1.returncode == 0:
             log(f"🚀 GitHub origin/main 推送成功（本次 {ahead_before} commit）")
         else:
@@ -600,8 +607,8 @@ def push():
 
         # 5) 推 gitee（如果 remote 存在）
         if "gitee" in remotes.lower():
-            r2 = subprocess.run(["git", "-C", repo, "push", "gitee", "main"],
-                                capture_output=True, text=True, timeout=120, encoding="utf-8")
+            r2 = _silent_run(["git", "-C", repo, "push", "gitee", "main"],
+                             capture_output=True, text=True, timeout=120, encoding="utf-8")
             if r2.returncode == 0:
                 log("🚀 Gitee main 推送成功")
             else:

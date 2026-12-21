@@ -226,11 +226,12 @@ public class Win32Enum {
 }
 "@
     $foundHwnd = [IntPtr]::Zero
-    $pid = $existing.Id
+    # 注意：$pid 是 PowerShell 内置只读变量（当前 shell PID），不能赋值！要用别的变量名
+    $targetPid = $existing.Id
     [Win32Enum]::EnumWindows({ param($h,$l)
       $procId = 0
       [Win32Enum]::GetWindowThreadProcessId($h, [ref]$procId) | Out-Null
-      if ($procId -eq $pid -and [Win32Enum]::IsWindowVisible($h)) {
+      if ($procId -eq $targetPid -and [Win32Enum]::IsWindowVisible($h)) {
         $len = [Win32Enum]::GetWindowTextLength($h)
         if ($len -gt 0) { $script:foundHwnd = $h; return $false }
       }

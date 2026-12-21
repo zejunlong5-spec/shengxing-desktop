@@ -10,6 +10,7 @@ import os, sys, json, time, datetime, subprocess, urllib.request
 
 LOG = os.path.expandvars(r"%APPDATA%\声行\version_sync.log")
 REPORT = os.path.expandvars(r"%APPDATA%\声行\version_sync_report.md")
+CF = 0x08000000 if sys.platform == "win32" else 0
 
 GITHUB_API = "https://api.github.com/repos/zejunlong5-spec/shengxing-desktop/releases/latest"
 DEV_ROOT = r"D:\timeplay\TimePlay"
@@ -34,7 +35,8 @@ def get_local_version():
     # fallback: git describe
     try:
         r = subprocess.run(["git", "-C", DEV_ROOT, "describe", "--tags", "--always"],
-                           capture_output=True, text=True, timeout=10, encoding="utf-8")
+                           capture_output=True, text=True, timeout=10, encoding="utf-8",
+                           creationflags=CF)
         return r.stdout.strip(), ""
     except Exception:
         return "", ""
@@ -64,10 +66,12 @@ def main():
         # fallback: 直接查 main HEAD
         try:
             r = subprocess.run(["git", "-C", DEV_ROOT, "rev-parse", "HEAD"],
-                               capture_output=True, text=True, timeout=10, encoding="utf-8")
+                               capture_output=True, text=True, timeout=10, encoding="utf-8",
+                               creationflags=CF)
             local_head = r.stdout.strip()
             r2 = subprocess.run(["git", "-C", DEV_ROOT, "ls-remote", "origin", "refs/heads/main"],
-                                capture_output=True, text=True, timeout=10, encoding="utf-8")
+                                capture_output=True, text=True, timeout=10, encoding="utf-8",
+                                creationflags=CF)
             remote_head = r2.stdout.split()[0] if r2.stdout.strip() else ""
             behind = remote_head and local_head and remote_head != local_head
             remote_ver = remote_head[:8] if remote_head else "unknown"
@@ -99,8 +103,10 @@ def main():
 
     if "--sync" in args and behind:
         log("--sync 触发 rebuild（简化版：仅 fetch/pull，不自动 dist）")
-        subprocess.run(["git", "-C", DEV_ROOT, "fetch", "origin"], timeout=30, encoding="utf-8")
-        subprocess.run(["git", "-C", DEV_ROOT, "pull", "origin", "main", "--ff-only"], timeout=30, encoding="utf-8")
+        subprocess.run(["git", "-C", DEV_ROOT, "fetch", "origin"], timeout=30, encoding="utf-8",
+                       creationflags=CF)
+        subprocess.run(["git", "-C", DEV_ROOT, "pull", "origin", "main", "--ff-only"], timeout=30, encoding="utf-8",
+                       creationflags=CF)
         log("已 git pull，需要手动或 rebuild 角色执行 dist")
 
     return 1 if behind else 0

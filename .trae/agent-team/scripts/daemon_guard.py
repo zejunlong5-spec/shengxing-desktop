@@ -4,7 +4,8 @@
 检查 team_daemon.py 是否存活，死了就重新拉起（分离进程）。
 由 Windows 计划任务 ShengXingTeamDaemonGuard 每 5 分钟调用一次。
 """
-import os, sys, subprocess, datetime
+import os, sys, subprocess, datetime, ctypes
+from ctypes import wintypes
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 APPDATA = os.path.expandvars(r"%APPDATA%\声行")
@@ -24,11 +25,22 @@ def log(msg):
 
 
 def alive(pid):
+    """PID 是否为活着的守护（pythonw.exe）—— 零 spawn（ctypes）"""
     try:
-        out = subprocess.run(["tasklist", "/FI", f"PID eq {pid}"],
-                             capture_output=True, text=True, errors="ignore",
-                             timeout=8).stdout
-        return str(pid) in out
+        kernel32 = ctypes.WinDLL('kernel32', use_last_error=True)
+        psapi = ctypes.WinDLL('psapi', use_last_error=True)
+        kernel32.OpenProcess.restype = wintypes.HANDLE
+        h = kernel32.OpenProcess(0x1000 | 0x0010, False, pid)
+        if not h:
+            return False
+        nb = ctypes.create_unicode_buffer(260)
+        name = ""
+        try:
+            if psapi.GetModuleBaseNameW(h, None, nb, 260):
+                name = nb.value.lower()
+        finally:
+            kernel32.CloseHandle(h)
+        return name == "pythonw.exe"
     except Exception:
         return False
 
