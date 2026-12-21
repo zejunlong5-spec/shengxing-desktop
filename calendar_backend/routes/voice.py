@@ -701,6 +701,19 @@ async def voice_recognize(file: UploadFile = File(...)):
     started = time.perf_counter()
     audio_bytes = await file.read()
     _validate_multipart(audio_bytes, "/api/voice/recognize")
+
+    # ── 前端拦截：录音太短 / 全静音（解决 recognize 79% 快失败）──────
+    # 16kHz 16bit 单声道 = 每秒 32000 bytes
+    # < 0.3s = 用户没说话就提交；全 0 = NVDA 抢麦 / 被静音
+    if len(audio_bytes) < 960:          # < 0.3s
+        record_voice_metric("recognize", success=False,
+                            latency_ms=(time.perf_counter() - started) * 1000)
+        return _fail("没录到声音，请对着麦克风说（录音太短）")
+    if not audio_bytes.strip(b'\x00'):  # 全 0
+        record_voice_metric("recognize", success=False,
+                            latency_ms=(time.perf_counter() - started) * 1000)
+        return _fail("麦克风被静音或被其他程序占用，请检查录音设备")
+
     try:
         asr = await asyncio.to_thread(recognize_audio, audio_bytes)
     except Exception as e:

@@ -554,16 +554,18 @@ async function resolveAppTarget(appId, options) {
     }
   }
 
-  for (const candidate of buildAppCandidates(appId)) {
-    const found = await tryCandidate(candidate)
-    if (found) return found
-  }
+  // ⚠️ 顺序关键：先查 Registry（HKCU 是微信/QQ 自己写的安装路径，最准）
+  //    再扫硬编码 fallback 路径。反过来会命中 C:\Program Files\... 旧版残留！
   for (const [key, valueName] of APP_REGISTRY_KEYS[appId]) {
     const stdout = await queryRegistryValue(key, valueName, options)
     for (const candidate of parseRegistryOutput(appId, stdout, valueName)) {
       const found = await tryCandidate(candidate)
       if (found) return found
     }
+  }
+  for (const candidate of buildAppCandidates(appId)) {
+    const found = await tryCandidate(candidate)
+    if (found) return found
   }
   return ''
 }

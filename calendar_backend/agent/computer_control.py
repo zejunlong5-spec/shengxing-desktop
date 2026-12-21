@@ -178,9 +178,12 @@ _LAUNCH_UNIT_RE = re.compile(
 )
 _COMMAND_SEPARATOR_RE = re.compile(r"[\s，,。!！?？；;：:、]*")
 _STOP_PHRASE_RE = re.compile(
-    r"\s*(?:好了就这样|可以了就这些|没有别的了|我说完了呀|我输完了呀|"
-    r"我说完了|我输完了|我讲完了|没有别的|没别的了|就这些吧|就这样吧|"
-    r"说完了|讲完了|就这些|就这样)\s*"
+    r"[\s，,。!！?？；;]*"
+    r"(?:好了就这样|可以了就这些|没有别的了|"
+    r"我说完[了啦呀啊]?|我输完[了啦呀啊]?|我讲完[了啦呀啊]?|"
+    r"没有别的|没别的了|就这些吧|就这样吧|"
+    r"说完了|讲完了|就这些|就这样)"
+    r"[\s，,。!！?？；;]*"
 )
 # Whisper 偶尔把初始提示词也转写进尾声。只接受提示词本身（或完整默认提示），
 # 不接受任意后续句子，避免把“打开QQ后再……”之类的多意图文本截断执行。
@@ -403,7 +406,7 @@ def parse_command(text: str) -> Optional[Dict[str, Any]]:
         if target in ("一个网页", "个网页", "网页", "一个浏览器"):
             target = "浏览器"
         # Whisper 常在中文词之间插入空格；只忽略空白，不能忽略“音乐/浏览器”等后缀。
-        target_compact = re.sub(r"\s+", "", target).lower()
+        target_compact = re.sub(r"[\s，,。!！?？、；;:：]", "", target).lower()
         for app_id, aliases in APP_ALIASES.items():
             for alias in aliases:
                 if target_compact == re.sub(r"\s+", "", alias).lower():

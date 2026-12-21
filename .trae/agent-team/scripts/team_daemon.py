@@ -56,6 +56,8 @@ TRAIN_TEST = os.path.join(SKILLS, "shengxing-query-train", "scripts", "train_tes
 FLIGHT_TEST = os.path.join(SKILLS, "shengxing-query-flight", "scripts", "flight_test.py")
 MEMORY_TEST = os.path.join(SKILLS, "shengxing-memory-integrity", "scripts", "memory_test_safe.py")
 FUNCTION_CHECK = os.path.join(SKILLS, "shengxing-computer-function-check", "scripts", "check_all.cjs")
+FEATURE_CHECK = os.path.join(SKILLS, "shengxing-computer-function-check", "scripts", "feature_check.py")
+BUILD_AND_PACK = os.path.join(AGENT_TEAM, "scripts", "build_and_pack.py")
 FRONTEND_AUTO = os.path.join(AGENT_TEAM, "scripts", "frontend_auto.py")
 ARCHITECT_AUTO = os.path.join(AGENT_TEAM, "scripts", "architect_auto.py")
 FUNC_CHECK_AUTO = os.path.join(AGENT_TEAM, "scripts", "func_check_auto.py")
@@ -220,6 +222,16 @@ def round_once(state):
         else:
             roles["后端探测"] = {"ts": now(), "status": "IDLE", "detail": "声行未运行，跳过"}
 
+    # ── 版本自动更新（每 5 轮 = 5 分钟检查一次）────────────────
+    # build_and_pack.py 内部判断 git HEAD time vs asar mtime
+    # 差 > 60s 才打，否则跳过（零开销）
+    # 打了只覆盖 asar，不 kill 声行 — 用户下次启动就是新版
+    if rnd % 5 == 0:
+        code_bp, out_bp = run_py(BUILD_AND_PACK, timeout=180, label='版本自动更新')
+        roles["版本更新"] = {"ts": now(), "status": "OK" if code_bp == 0 else "WARN",
+                             "detail": (out_bp.strip().splitlines() or [""])[-1][:100]
+                                       if out_bp.strip() else ("OK" if code_bp == 0 else "FAIL")}
+
     # 前端静态探测 + QA 实时回归（每 30 轮）
     if rnd == 6 or rnd % 30 == 0:
         code, out = run_py(FRONTEND_PROBE, timeout=60)
@@ -232,16 +244,22 @@ def round_once(state):
         else:
             roles["QA回归"] = {"ts": now(), "status": "IDLE", "detail": "声行未运行，跳过"}
 
-        # 电脑控制功能验证师（13 项）
+        # 功能验证师：电脑控制 13 项 + 后端全功能（工具注册/日程/火车票/机票/语音/基础服务）
+        # + feature_check.py（导航/天气/记忆 直接函数验证）
         # 默认 --dry-run：跳过 open_app 避免弹一堆窗口
         # 只有手动跑 pythonw team_daemon.py --force 时才真开应用
         force_flag = "--force" in sys.argv
         code_n, out_n = run_node(FUNCTION_CHECK,
                                  ["--force"] if force_flag else ["--dry-run"],
                                  timeout=120)
-        roles["功能验证师"] = {"ts": now(), "status": "OK" if code_n == 0 else "WARN",
-                               "detail": (out_n.strip().splitlines() or [""])[-1][:80]
-                                         if out_n.strip() else ("OK" if code_n == 0 else "FAIL")}
+        cc_last = (out_n.strip().splitlines() or [""])[-1][:60] if out_n.strip() else ("OK" if code_n == 0 else "FAIL")
+        if ok:
+            code_fc, out_fc = run_py(FEATURE_CHECK, timeout=90)
+            fc_last = (out_fc.strip().splitlines() or [""])[-1][:60] if out_fc.strip() else ("OK" if code_fc == 0 else "FAIL")
+        else:
+            code_fc, fc_last = 1, "声行未运行，跳过"
+        roles["功能验证师"] = {"ts": now(), "status": "OK" if (code_n == 0 and code_fc == 0) else "WARN",
+                               "detail": f"电脑控制 {cc_last} | 导航/天气/记忆 {fc_last}"}
 
         # === 三个"手动派单"角色的自动处理脚本 ===
         # 读 .jsonl 收件箱 → 尝试自动修复 → 清已处理派单

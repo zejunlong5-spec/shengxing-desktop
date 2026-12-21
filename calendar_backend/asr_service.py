@@ -163,23 +163,35 @@ def _reject_non_command(result):
     return AsrResult(text="", confidence=0.0, raw_text=text)
 
 
+_CLOUD_MAX_RETRIES = int(os.getenv("ASR_CLOUD_MAX_RETRIES", "2"))
+
+
 def recognize_audio(audio_bytes: bytes):
-    """在线通道（可选，带熔断）→ 主后端 → vosk；任一步无有效文本都继续降级。"""
+    """在线通道（可选，带熔断 + 超时重试）→ 主后端 → vosk；任一步无有效文本都继续降级。"""
     if _CLOUD is not None and _cloud_breaker.allow():
-        try:
-            cloud_result = _reject_non_command(_CLOUD(audio_bytes))
-            if (getattr(cloud_result, "text", "") or "").strip():
+        last_exc = None
+        for attempt in range(1, _CLOUD_MAX_RETRIES + 1):
+            try:
+                cloud_result = _reject_non_command(_CLOUD(audio_bytes))
+                if (getattr(cloud_result, "text", "") or "").strip():
+                    _cloud_breaker.record_success()
+                    return cloud_result
+                logger.info(f"在线 ASR 无有效文本（第 {attempt} 次），继续/回退本地")
+            except Exception as e:
+                last_exc = e
+                logger.warning(f"在线 ASR 第 {attempt}/{_CLOUD_MAX_RETRIES} 次失败: {type(e).__name__}: {e}")
+                if attempt < _CLOUD_MAX_RETRIES:
+                    time.sleep(1)  # 重试间隔 1s
+            else:
+                # 云通道无异常即视为存活，复位连续失败计数（含空文本/静音场景），利于联网后快速恢复
                 _cloud_breaker.record_success()
-                return cloud_result
-            logger.info("在线 ASR 无有效文本，回退本地识别")
-        except Exception as e:
+                break
+        else:
+            # 重试全耗尽
             _cloud_breaker.record_failure()
             st = _cloud_breaker.state()
             extra = f"（已熔断，{st['remaining_sec']:.0f}s 内直接走本地）" if st["state"] == "open" else ""
-            logger.warning(f"在线 ASR 失败，回退本地识别: {type(e).__name__}: {e}{extra}")
-        else:
-            # 云通道无异常即视为存活，复位连续失败计数（含空文本/静音场景），利于联网后快速恢复
-            _cloud_breaker.record_success()
+            logger.warning(f"在线 ASR 重试 {_CLOUD_MAX_RETRIES} 次耗尽，回退本地识别: {last_exc}{extra}")
     elif _CLOUD is not None:
         logger.debug("在线 ASR 熔断中，跳过云通道，直接本地识别")
     try:

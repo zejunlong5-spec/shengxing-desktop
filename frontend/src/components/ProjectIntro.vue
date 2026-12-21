@@ -331,7 +331,7 @@ const stats = ref({ events: {}, voice: {}, system: {} })
 const statsVisible = ref(false)
 
 // AGENT_TEAM:BEGIN（由 cleaner.py --doc-sync 自动维护，勿手改）
-const agentTeam = { roles: 15, skills: 29, intervalSec: 60, round: 31, updatedAt: '2026-12-21 14:11' }
+const agentTeam = { roles: 15, skills: 30, intervalSec: 60, round: 31, updatedAt: '2026-12-21 14:52' }
 // AGENT_TEAM:END
 
 // 角色分工与调度表（结构稳定，手改后手动跑 doc-sync 同步一次；doc-sync 不会覆盖标记块外的数组）

@@ -14,6 +14,7 @@ INBOX = os.path.join(APPDATA, "role_inbox", "computer-function-check.jsonl")
 LOG = os.path.join(APPDATA, "func_check_auto.log")
 SKILLS = os.path.join(os.path.dirname(os.path.dirname(HERE)), "skills")
 CHECK_CJS = os.path.join(SKILLS, "shengxing-computer-function-check", "scripts", "check_all.cjs")
+FEATURE_PY = os.path.join(SKILLS, "shengxing-computer-function-check", "scripts", "feature_check.py")
 
 CREATE_NO_WINDOW = 0x08000000
 
@@ -94,6 +95,20 @@ def run():
         log(f"  ✅ check_all.cjs 通过 (rc=0)")
     else:
         log(f"  ⚠️  check_all.cjs 未通过 (rc={rc}) — 修复可能不完整")
+
+    # 再跑导航/天气/记忆 直接函数巡检
+    if os.path.exists(FEATURE_PY):
+        log(f"  → 跑 feature_check.py 验证导航/天气/记忆...")
+        try:
+            r2 = subprocess.run([sys.executable, FEATURE_PY], capture_output=True, text=True,
+                                encoding="utf-8", errors="replace", timeout=90,
+                                creationflags=CREATE_NO_WINDOW)
+            out2 = (r2.stdout or "") + (r2.stderr or "")
+            for l in [x.strip() for x in out2.splitlines() if x.strip()][-2:]:
+                log(f"    {l[:120]}")
+            log(f"  {'✅' if r2.returncode == 0 else '⚠️'} feature_check.py rc={r2.returncode}")
+        except Exception as e:
+            log(f"  ⚠️ feature_check.py 运行失败: {e}")
 
     clear_inbox()
     log(f"处理完成，收件箱已清")

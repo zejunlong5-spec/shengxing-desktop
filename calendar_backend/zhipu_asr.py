@@ -20,7 +20,7 @@ from cloud_asr import AsrResult, _to_pcm
 # 默认智谱官方 endpoint；可通过 ZHIPU_ASR_ENDPOINT 覆盖（便于排障/熔断回退测试）。
 _ENDPOINT = os.getenv("ZHIPU_ASR_ENDPOINT", "https://open.bigmodel.cn/api/paas/v4/audio/transcriptions")
 _MODEL = os.getenv("ZHIPU_ASR_MODEL", "glm-asr-2512")
-_TIMEOUT = float(os.getenv("ZHIPU_ASR_TIMEOUT", "8"))
+_TIMEOUT = float(os.getenv("ZHIPU_ASR_TIMEOUT", "15"))  # 默认 15s（之前 8s 太短，网络抖动易超时）
 _MAX_BYTES = 24 * 1024 * 1024
 _MAX_PCM_BYTES = 30 * 16000 * 2
 

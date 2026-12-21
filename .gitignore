@@ -26,6 +26,7 @@ identifier.sqlite
 node_modules/
 dist/
 frontend/dist-electron/
+frontend/app.asar
 build/
 
 # Logs
