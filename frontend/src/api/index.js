@@ -378,3 +378,39 @@ export const getLlmStatus = () => http.get('/llm/status', { silent: true })
 /** 切换 LLM 供应商（即时生效，重启后恢复 .env 默认）。provider ∈ available */
 export const switchLlm = (provider) => http.post('/llm/switch', { provider })
 
+// ---- Phase 4: 工作流录制与回放 ----
+
+/** 开始录制 */
+export const workflowStart = (name, description = '') =>
+  http.post('/workflow/start', { name, description })
+
+/** 停止录制 */
+export const workflowStop = () => http.post('/workflow/stop')
+
+/** 录制状态 */
+export const workflowStatus = () => http.get('/workflow/status')
+
+/** 列出所有工作流 */
+export const workflowList = (limit = 50) => http.get('/workflow/list', { params: { limit } })
+
+/** 查看详情（含 steps） */
+export const workflowGet = (id) => http.get(`/workflow/${id}`)
+
+/** 删除 */
+export const workflowDelete = (id) => http.delete(`/workflow/${id}`)
+
+/** 导出 JSON */
+export const workflowExport = (id) => http.get(`/workflow/${id}/export`)
+
+/** 导入 JSON */
+export const workflowImport = (json, name = null) =>
+  http.post('/workflow/import', { json, ...(name ? { name } : {}) })
+
+/** 回放工作流（慢，可能几秒到几分钟） */
+export const workflowPlay = (id, speed = 1.0, stopOnError = false) =>
+  http.post(`/workflow/${id}/play`, { speed, stop_on_error: stopOnError }, { timeout: 300000 })
+
+/** 录制+执行一步点击 */
+export const workflowRecordClick = (params) =>
+  http.post('/workflow/record-click', params || {})
+

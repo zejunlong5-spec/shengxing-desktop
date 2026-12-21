@@ -46,6 +46,9 @@
         >
           ← 返回首页
         </el-button>
+        <el-button class="settings-btn" @click="workflowOpen = true" title="工作流录制与回放">
+          🎬 工作流
+        </el-button>
         <el-button class="settings-btn" @click="settingsOpen = true" title="显示与无障碍设置">
           ⚙️ 设置
         </el-button>
@@ -159,6 +162,7 @@
 
     <!-- 显示与无障碍设置（标准模式 / 安心模式 + 独立开关） -->
     <SettingsPanel v-model="settingsOpen" />
+    <WorkflowPanel v-model="workflowOpen" />   <!-- Phase 4: 工作流面板 -->
 
     <footer v-show="view !== 'chat' || !settings.isCare" class="app-footer">
       <span>{{ projectInfo.competition }} · {{ projectInfo.stage }} · {{ projectInfo.category }}</span>
@@ -194,6 +198,7 @@ import AgendaPanel from '@/components/AgendaPanel.vue'        // Day4
 import ProjectIntro from '@/components/ProjectIntro.vue'      // 参赛作品介绍页
 import AgentChat from '@/components/AgentChat.vue'           // 智能助手（LLM agent）
 import SettingsPanel from '@/components/SettingsPanel.vue'   // 显示与无障碍设置
+import WorkflowPanel from '@/components/WorkflowPanel.vue'   // Phase 4: 工作流录制回放
 import projectInfo from '@/config/project'
 import logoImg from '@/assets/shengxing-logo.png'
 
@@ -201,6 +206,7 @@ const store = useCalendarStore()
 const convStore = useConversationsStore()   // 智能助手会话（桌宠/助手共用，跨窗口同步）
 const settings = useSettingsStore()        // 显示与无障碍（标准 / 安心模式 + 独立开关）
 const settingsOpen = ref(false)
+const workflowOpen = ref(false)   // Phase 4: 工作流面板
 const { speak, stop: stopSpeech } = useSpeech()
 const cue = useCue()
 const syncStatus = ref('syncing') // syncing | ready | error
