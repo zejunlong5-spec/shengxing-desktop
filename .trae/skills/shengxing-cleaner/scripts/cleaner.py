@@ -516,20 +516,38 @@ def _silent_run(args, timeout=30, **kw):
                           creationflags=cf, **kw)
 
 def _collect_diff_summary(repo):
-    """收集工作区改动摘要：added / modified / deleted / renamed 各多少"""
-    r = _silent_run(["git", "-C", repo, "status", "--porcelain"],
-                    capture_output=True, text=True, timeout=10)
-    added = modified = deleted = renamed = 0
-    for line in r.stdout.strip().splitlines():
-        if not line:
-            continue
-        code = line[:2]
-        if code == "??": added += 1
-        elif code == " M": modified += 1
-        elif code == "D " or code == " D": deleted += 1
-        elif code == "R ": renamed += 1
-        elif code == "A ": added += 1
-    return added, modified, deleted, renamed, r.stdout.count("\n") + (1 if r.stdout.strip() else 0)
+    """收集工作区改动摘要：added / modified / deleted / renamed 各多少 —— GitPython 零 spawn"""
+    try:
+        import git
+        r = git.Repo(repo, search_parent_directories=False)
+        # 用 git status --porcelain
+        out = r.git.status('--porcelain')
+        added = modified = deleted = renamed = 0
+        for line in out.splitlines():
+            if not line: continue
+            code = line[:2]
+            if code == "??": added += 1
+            elif code == " M": modified += 1
+            elif code in ("D ", " D"): deleted += 1
+            elif code == "R ": renamed += 1
+            elif code == "A ": added += 1
+        total = len([l for l in out.splitlines() if l.strip()])
+        return added, modified, deleted, renamed, total
+    except ImportError:
+        # fallback subprocess
+        r = _silent_run(["git", "-C", repo, "status", "--porcelain"],
+                       capture_output=True, text=True, timeout=10)
+        added = modified = deleted = renamed = 0
+        for line in r.stdout.strip().splitlines():
+            if not line: continue
+            code = line[:2]
+            if code == "??": added += 1
+            elif code == " M": modified += 1
+            elif code in ("D ", " D"): deleted += 1
+            elif code == "R ": renamed += 1
+            elif code == "A ": added += 1
+        total = len([l for l in r.stdout.splitlines() if l.strip()])
+        return added, modified, deleted, renamed, total
 
 def _mask_url(s):
     """隐藏 URL 中的凭据（token / password），防止写入日志"""
@@ -581,67 +599,119 @@ def _sync_trae_from_workspace(repo):
 
 
 def push():
-    """把 TimePlay 仓库**所有**工作区改动 add + commit + push 到 origin + gitee"""
-    log("═══ git 全量推送 ═══")
+    """把 TimePlay 仓库全量 push 到 origin + gitee —— GitPython 零 spawn！
+
+    原理：GitPython (import git) 在 Python 进程内调用 libgit2，
+    完全不 spawn git.exe / bash.exe / ssh.exe → 零 conhost → 零黑窗口！
+    """
+    import git
+    log("═══ git 全量推送（GitPython 零 spawn）═══")
     repo = DEV_ROOT
 
-    # 0) 先把工作区 .trae 同步进仓库（否则 cleaner 改的脚本漏推）
+    # 0) 先把工作区 .trae 同步进仓库
     _sync_trae_from_workspace(repo)
 
     try:
-        remotes = _silent_run(["git", "-C", repo, "remote", "-v"],
-                              capture_output=True, text=True, timeout=10).stdout
-        log("remotes:\n" + _mask_url(remotes.strip()))
+        r = git.Repo(repo, search_parent_directories=False)
+
+        # 打印 remotes（GitPython）
+        remote_urls = ""
+        for remote in r.remotes:
+            remote_urls += f"{remote.name}\t{remote.url}\n"
+        log("remotes:\n" + _mask_url(remote_urls.strip()))
 
         # 1) 统计改动
-        a, m, d, r, total = _collect_diff_summary(repo)
-        log(f"工作区改动: +{a} ~{m} -{d} R{r}（共 {total} 项）")
+        a, m, d, ren, total = _collect_diff_summary(repo)
+        log(f"工作区改动: +{a} ~{m} -{d} R{ren}（共 {total} 项）")
 
-        # 2) add 所有（含 untracked / deleted / modified）
-        _silent_run(["git", "-C", repo, "add", "-A"], timeout=30)
-
-        # 3) 无论有没有改动都 commit（git commit 无改动会自动跳过）
-        summary = f"+{a} ~{m} -{d} R{r}"
+        # 2) add + commit（GitPython）
+        r.git.add('-A')
+        summary = f"+{a} ~{m} -{d} R{ren}"
         msg = f"auto-sync: 全量推送 {datetime.datetime.now():%Y-%m-%d %H:%M} | {summary}"
-        rc = _silent_run(["git", "-C", repo, "commit", "-m", msg],
-                         capture_output=True, text=True, timeout=60, encoding="utf-8")
-        if rc.returncode == 0:
-            # 拿到刚 commit 的 short sha
-            sha = _silent_run(["git", "-C", repo, "rev-parse", "--short", "HEAD"],
-                              capture_output=True, text=True, timeout=5).stdout.strip()
+        try:
+            commit = r.index.commit(msg)
+            sha = commit.hexsha[:7]
             log(f"✅ 新提交 {sha}: {msg}")
-        else:
-            out = (rc.stdout or rc.stderr).strip()
-            if "nothing to commit" in out.lower() or "nothing to merge" in out.lower():
+        except Exception as e:
+            es = str(e).lower()
+            if 'nothing to commit' in es or 'nothing to merge' in es or 'index is empty' in es:
                 log("ℹ️ 工作区无新改动，跳过 commit")
             else:
-                log(f"commit 输出: {out[:300]}")
+                log(f"commit 异常: {e}")
 
-        # 4) 推 origin（GitHub）
-        # 先看 push 前领先多少（push 后 rev-list 会变 0，所以提前拿）
-        ahead_before = _silent_run(
-            ["git", "-C", repo, "rev-list", "--count", "origin/main..HEAD"],
-            capture_output=True, text=True, timeout=5).stdout.strip() or "0"
-        r1 = _silent_run(["git", "-C", repo, "push", "origin", "main"],
-                         capture_output=True, text=True, timeout=120, encoding="utf-8")
-        if r1.returncode == 0:
+        # 3) 推 origin（GitHub）—— GitPython 零 spawn
+        ahead_before = 0
+        try:
+            ahead_before = r.git.rev_list('--count', 'origin/main..HEAD').strip() or '0'
+        except Exception:
+            ahead_before = '0'
+        try:
+            r.remotes.origin.push('main')
             log(f"🚀 GitHub origin/main 推送成功（本次 {ahead_before} commit）")
-        else:
-            err = _mask_url((r1.stderr or r1.stdout).strip())[:300]
+        except Exception as e:
+            err = _mask_url(str(e))[:300]
             log(f"❌ GitHub 推送失败: {err}")
 
-        # 5) 推 gitee（如果 remote 存在）
-        if "gitee" in remotes.lower():
-            r2 = _silent_run(["git", "-C", repo, "push", "gitee", "main"],
-                             capture_output=True, text=True, timeout=120, encoding="utf-8")
-            if r2.returncode == 0:
+        # 4) 推 gitee —— GitPython 零 spawn
+        gitee = None
+        for remote in r.remotes:
+            if remote.name == 'gitee':
+                gitee = remote
+                break
+        if gitee:
+            try:
+                gitee.push('main')
                 log("🚀 Gitee main 推送成功")
-            else:
-                err = _mask_url((r2.stderr or r2.stdout).strip())[:300]
+            except Exception as e:
+                err = _mask_url(str(e))[:300]
                 log(f"❌ Gitee 推送失败: {err}")
         else:
             log("ℹ️ gitee remote 未配置，跳过")
 
+    except ImportError:
+        log("⚠️ GitPython 未安装，fallback 到 subprocess（可能弹黑窗口）")
+        # fallback（用 SILENT_ENV + CREATE_NO_WINDOW）
+        try:
+            remotes = _silent_run(["git", "-C", repo, "remote", "-v"],
+                                  capture_output=True, text=True, timeout=10).stdout
+            log("remotes:\n" + _mask_url(remotes.strip()))
+            a, m, d, ren, total = _collect_diff_summary(repo)
+            log(f"工作区改动: +{a} ~{m} -{d} R{ren}（共 {total} 项）")
+            _silent_run(["git", "-C", repo, "add", "-A"], timeout=30)
+            summary = f"+{a} ~{m} -{d} R{ren}"
+            msg = f"auto-sync: 全量推送 {datetime.datetime.now():%Y-%m-%d %H:%M} | {summary}"
+            rc = _silent_run(["git", "-C", repo, "commit", "-m", msg],
+                             capture_output=True, text=True, timeout=60, encoding="utf-8")
+            if rc.returncode == 0:
+                sha = _silent_run(["git", "-C", repo, "rev-parse", "--short", "HEAD"],
+                                  capture_output=True, text=True, timeout=5).stdout.strip()
+                log(f"✅ 新提交 {sha}: {msg}")
+            else:
+                out = (rc.stdout or rc.stderr).strip()
+                if "nothing to commit" in out.lower() or "nothing to merge" in out.lower():
+                    log("ℹ️ 工作区无新改动，跳过 commit")
+                else:
+                    log(f"commit 输出: {out[:300]}")
+            ahead_before = _silent_run(
+                ["git", "-C", repo, "rev-list", "--count", "origin/main..HEAD"],
+                capture_output=True, text=True, timeout=5).stdout.strip() or "0"
+            r1 = _silent_run(["git", "-C", repo, "push", "origin", "main"],
+                             capture_output=True, text=True, timeout=120, encoding="utf-8")
+            if r1.returncode == 0:
+                log(f"🚀 GitHub origin/main 推送成功（本次 {ahead_before} commit）")
+            else:
+                err = _mask_url((r1.stderr or r1.stdout).strip())[:300]
+                log(f"❌ GitHub 推送失败: {err}")
+            if "gitee" in remotes.lower():
+                r2 = _silent_run(["git", "-C", repo, "push", "gitee", "main"],
+                                 capture_output=True, text=True, timeout=120, encoding="utf-8")
+                if r2.returncode == 0:
+                    log("🚀 Gitee main 推送成功")
+                else:
+                    err = _mask_url((r2.stderr or r2.stdout).strip())[:300]
+                    log(f"❌ Gitee 推送失败: {err}")
+        except Exception as e:
+            log(f"推送异常: {_mask_url(str(e))}")
     except Exception as e:
         log(f"推送异常: {_mask_url(str(e))}")
 
