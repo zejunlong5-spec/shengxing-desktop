@@ -2,28 +2,37 @@
 
 ## 定位
 
-声行**全功能**的端到端质量守门人（不只是电脑控制）。每 30 轮由守护调度一次，确定性验证声行所有用户可见能力是否可用，失败自动派单。
+声行**全功能**的端到端质量守门人。每 30 轮由守护调度一次，用确定性脚本（不调 LLM）验证声行所有用户可见能力是否可用，失败自动派单。
 
-## 实际做什么
+**覆盖 10 大能力域，40+ 检查项**：电脑控制、智能助手工具注册、导航、记录日程（CRUD+冲突+富化）、预定火车票、预定飞机票、天气、记忆、语音（ASR+TTS）、基础服务。
+
+## 能力全景
+
+| 能力域 | 检查项 | 方式 |
+|--------|--------|------|
+| 🖥️ 电脑控制 | 6 应用 + 6 媒体 + 截图 = 13 项 | `computerControl.cjs executeAction` |
+| 🛠️ 智能助手工具 | 16 个关键工具注册是否齐全 | `GET /api/agent/tools` 清单比对 |
+| 📅 记录日程 | 创建 → 查询 → 修改 → 冲突检测 → 删除 → 日历富化 | `/api/events` + `/api/events/enrich` |
+| 🚄 预定火车票 | 车站解析 + 查票（武汉→北京 明天） | `/api/stations/resolve` + `/api/agenda/query-trains` |
+| ✈️ 预定飞机票 | 配置 + 查票（武汉→北京 明天）+ 航班动态 | `/api/flights/config` + `/search` + `/status` |
+| 🧭 导航 | 驾车/步行链接 + 地理编码 + 附近 POI | `map_tools.py` 直接调 |
+| 🌤️ 天气 | 北京实时天气（Open-Meteo 免 key） | `tools._query_weather` |
+| 🧠 记忆 | `user_memory` 表可读（只读不写） | SQLite 只读查询 |
+| 🎤 语音 | ASR 管道状态 + TTS 音色列表 | `/api/voice/asr/status` + `/voices` |
+| ⚙️ 基础服务 | 健康 / LLM / 统计 / 路由 / 站点 / 会话 / 新闻 | 各 HTTP 接口 |
+
+## 实际执行
+
+两个脚本互补（导航/天气/记忆无独立 HTTP 路由，需直接 import 后端函数）：
 
 ```bash
-node .trae/skills/shengxing-computer-function-check/scripts/check_all.cjs --dry-run
-python .trae/skills/shengxing-computer-function-check/scripts/feature_check.py
+# 脚本 1：电脑控制 + 后端全功能（HTTP API）
+node check_all.cjs --dry-run          # 守护默认：跳过 open_app，不弹窗
+node check_all.cjs --force            # 手动全量：真开 6 应用 + 6 媒体 + 截图
+
+# 脚本 2：导航 / 天气 / 记忆（直接调后端 Python 函数）
+python feature_check.py               # 只读，不联网除地理编码/天气/POI
 ```
-
-**check_all.cjs**：
-- **电脑控制**：6 个应用（wechat/qq/browser/notepad/calculator/explorer，仅 `--force` 真开）+ 6 个媒体控制 + 截图
-- **智能助手工具注册**：16 个关键工具是否齐全（导航/附近/定位、日程增删改查、火车票、机票、航班动态、天气、记忆、读网页、时间）
-- **记录日程**：创建 → 查询 → 修改 → 冲突检测 → 删除 → 日历富化（农历/节气）
-- **预定火车票**：车站解析（武汉）+ 查票（武汉→北京 明天）
-- **预定飞机票**：机票配置 + 查票（武汉→北京 明天）+ 航班动态（飞常准可选）
-- **语音**：ASR 管道状态 + TTS 音色列表
-- **基础服务**：健康 / LLM 状态 / 成果统计 / 本地路由健康 / 站点城市 / 会话列表 / 新闻热点
-
-**feature_check.py**（导航/天气/记忆没有独立 HTTP 路由，直接 import 后端函数）：
-- **导航**：导航链接生成（驾车/步行）、地理编码（北京西站）、附近搜索（北京·餐厅）
-- **天气**：查北京实时天气（Open-Meteo）
-- **记忆**：`user_memory` 表只读检查（不写用户数据）
 
 ## 怎么协作
 
