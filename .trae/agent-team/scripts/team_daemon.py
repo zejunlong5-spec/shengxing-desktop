@@ -56,6 +56,9 @@ TRAIN_TEST = os.path.join(SKILLS, "shengxing-query-train", "scripts", "train_tes
 FLIGHT_TEST = os.path.join(SKILLS, "shengxing-query-flight", "scripts", "flight_test.py")
 MEMORY_TEST = os.path.join(SKILLS, "shengxing-memory-integrity", "scripts", "memory_test_safe.py")
 FUNCTION_CHECK = os.path.join(SKILLS, "shengxing-computer-function-check", "scripts", "check_all.cjs")
+FRONTEND_AUTO = os.path.join(AGENT_TEAM, "scripts", "frontend_auto.py")
+ARCHITECT_AUTO = os.path.join(AGENT_TEAM, "scripts", "architect_auto.py")
+FUNC_CHECK_AUTO = os.path.join(AGENT_TEAM, "scripts", "func_check_auto.py")
 
 def now():
     return datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
@@ -68,7 +71,13 @@ def log(msg):
             f.write(line + "\n")
     except Exception:
         pass
-    print(line)
+    # pythonw.exe 无控制台，print 会触发 GBK/emoji 编码异常导致 daemon crash
+    # 只有 debug 模式（--once 跑在 python.exe 上）才需要 print
+    if PY.endswith("python.exe") or "--once" in sys.argv or "--status" in sys.argv:
+        try:
+            print(line)
+        except Exception:
+            pass
 
 def _find_node():
     """硬编码 node.exe 定位：优先 Trae 自带的，fallback PATH 找"""
@@ -114,16 +123,17 @@ def run_py(path, args=(), timeout=90):
         return 1, str(e)
 
 def run_node(path, args=(), timeout=90):
-    """静默运行 node 脚本，不弹终端窗口。硬编码 Trae node.exe + CREATE_NO_WINDOW + windowsHide 双保险。"""
+    """静默运行 node 脚本，不弹终端窗口。硬编码 Trae node.exe + CREATE_NO_WINDOW + STARTUPINFO 三重保险。"""
     if not os.path.exists(path):
         return 1, f"脚本不存在: {path}"
     creationflags = CREATE_NO_WINDOW if sys.platform == "win32" else 0
+    startupinfo = subprocess.STARTUPINFO(dwFlags=0x00000001, wShowWindow=0) if sys.platform == "win32" else None
+    # 注意：windowsHide 是 Popen 参数，subprocess.run 不支持！
     try:
         r = subprocess.run([NODE, path] + list(args), capture_output=True, text=True,
                            encoding="utf-8", errors="replace", timeout=timeout,
                            creationflags=creationflags,
-                           startupinfo=subprocess.STARTUPINFO(dwFlags=0x00000001, wShowWindow=0) if sys.platform == "win32" else None,
-                           windowsHide=True if sys.platform == "win32" else False)
+                           startupinfo=startupinfo)
         out = (r.stdout or "") + (r.stderr or "")
         return r.returncode, out
     except Exception as e:
@@ -228,6 +238,18 @@ def round_once(state):
         roles["功能验证师"] = {"ts": now(), "status": "OK" if code_n == 0 else "WARN",
                                "detail": (out_n.strip().splitlines() or [""])[-1][:80]
                                          if out_n.strip() else ("OK" if code_n == 0 else "FAIL")}
+
+        # === 三个"手动派单"角色的自动处理脚本 ===
+        # 读 .jsonl 收件箱 → 尝试自动修复 → 清已处理派单
+        code_f, out_f = run_py(FRONTEND_AUTO, ["--once"], timeout=30)
+        roles["frontend_auto"] = {"ts": now(), "status": "OK" if code_f == 0 else "WARN",
+                                   "detail": (out_f.strip().splitlines() or [""])[-1][:80]}
+        code_a, out_a = run_py(ARCHITECT_AUTO, ["--once"], timeout=30)
+        roles["architect_auto"] = {"ts": now(), "status": "OK" if code_a == 0 else "WARN",
+                                    "detail": (out_a.strip().splitlines() or [""])[-1][:80]}
+        code_c, out_c = run_py(FUNC_CHECK_AUTO, ["--once"], timeout=120)
+        roles["func_check_auto"] = {"ts": now(), "status": "OK" if code_c == 0 else "WARN",
+                                     "detail": (out_c.strip().splitlines() or [""])[-1][:80]}
 
     # 每 360 轮（6h）：GitHub 侦察
     if rnd == 7 or rnd % 360 == 0:
