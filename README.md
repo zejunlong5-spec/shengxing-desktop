@@ -17,6 +17,21 @@
 | 🤖 **Agent 工具链** | LLM 三供应商可切换（智谱/DeepSeek/通义千问），16 个工具 |
 | 🧭 **剪贴板入口** | 复制文字自动唤起，无需手动打开 |
 | 🛡️ **规则兜底** | 参数确认 + 写回前二次确认，防止 LLM 幻觉误操作 |
+| 🧑‍🤝‍🧑 **AgentTeam 协作** | 14 个角色 × 25 个 Skill + 每 60 秒一轮后台守护，自动巡检/清理/整理/双端推送 |
+
+## AgentTeam 协作开发体系
+
+声行的开发与运维由一套 **14 角色 × 25 Skill** 的 AgentTeam 实时协同体系承担，不靠人工逐项触发：
+
+| 能力 | 说明 |
+|------|------|
+| 14 个角色 | 经理 / 清理师 / 巡警 / 后端 / 前端 / QA / 语音 / 安全 / 发布 / 文档 / AI 训练 / 记忆训练 / 优化师 / 角色守护 |
+| 实时守护 | `team_daemon.py` 每 60s 一轮：5min 巡警、10min 清理 + 后端探测、15min 角色守护、30min 整理 + 前端/QA、60min 语音/安全/发布/文档/训练、6h GitHub 侦察、12h 出行/记忆 E2E |
+| 共享知识库 | `team_knowledge_base.md` 统一事实与铁律；`role_inbox/` 异常派单，`team_events.jsonl` 事件流 |
+| 安全边界 | 后台巡检只读、不杀进程；改进先入 `patch_queue`，声行软件重启后生效；清理师只清白名单缓存 |
+| 双端同步 | 每 30min 自动 `git add -A → commit → push` 到 GitHub 与 Gitee |
+
+AgentTeam 编排文件位于工作区 `.trae/agent-team/`（`COORDINATOR.md` / `roles/` / `scripts/`），各角色专属 Skill 在 `.trae/skills/`。
 
 ## 技术栈
 
@@ -34,6 +49,10 @@
 
 ```
 TimePlay/
+├── .trae/                 # 项目级 Skill 与规格
+│   ├── skills/            # shengxing-* 项目 Skill
+│   └── specs/             # 需求与验收规格
+│
 ├── frontend/              # Electron + Vue 3 前端
 │   ├── electron/          # 主进程 (main.cjs)
 │   ├── src/
@@ -54,6 +73,8 @@ TimePlay/
 │
 └── assets/                # 桌宠 PNG（17 个状态）+ app-icon.ico
 ```
+
+> AgentTeam 协作体系位于工作区 `.trae/agent-team/`（`COORDINATOR.md` / `roles/` / `scripts/team_daemon.py` 等），14 个角色与 25 个 Skill 的绑定与调度见该目录。
 
 ## 测试状态
 
