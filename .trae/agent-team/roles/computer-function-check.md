@@ -36,3 +36,9 @@ node .trae/skills/shengxing-computer-function-check/scripts/check_all.cjs
 - 报告: `%APPDATA%\声行\computer_function_report.md`
 - 派单: `role_inbox/角色守护.jsonl`（JSONL 追加）
 - 事件流: `team_events.jsonl`（永不删）
+
+## 知识库入口（角色守护自动补充）
+
+- 共享 `team_knowledge_base.md`
+- 历史情报 `%APPDATA%\声行\team_history_digest.md`
+- 上岗前先跑 `team_history_digest.py` 看历史

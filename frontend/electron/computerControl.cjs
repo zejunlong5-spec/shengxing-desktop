@@ -254,8 +254,15 @@ public class Win32Act {
     Write-Host "Activated existing $appName (hwnd=$hwnd)"
     exit 0
   }
-  # 进程存在但找不到主窗口（可能刚启动/加载中）→ 也别再开新实例，等它自己出来
-  Write-Host "Process $appName exists but no visible window yet, waiting..."
+  # 进程存在但 MainWindowHandle=0 + EnumWindows 也找不到可见顶层窗口
+  # （微信/QQ 托盘图标是 Shell_NotifyIcon 机制，不在 EnumWindows 扫描范畴）
+  # 托盘进程不持有主窗口 → 强杀所有同 appName 进程 + Start-Process
+  # → 新实例启动时会弹主窗口（已登录态由微信/QQ 本地 session 缓存保留）
+  Write-Host "Process $appName in tray (no visible window) — force restart"
+  Get-Process -Name $appName -ErrorAction SilentlyContinue | Stop-Process -Force
+  Start-Sleep -Milliseconds 500
+  Start-Process -FilePath $target
+  Write-Host "Force-launched new $appName"
   exit 0
 }
 Start-Process -FilePath $target
