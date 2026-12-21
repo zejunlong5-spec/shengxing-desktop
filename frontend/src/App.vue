@@ -49,6 +49,9 @@
         <el-button class="settings-btn" @click="workflowOpen = true" title="工作流录制与回放">
           🎬 工作流
         </el-button>
+        <el-button class="settings-btn" @click="signOpen = true" title="手语识别（MediaPipe Hands）">
+          🤟 手语
+        </el-button>
         <el-button class="settings-btn" @click="settingsOpen = true" title="显示与无障碍设置">
           ⚙️ 设置
         </el-button>
@@ -164,6 +167,18 @@
     <SettingsPanel v-model="settingsOpen" />
     <WorkflowPanel v-model="workflowOpen" />   <!-- Phase 4: 工作流面板 -->
 
+    <!-- Phase 6: 手语识别面板 -->
+    <el-dialog
+      v-model="signOpen"
+      title="🤟 手语识别 · MediaPipe Hands"
+      width="min(1000px, 96vw)"
+      top="4vh"
+      :close-on-click-modal="false"
+      destroy-on-close
+    >
+      <SignPanel @close="signOpen = false" />
+    </el-dialog>
+
     <footer v-show="view !== 'chat' || !settings.isCare" class="app-footer">
       <span>{{ projectInfo.competition }} · {{ projectInfo.stage }} · {{ projectInfo.category }}</span>
       <span>{{ projectInfo.name }}</span>
@@ -199,6 +214,7 @@ import ProjectIntro from '@/components/ProjectIntro.vue'      // 参赛作品介
 import AgentChat from '@/components/AgentChat.vue'           // 智能助手（LLM agent）
 import SettingsPanel from '@/components/SettingsPanel.vue'   // 显示与无障碍设置
 import WorkflowPanel from '@/components/WorkflowPanel.vue'   // Phase 4: 工作流录制回放
+import SignPanel from '@/components/SignPanel.vue'           // Phase 6: 手语识别 MediaPipe
 import projectInfo from '@/config/project'
 import logoImg from '@/assets/shengxing-logo.png'
 
@@ -207,6 +223,7 @@ const convStore = useConversationsStore()   // 智能助手会话（桌宠/助�
 const settings = useSettingsStore()        // 显示与无障碍（标准 / 安心模式 + 独立开关）
 const settingsOpen = ref(false)
 const workflowOpen = ref(false)   // Phase 4: 工作流面板
+const signOpen = ref(false)       // Phase 6: 手语识别面板
 const { speak, stop: stopSpeech } = useSpeech()
 const cue = useCue()
 const syncStatus = ref('syncing') // syncing | ready | error

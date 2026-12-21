@@ -414,3 +414,20 @@ export const workflowPlay = (id, speed = 1.0, stopOnError = false) =>
 export const workflowRecordClick = (params) =>
   http.post('/workflow/record-click', params || {})
 
+// ---- Phase 6: 手语识别 ----
+
+/** 查询手语 MediaPipe 引擎状态。dev 时会主动探测，失败返回 available=false + error。 */
+export const getSignStatus = (config = {}) =>
+  http.get('/sign/status', { silent: true, ...config })
+
+/** 把一帧图片（base64 jpeg/png）发给后端检测手部 21 关键点。
+ *  classify=true 时同时返回启发式静态手势分类结果。
+ *  data.hands[] = [{ handedness, landmarks:[{x,y,z}×21] }]
+ *  data.gestures[] = [{ label, zh, finger_extended, confidence }]（classify=true 才有） */
+export const detectSignFrame = (frameBase64, classify = true, config = {}) =>
+  http.post('/sign/detect', { frame_base64: frameBase64, classify }, {
+    timeout: 15000,
+    silent: true,  // 实时流里单帧失败不弹全局 toast
+    ...config,
+  })
+
