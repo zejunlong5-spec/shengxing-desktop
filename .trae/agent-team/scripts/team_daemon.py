@@ -7,8 +7,7 @@
   python team_daemon.py --status            # 查看实时状态
   python team_daemon.py --stop              # 停止后台进程
 """
-import os, sys, time, json, subprocess, datetime, urllib.request, socket, ctypes
-from ctypes import wintypes
+import os, sys, time, json, subprocess, datetime, urllib.request, socket
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 AGENT_TEAM = os.path.dirname(HERE)
@@ -56,87 +55,10 @@ OPTIMIZER_PROBE = os.path.join(AGENT_TEAM, "scripts", "optimizer_probe.py")
 TRAIN_TEST = os.path.join(SKILLS, "shengxing-query-train", "scripts", "train_test.py")
 FLIGHT_TEST = os.path.join(SKILLS, "shengxing-query-flight", "scripts", "flight_test.py")
 MEMORY_TEST = os.path.join(SKILLS, "shengxing-memory-integrity", "scripts", "memory_test_safe.py")
+FUNCTION_CHECK = os.path.join(SKILLS, "shengxing-computer-function-check", "scripts", "check_all.cjs")
 
 def now():
     return datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-
-# ── 零 spawn 的进程枚举（ctypes 直接调 Windows API，不拉起任何 console 程序）──
-def _ctypes_enum(target_names):
-    """返回 {pid: {'parent': parent_pid, 'name': name}} 只包含 target_names 里的"""
-    out = {}
-    try:
-        kernel32 = ctypes.WinDLL('kernel32', use_last_error=True)
-        psapi = ctypes.WinDLL('psapi', use_last_error=True)
-        kernel32.OpenProcess.restype = wintypes.HANDLE
-        kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
-        arr = (wintypes.DWORD * 4096)()
-        cb = wintypes.DWORD()
-        if not psapi.EnumProcesses(ctypes.byref(arr), ctypes.sizeof(arr), ctypes.byref(cb)):
-            return out
-        count = cb.value // ctypes.sizeof(wintypes.DWORD)
-        ptr_size = ctypes.sizeof(ctypes.c_void_p)
-        parent_offset = 40 if ptr_size == 8 else 16
-        PROCESS_QUERY_LIMITED = 0x1000 | 0x0010
-        nt = ctypes.WinDLL('ntdll', use_last_error=True)
-        for i in range(count):
-            pid = arr[i]
-            if pid in (0, 4): continue
-            h = kernel32.OpenProcess(PROCESS_QUERY_LIMITED, False, pid)
-            if not h: continue
-            nb = ctypes.create_unicode_buffer(260)
-            name = ""
-            pp = 0
-            try:
-                if psapi.GetModuleBaseNameW(h, None, nb, 260):
-                    name = nb.value
-                    if name.lower() in target_names:
-                        pbi = ctypes.create_string_buffer(48)
-                        n = wintypes.DWORD()
-                        if nt.NtQueryInformationProcess(h, 0, pbi, 48, ctypes.byref(n)) == 0:
-                            pp = ctypes.cast(
-                                ctypes.addressof(pbi) + parent_offset,
-                                ctypes.POINTER(wintypes.DWORD)
-                            )[0]
-                        out[pid] = {'parent': pp, 'name': name}
-            finally:
-                kernel32.CloseHandle(h)
-    except Exception:
-        pass
-    return out
-
-
-def kill_doubao_console():
-    """零 spawn 止血：杀豆包 MCP Helper 拉起的 cmd.exe / powershell.exe / node.exe
-    每轮守护都跑（1ms 完成，守护本身 pythonw.exe，完全静默）
-    """
-    by_pid = _ctypes_enum({'doubao.exe', 'doubaowork.exe',
-                           'cmd.exe', 'powershell.exe', 'node.exe'})
-    doubao_pids = {pid for pid, v in by_pid.items() if v['name'].lower() in ('doubao.exe', 'doubaowork.exe')}
-    if not doubao_pids:
-        return 0  # 豆包没跑，省得跑 taskkill
-
-    # 找 parent 链里有豆包的
-    def is_doubao_chain(pid, visited=None):
-        if visited is None: visited = set()
-        if pid in visited or pid == 0 or pid not in by_pid: return False
-        visited.add(pid)
-        if pid in doubao_pids: return True
-        return is_doubao_chain(by_pid[pid]['parent'], visited)
-
-    kills = [pid for pid, v in by_pid.items()
-             if v['name'].lower() in ('cmd.exe', 'powershell.exe', 'node.exe')
-             and is_doubao_chain(pid)]
-    if not kills:
-        return 0
-
-    for pid in kills:
-        try:
-            subprocess.run(["taskkill", "/F", "/T", "/PID", str(pid)],
-                           capture_output=True, timeout=6,
-                           creationflags=CREATE_NO_WINDOW)
-        except Exception:
-            pass
-    return len(kills)
 
 def log(msg):
     os.makedirs(APPDATA, exist_ok=True)
@@ -165,6 +87,20 @@ def run_py(path, args=(), timeout=90):
     except Exception as e:
         return 1, str(e)
 
+def run_node(path, args=(), timeout=90):
+    """静默运行 node 脚本，不弹终端窗口。computerControl.cjs 相关脚本必须走 node。"""
+    if not os.path.exists(path):
+        return 1, f"脚本不存在: {path}"
+    creationflags = CREATE_NO_WINDOW if sys.platform == "win32" else 0
+    try:
+        r = subprocess.run(["node", path] + list(args), capture_output=True, text=True,
+                           encoding="utf-8", errors="replace", timeout=timeout,
+                           creationflags=creationflags)
+        out = (r.stdout or "") + (r.stderr or "")
+        return r.returncode, out
+    except Exception as e:
+        return 1, str(e)
+
 def emit_event(target, severity, msg):
     os.makedirs(INBOX_DIR, exist_ok=True)
     rec = {"ts": now(), "target": target, "severity": severity, "msg": msg}
@@ -184,11 +120,6 @@ def backend_health():
     except Exception as e:
         return False, f"连不上: {e}"
 
-def app_running():
-    """声行.exe 是否在运行 —— 零 spawn（ctypes）"""
-    procs = _ctypes_enum({'声行.exe', 'shengxing.exe'})
-    return bool(procs)
-
 def inbox_counts():
     out = {}
     if os.path.isdir(INBOX_DIR):
@@ -201,13 +132,16 @@ def inbox_counts():
                     pass
     return out
 
-def round_once(state):
-    # ── 每轮零 spawn 止血：杀豆包拉起的 cmd/powershell/node ──
-    # 守护本身 pythonw.exe，ctypes 枚举 1ms 完成，taskkill 加 CREATE_NO_WINDOW
-    mcp_killed = kill_doubao_console()
-    if mcp_killed:
-        log(f"  [止血] 杀掉豆包拉起的 {mcp_killed} 个 console 宿主")
+def app_running():
+    """声行.exe 是否在运行（与后端探活互补，区分正常关闭 vs 后端挂了）"""
+    try:
+        out = subprocess.run(["tasklist", "/FI", "IMAGENAME eq 声行.exe"],
+                             capture_output=True, text=True, errors="ignore", timeout=8).stdout
+        return "声行.exe" in out
+    except Exception:
+        return False
 
+def round_once(state):
     rnd = state.get("round", 0) + 1
     state["round"] = rnd
     roles = state.setdefault("roles", {})
@@ -259,6 +193,13 @@ def round_once(state):
                                "detail": (out.strip().splitlines() or [""])[-1][:80]}
         else:
             roles["QA回归"] = {"ts": now(), "status": "IDLE", "detail": "声行未运行，跳过"}
+
+        # 电脑控制功能验证师（13 项：6 应用 + 6 媒体 + 截图）
+        # 用 node 跑 .cjs（直接 require computerControl.cjs → executeAction）
+        code_n, out_n = run_node(FUNCTION_CHECK, timeout=120)
+        roles["功能验证师"] = {"ts": now(), "status": "OK" if code_n == 0 else "WARN",
+                               "detail": (out_n.strip().splitlines() or [""])[-1][:80]
+                                         if out_n.strip() else ("OK" if code_n == 0 else "FAIL")}
 
     # 每 360 轮（6h）：GitHub 侦察
     if rnd == 7 or rnd % 360 == 0:
@@ -325,24 +266,9 @@ def round_once(state):
     return state
 
 def alive(pid):
-    """PID 是否为活着的守护（pythonw.exe）—— 零 spawn（ctypes）
-    关键：必须同时检查进程名，防止 Windows PID 重用导致误判！
-    """
     try:
-        kernel32 = ctypes.WinDLL('kernel32', use_last_error=True)
-        psapi = ctypes.WinDLL('psapi', use_last_error=True)
-        kernel32.OpenProcess.restype = wintypes.HANDLE
-        h = kernel32.OpenProcess(0x1000 | 0x0010, False, pid)
-        if not h:
-            return False
-        nb = ctypes.create_unicode_buffer(260)
-        name = ""
-        try:
-            if psapi.GetModuleBaseNameW(h, None, nb, 260):
-                name = nb.value.lower()
-        finally:
-            kernel32.CloseHandle(h)
-        return name == "pythonw.exe"
+        out = subprocess.run(["tasklist", "/FI", f"PID eq {pid}"], capture_output=True, text=True, timeout=8).stdout
+        return str(pid) in out
     except Exception:
         return False
 
