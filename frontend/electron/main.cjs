@@ -547,10 +547,15 @@ function resolveBackendLauncher(backendDir) {
     const p = process.env.VOICE_CALENDAR_PYTHON
     if (fs.existsSync(p)) return { cmd: p, args: [], label: 'env VOICE_CALENDAR_PYTHON=' + p }
   }
+  // 优先选 pythonw.exe（无控制台，不弹黑窗口）
+  const runtimePyw = path.join(backendDir, 'python-runtime', 'pythonw.exe')
+  if (fs.existsSync(runtimePyw)) return { cmd: runtimePyw, args: [], label: 'packaged python-runtime pythonw.exe ' + runtimePyw }
   const runtimePy = path.join(backendDir, 'python-runtime', 'python.exe')
-  if (fs.existsSync(runtimePy)) return { cmd: runtimePy, args: [], label: 'packaged python-runtime ' + runtimePy }
+  if (fs.existsSync(runtimePy)) return { cmd: runtimePy, args: [], label: 'packaged python-runtime python.exe ' + runtimePy }
+  const venvPyw = path.join(backendDir, '.venv', 'Scripts', 'pythonw.exe')
+  if (fs.existsSync(venvPyw)) return { cmd: venvPyw, args: [], label: 'venv pythonw.exe ' + venvPyw }
   const venvPy = path.join(backendDir, '.venv', 'Scripts', 'python.exe')
-  if (fs.existsSync(venvPy)) return { cmd: venvPy, args: [], label: 'venv ' + venvPy }
+  if (fs.existsSync(venvPy)) return { cmd: venvPy, args: [], label: 'venv python.exe ' + venvPy }
   const uv = findExecutable('uv')
   if (uv) {
     const reqFile = path.join(backendDir, 'requirements.txt')
@@ -559,7 +564,7 @@ function resolveBackendLauncher(backendDir) {
     args.push('python')
     return { cmd: uv, args, label: 'uv run (自愈建环境)' }
   }
-  for (const name of ['python', 'py']) {
+  for (const name of ['pythonw', 'python', 'py']) {
     const exe = findExecutable(name)
     if (exe) return { cmd: exe, args: [], label: 'system ' + name + ' (' + exe + ')' }
   }
