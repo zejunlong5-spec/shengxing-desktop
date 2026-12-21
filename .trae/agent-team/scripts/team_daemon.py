@@ -347,6 +347,7 @@ def alive(pid):
         return False
 
 def daemon():
+    import traceback
     os.makedirs(APPDATA, exist_ok=True)
     if os.path.exists(PIDFILE):
         try:
@@ -369,7 +370,7 @@ def daemon():
         try:
             state = round_once(state)
         except Exception as e:
-            log(f"本轮异常: {e}")
+            log(f"本轮异常: {e}\n{traceback.format_exc()}")
         time.sleep(ROUND_INTERVAL)
 
 def stop():
