@@ -49,24 +49,26 @@ def log(msg, level="INFO"):
 
 def _enum_processes():
     """零 spawn：ctypes 直接 EnumProcesses + OpenProcess + NtQueryInformationProcess
-    只拿 进程名 / PID / ParentPID —— 完全不拉起任何 console 程序
+    收集**全部**进程（不能过滤名字！否则 parent 链断了）
+    返回 [{'ProcessId': int, 'ParentProcessId': int, 'Name': str}, ...]
     """
     import ctypes
     kernel32 = ctypes.WinDLL('kernel32', use_last_error=True)
     psapi = ctypes.WinDLL('psapi', use_last_error=True)
+    nt = ctypes.WinDLL('ntdll')
 
     kernel32.OpenProcess.restype = wintypes.HANDLE
-    kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
-
     PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
     PROCESS_VM_READ = 0x0010
 
-    # EnumProcesses
-    arr = (wintypes.DWORD * 2048)()
+    arr = (wintypes.DWORD * 4096)()
     cb = wintypes.DWORD()
     if not psapi.EnumProcesses(ctypes.byref(arr), ctypes.sizeof(arr), ctypes.byref(cb)):
         return []
     count = cb.value // ctypes.sizeof(wintypes.DWORD)
+
+    ptr_size = ctypes.sizeof(ctypes.c_void_p)
+    parent_offset = 40 if ptr_size == 8 else 16
 
     results = []
     for i in range(count):
@@ -79,34 +81,21 @@ def _enum_processes():
         try:
             name_buf = ctypes.create_unicode_buffer(260)
             if psapi.GetModuleBaseNameW(handle, None, name_buf, 260):
-                pname = name_buf.value.lower()
-                if pname in ('python.exe', 'pythonw.exe', 'powershell.exe',
-                             'cmd.exe', 'conhost.exe', 'bash.exe', 'git.exe',
-                             'node.exe', 'pwsh.exe'):
-                    # Parent PID via NtQueryInformationProcess
-                    nt = ctypes.WinDLL('ntdll')
+                parent_pid = 0
+                try:
                     pbi = ctypes.create_string_buffer(48)
-                    pbi_len = wintypes.DWORD()
-                    parent_pid = 0
-                    try:
-                        nt.NtQueryInformationProcess(handle, 0, pbi, 48, ctypes.byref(pbi_len))
-                        # PROCESS_BASIC_INFORMATION 在 64 位:
-                        #   offset 32 = UniqueProcessId (DWORD_PTR)
-                        #   offset 40 = ParentProcessId (DWORD_PTR)
-                        # 用 c_void_p 大小判断
-                        ptr_size = ctypes.sizeof(ctypes.c_void_p)
-                        parent_offset = 40 if ptr_size == 8 else 16
-                        parent_pid = ctypes.cast(
-                            ctypes.addressof(pbi) + parent_offset,
-                            ctypes.POINTER(wintypes.DWORD)
-                        )[0]
-                    except Exception:
-                        pass
-                    results.append({
-                        'ProcessId': pid,
-                        'ParentProcessId': parent_pid,
-                        'Name': name_buf.value,
-                    })
+                    nt.NtQueryInformationProcess(handle, 0, pbi, 48, ctypes.byref(wintypes.DWORD()))
+                    parent_pid = ctypes.cast(
+                        ctypes.addressof(pbi) + parent_offset,
+                        ctypes.POINTER(wintypes.DWORD)
+                    )[0]
+                except Exception:
+                    pass
+                results.append({
+                    'ProcessId': pid,
+                    'ParentProcessId': parent_pid,
+                    'Name': name_buf.value,
+                })
         finally:
             kernel32.CloseHandle(handle)
     return results
