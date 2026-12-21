@@ -240,6 +240,7 @@ async def chat(
     tools: Optional[list[dict]] = None,
     timeout: Optional[float] = None,
     max_retries: Optional[int] = None,
+    thinking: bool = False,
     _fresh_client: bool = False,
 ) -> LLMResponse:
     """
@@ -270,14 +271,26 @@ async def chat(
     )
     if tools:
         kwargs["tools"] = tools
+    # ── 推理模型 thinking 参数处理 ──
+    # glm-5.3-flash/plus、qwen4-max/mini 等都是"始终思考"的推理模型，
+    # 不能关闭 thinking，需要指定 effort 级别 low/high/max
+    # deepseek-chat 是普通 chat 模型，不需要 thinking 参数
+    _needs_effort = prov.name in ("zhipu", "qwen")
+    if _needs_effort:
+        effort = "high" if thinking else "low"
+        # 不同 provider 参数格式不同
+        if prov.name == "zhipu":
+            kwargs["extra_body"] = {"thinking": {"type": "enabled", "effort": effort}}
+        else:  # qwen
+            kwargs["thinking"] = {"type": "enabled", "effort": effort}
+        kwargs.pop("max_tokens", None)  # thinking 模式下 max_tokens 被忽略
 
     logger.debug(
         "LLM chat -> provider={} model={} msgs={} tools={}",
         prov.name, kwargs["model"], len(msgs), len(tools) if tools else 0,
     )
     try:
-        # 可选 per-request 覆盖（如日程简报要求短超时、不重试）；
-        # None 时沿用客户端默认（60s / 2 次重试），不影响 agent 主链路。
+        # 可选 per-request 覆盖（如日程简报要求短超时、不重试）
         req_client = client
         if timeout is not None or max_retries is not None:
             opts: dict[str, Any] = {}
@@ -287,6 +300,20 @@ async def chat(
                 opts["max_retries"] = max_retries
             req_client = client.with_options(**opts)
         resp = await req_client.chat.completions.create(**kwargs)
+    except Exception as e:
+        # 自动重试：某些模型（如旧版 glm-4-flash）可能不接受 effort 格式
+        # 第一次 400 code=1210 时去掉 thinking 参数重试
+        err_msg = str(e)
+        if "1210" in err_msg or "thinking" in err_msg.lower():
+            logger.warning(f"thinking 参数被拒，尝试不带 thinking 重试: {err_msg[:120]}")
+            kwargs.pop("thinking", None)
+            if "extra_body" in kwargs:
+                kwargs["extra_body"].pop("thinking", None)
+                if not kwargs["extra_body"]:
+                    kwargs.pop("extra_body", None)
+            resp = await client.chat.completions.create(**kwargs)
+        else:
+            raise
     finally:
         if _fresh_client:
             await client.close()
