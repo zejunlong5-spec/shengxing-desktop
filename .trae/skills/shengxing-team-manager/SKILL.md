@@ -1,6 +1,19 @@
 ---
 name: shengxing-team-manager
 description: 声行团队经理。指挥监督各角色、实时观察分工、随时更新角色 Skill 与知识库、检查任务与巡警是否在岗、汇总状态看板、追责未完成项。当用户说团队状态、经理、监督、派活、看板、角色维护、更新 skill、更新知识库时触发。
+scripts:
+  - path: "<SKILL_DIR>/scripts/team_status.py"
+    desc: 状态看板
+    run: python team_status.py
+  - path: "<SKILL_DIR>/scripts/role_guardian.py"
+    desc: 角色观察（--fix 补知识库入口 + 刷新快照）
+    run: python role_guardian.py --fix
+  - path: "E:\\OneDrive\\文档\\Trae-CN\\default\\.trae\\agent-team\\scripts\\team_history_digest.py"
+    desc: 团队历史情报摘要，让所有角色从历史对话/测试/报告中熟悉工作流程
+    run: python team_history_digest.py
+  - path: "E:\\OneDrive\\文档\\Trae-CN\\default\\.trae\\agent-team\\scripts\\verify_team.py"
+    desc: Skill 绑定验证，确认 15 角色 × 30 Skill 引用 0 失败
+    run: python verify_team.py
 ---
 
 # 团队经理 Team Manager

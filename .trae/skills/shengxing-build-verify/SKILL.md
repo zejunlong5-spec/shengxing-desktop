@@ -7,6 +7,36 @@ description: 构建并验证 D:\timeplay 声行 Electron 应用，覆盖打包�
 
 把本项目反复执行的「停应用 → 打包 → 脱离终端启动 → 验证 watchdog/后端/崩溃日志」固化成确定性流程。
 
+
+
+## ⚡ 一键 build → asar → 覆盖安装目录 → 重启
+
+**角色：frontend / build-verify / release-manager 都能用这条链路**
+
+脚本在 `.trae/agent-team/scripts/build_and_pack.py`，Python 写的，不依赖 PowerShell 签名：
+
+```bash
+# 最简用法（自动检测 asar 是否落后 git HEAD，落后才重打）
+python build_and_pack.py
+
+# 强制重打（不管时间差）
+python build_and_pack.py --force
+
+# 打完自动重启声行
+python build_and_pack.py --force --restart
+
+# 只检查版本差，不打包
+python build_and_pack.py --dry-run
+```
+
+**4 步全自动**：
+1. `npm run build`（vite 前端产物 → dist/）
+2. @electron/asar pack（dist + electron + package.json → app.asar）
+3. 覆盖 `D:	imeplay\ShengXingesourcespp.asar`（自动 backup 旧的）
+4. 验证 asar 内容包含关键代码（executeAction / computerControl）
+
+**daemon 每 30 轮自动调**：`team_daemon.py` 里 `run_py("build_and_pack.py")`，脚本内部 check git HEAD time vs asar mtime，差 > 60s 才实际重打。
+
 ## 一键执行
 
 脚本在 `scripts/smoke-test.ps1`。为避免 PowerShell 5 拦截未签名 `.ps1`，不要修改全局执行策略，用 scriptblock 在当前会话执行：

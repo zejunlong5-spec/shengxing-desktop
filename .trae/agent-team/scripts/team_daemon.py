@@ -106,19 +106,21 @@ def _find_node():
 
 NODE = _find_node()
 
-def run_py(path, args=(), timeout=90):
-    """静默运行角色脚本，不弹终端窗口。子进程强制 pythonw + CREATE_NO_WINDOW。"""
+def run_py(path, args=(), timeout=90, **kwargs):
+    """静默运行角色脚本，不弹终端窗口。子进程强制 pythonw + CREATE_NO_WINDOW。
+    **kwargs 吞掉 label/dir 等多余关键字参数（历史调用兼容性）。"""
     if not os.path.exists(path):
         return 1, f"脚本不存在: {path}"
     try:
         env = os.environ.copy()
         env["PYTHONIOENCODING"] = "utf-8"
         env["PYTHONUTF8"] = "1"
+        cwd = kwargs.get('dir') or kwargs.get('cwd') or None
         creationflags = CREATE_NO_WINDOW if sys.platform == "win32" else 0
         # 关键：PY 已经是 pythonw.exe（_silent_python 做的），再加 CREATE_NO_WINDOW 双保险
         r = subprocess.run([PY, path] + list(args), capture_output=True, text=True,
                            encoding="utf-8", errors="replace", timeout=timeout, env=env,
-                           creationflags=creationflags)
+                           creationflags=creationflags, cwd=cwd)
         out = (r.stdout or "") + (r.stderr or "")
         return r.returncode, out
     except Exception as e:
@@ -173,13 +175,37 @@ def inbox_counts():
     return out
 
 def app_running():
-    """声行.exe 是否在运行（与后端探活互补，区分正常关闭 vs 后端挂了）"""
+    """声行.exe 是否在运行。
+    优先用 backend 8000 端口探测（最可靠，绕开 tasklist 中文编码问题），
+    再 fallback 到 tasklist + Get-Process 双重检查。"""
+    # 方法 1: backend 端口（最可靠）
     try:
-        out = subprocess.run(["tasklist", "/FI", "IMAGENAME eq 声行.exe"],
-                             capture_output=True, text=True, errors="ignore", timeout=8).stdout
-        return "声行.exe" in out
+        s = socket.socket(); s.settimeout(1.5)
+        s.connect(('127.0.0.1', 8000))
+        s.close()
+        # 端口通了但可能不是声行的 backend — 再确认一下路径
+        try:
+            import urllib.request
+            r = urllib.request.urlopen('http://127.0.0.1:8000/api/sign/status', timeout=2)
+            if r.status == 200:
+                return True  # backend OK = 声行在运行
+        except Exception:
+            pass
     except Exception:
-        return False
+        pass
+
+    # 方法 2: PowerShell Get-Process（避开 tasklist GBK/UTF-8 混合编码）
+    try:
+        out = subprocess.run(
+            ["powershell", "-NoProfile", "-Command",
+             "Get-Process | Where-Object { $_.ProcessName -like '*声行*' -or $_.ProcessName -like '*ShengXing*' } | Select-Object -First 1 -ExpandProperty ProcessName"],
+            capture_output=True, text=True, encoding='utf-8', errors='replace', timeout=10).stdout
+        if out.strip():
+            return True
+    except Exception:
+        pass
+
+    return False
 
 def round_once(state):
     rnd = state.get("round", 0) + 1

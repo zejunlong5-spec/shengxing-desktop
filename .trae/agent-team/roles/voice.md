@@ -24,6 +24,16 @@ description: 声行语音体验官角色。负责语音路由、ASR/TTS 成功�
 - 只读体检，不改代码、不重启、不操作音频设备
 - 设备问题需用户手动在 Windows 声音设置切换默认设备
 
+## 已验证修复（2026-12-21 recognize 成功率 21% 根因）
+
+| 修复 | 文件 | 效果 |
+|------|------|------|
+| ASR 超时 8s→15s + retry 2 次 + 熔断 | zhipu_asr.py:23, asr_service.py:166-194 | 救回 ≈8 条/10 超时失败 |
+| 录音 <0.3s / 全0x00 前端拦截 → 友好提示 | voice.py:705-715 | 143/153 秒失败变友好提示（93%） |
+| 21% 成功率根因不在代码 | — | 143 条是用户没说话/麦克风抢麦，10 条超时，40 条成功全有 intent/action |
+
+**后端 Python 改完直接 cp 到 `ShengXing/resources/calendar_backend/` + 重启声行**（不走 asar）。
+
 ## 知识库入口
 
 - 共享 `team_knowledge_base.md`

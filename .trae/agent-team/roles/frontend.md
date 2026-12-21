@@ -16,8 +16,10 @@ description: 声行前端开发角色。负责 TTS 音频、WebAudio AnalyserNod
 
 | Skill | 触发词 | 能力 |
 |-------|--------|------|
+| **shengxing-frontend-check** | computerControl / ENCODED_APP_LAUNCH / 托盘态 / 打开微信QQ / PowerShell scope / 版本低 / 我输完啦 | 电脑控制全链路修复（ENCODED_APP_LAUNCH PowerShell、resolveAppTarget 顺序、_STOP_PHRASE_RE 正则、vite→asar 构建）+ frontend_auto.py 自动处理脚本 |
 | shengxing-build-verify | 重新打包、构建后验证、演练 watchdog | Electron 打包 + WMI 启动 + 停止词/剪贴板/TTS 离线回归 |
 | shengxing-asr-diagnose | 麦克风识别差、采集真实音频 | 前端麦克风采集设备核对（与后端共用） |
+| shengxing-cn-path-deploy | 中文路径、WMI 启动、中文路径部署 | 中文路径部署 + WMI 启动绕过 |
 
 ## 关键文件
 

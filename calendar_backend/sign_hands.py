@@ -135,6 +135,8 @@ def _get_detector():
                 base_options=bo,
                 running_mode=_RUNNING_MODE_CLASS.IMAGE,
                 num_hands=2,
+                min_hand_detection_confidence=0.2,
+                min_hand_presence_confidence=0.1,
             )
             _detector = _HANDLANDMARKER_CLASS.create_from_options(opts)
         except Exception as e:  # noqa: BLE001
@@ -166,9 +168,12 @@ def _decode_frame(frame_input: Any) -> np.ndarray:
 
 # ── 检测主入口 ───────────────────────────────────────────────────
 
-def detect_hands(frame_input, max_num_hands: int = 2,
-                 min_detection_confidence: float = 0.4) -> Dict[str, Any]:
-    """单帧手部检测。返回结构化 JSON dict。"""
+def detect_hands(frame_input, max_num_hands: int = 2) -> Dict[str, Any]:
+    """单帧手部检测。返回结构化 JSON dict。
+
+    注意：之前有个 min_detection_confidence 形参是"假参数"——函数体完全没用它，
+    实际阈值在 _get_detector() 里硬编码（0.2 / 0.1）。已删除这个误导性的形参。
+    """
     base: Dict[str, Any] = {
         "available": _INIT_OK,
         "mediapipe_version": _MP_VERSION,

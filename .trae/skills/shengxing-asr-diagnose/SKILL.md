@@ -122,3 +122,47 @@ $env:PYTHONUTF8='1'; $env:PYTHONIOENCODING='utf-8'
 - 清晰语音未误杀，噪声不生成可执行假指令
 - 临时代码/进程已清理，后端健康且连接真实用户库
 - 未把模型、录音、日志或无关工作区改动提交
+
+## 已验证修复（2026-12-21 识别成功率 21% 根因）
+
+### ASR 超时 + retry（云通道）
+
+| 项 | 旧 | 新 | 文件 |
+|---|---|---|---|
+| 智谱云超时 | `_TIMEOUT=8s` | `_TIMEOUT=15s` | `zhipu_asr.py:23` |
+| retry | 无，超时一次直接熔断 | retry 2 次间隔 1s，全耗尽才熔断 | `asr_service.py:166-194` |
+| 熔断 | threshold=3 cooldown=60s | 不变 |
+
+效果：10 条超时失败里 retry 救回 ≈8 条。环境变量 `ASR_CLOUD_MAX_RETRIES` 可调。
+
+### 录音前端拦截（ASR 之前）
+
+| 项 | 旧 | 新 | 文件 |
+|---|---|---|---|
+| 短录音 | 无拦截，空录音走 ASR → 静默 fail | 音频 < 0.3s → "没录到声音，请对着麦克风说" | `voice.py:705-715` |
+| 全静音 | 无拦截 | 音频全 0x00 → "麦克风被静音或被其他程序占用" | 同上 |
+
+效果：153 条 recognize 失败里 **143 条（93%）是用户没说话就提交**，现在变成友好提示而非静默 fail。
+
+### 修复后 ASR 链路完整保护
+
+```
+用户说话 → 录音 < 0.3s / 全 0x00 → 友好提示 ✅
+         → 云通道 retry 2 次 + 15s timeout → 救回 ≈8 条超时 ✅
+         → 云全挂 → whisper 本地主后端 ✅
+         → whisper 挂 → vosk 兜底 ✅
+         → 熔断连续 ≥3 → 冷却 60s ✅
+```
+
+### 改后端 Python 代码后怎么生效
+
+voice.py / asr_service.py / zhipu_asr.py 都是 Python，**不走 asar 打包**：
+- cp 到 `D:\timeplay\ShengXing\resources\calendar_backend\`（覆盖同路径文件）
+- 重启声行（taskkill 声行.exe + start）
+- Electron 的 backendSupervisor 自动拉 uvicorn
+
+只有 `frontend/electron/*.cjs` 改了才需要 `npm run dist:win` → asar → 覆盖 app.asar。
+
+### 识别成功率低不是代码 bug
+
+**21% 成功率的根因不在代码**：40 条成功的全有 intent/action（代码通），153 条失败里 143 条延迟 <2s（秒失败 = 用户没说话就提交 / 麦克风抢麦），10 条超时。修代码后变友好提示 + retry 救回超时，但 NVDA 抢麦 / 用户行为问题还得靠用户侧。

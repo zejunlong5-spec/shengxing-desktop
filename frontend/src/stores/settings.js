@@ -30,7 +30,7 @@ const DEFAULTS = {
   contextVoice: false,       // 「我在哪」上下文语音
   confirmGate: true,         // 危险操作确认闸门（全局默认开）
   auditoryFeedback: true,    // 操作听觉反馈（全局默认开）
-  speechVolume: 100,         // 人声音量 0–100（独立于提示音与 Windows 主音量，不随模式重置）
+  speechVolume: 0,           // 默认静音，用户可在设置面板手动开启
   minimalHome: false,        // 极简主页（两大入口）
   quickActions: false,       // 常用需求大按钮
   errorSuggestions: false,   // 出错给可点的下一步

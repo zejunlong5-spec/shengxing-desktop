@@ -81,6 +81,27 @@
           <el-checkbox v-model="mirror" :disabled="isStreaming">镜像</el-checkbox>
         </div>
 
+        <div class="sp-device">
+          <div class="sp-device-label">📷 摄像头源</div>
+          <el-select
+            v-model="selectedDeviceId"
+            placeholder="点扫描列出设备"
+            size="small"
+            :disabled="isStreaming"
+            style="width:100%"
+          >
+            <el-option
+              v-for="d in devices"
+              :key="d.deviceId"
+              :label="d.label || '(未命名设备 ' + d.deviceId.slice(-4) + ')'"
+              :value="d.deviceId"
+            />
+          </el-select>
+          <el-button size="small" text @click="scanDevices" :disabled="isStreaming">
+            🔄 扫描
+          </el-button>
+        </div>
+
         <div class="sp-result">
           <div class="sp-result-title">当前检测</div>
           <template v-if="lastHands.length">
@@ -200,6 +221,14 @@ let rafId        = null
 let stream       = null
 let stopFlag     = false
 
+// 摄像头设备
+const devices         = ref([])        // [{deviceId, label}]
+// localStorage 存 FriendlyName 而非 deviceId —— 因为 Electron 重启后 deviceId 可能变，
+// 但 FriendlyName 稳定（比如 "HD Webcam" 每次都叫这个）。
+// 也顺便避免之前存了 OPPO 的 deviceId 导致即使过滤后它还被选中。
+const savedDeviceLabel = localStorage.getItem('sign_camera_label') || ''
+const selectedDeviceId = ref('')  // 先空着，scanDevices 时根据 savedDeviceLabel 匹配
+
 // FPS 统计
 let fpsWindow = []     // 最近 N 帧耗时
 const FPS_WINDOW_N = 15
@@ -213,6 +242,8 @@ onMounted(async () => {
   } catch (e) {
     status.error = e?.message || '探测失败'
   }
+  // 打开面板就扫描摄像头（需要用户先点一次才授权）
+  scanDevices()
 })
 
 onBeforeUnmount(() => {
@@ -221,36 +252,255 @@ onBeforeUnmount(() => {
 
 // ── 主入口 ────────────────────────────────────────────────────
 
+/**
+ * 多 fallback 链打开摄像头
+ * 顺序：exact deviceId → ideal deviceId → facingMode user → facingMode environment → 裸调用
+ * 每步失败都会收集错误原因，最后一起显示给用户
+ */
 async function startCamera() {
   if (!statusOk()) {
     ElMessage.warning('手语引擎不可用，请先启动后端或检查 MediaPipe 依赖')
     return
   }
+
+  // 安全网：如果 selectedDeviceId 是空的（onMounted 时 scanDevices 可能还没跑完），
+  // 先强制扫描 —— scanDevices 是纯枚举，不调 getUserMedia，不会触发 OPPO 弹框
+  if (!selectedDeviceId.value) {
+    await scanDevices()
+  }
+  if (!selectedDeviceId.value) {
+    ElMessage.warning('没找到可用摄像头 — 点 🔄 扫描 手动选一个')
+    return
+  }
+
   starting.value = true
+  const errors = []
+
+  // 先停掉可能残留的旧 stream
+  if (stream) { stream.getTracks().forEach(t => t.stop()); stream = null }
+
+  // 扩展候选：先试 selectedDeviceId（6级约束），再试 devices.value 里其他 deviceId
+  // 这样如果用户选中的设备是全黑的（如 Unknown 锁死的内置摄像头），自动 fallback 到 OPPO
+  const allDeviceIds = [selectedDeviceId.value]
+  for (const d of devices.value) {
+    if (d.deviceId !== selectedDeviceId.value) allDeviceIds.push(d.deviceId)
+  }
+  let allCandidates = []
+  for (const devId of allDeviceIds) {
+    allCandidates = allCandidates.concat(buildConstraintsCandidates(devId))
+  }
+
+  for (let i = 0; i < allCandidates.length; i++) {
+    const c = allCandidates[i]
+    try {
+      stream = await navigator.mediaDevices.getUserMedia(c.constraints)
+
+      // 快速亮度测试 — 拿到 stream 立刻测一帧是不是全黑
+      // 如果这个 deviceId 本身是全黑的（如 Unknown 锁死的内置摄像头），skip 到下一个设备
+      const quickTest = await quickCheckBrightness(stream)
+      if (!quickTest.ok) {
+        stream.getTracks().forEach(t => t.stop())
+        stream = null
+        errors.push(`  ${c.label}: 全黑（mean=${quickTest.mean.toFixed(1)}）`)
+        continue  // 自动试下一个！
+      }
+
+      videoEl.value.srcObject = stream
+
+      // 关键：await video.play() 必须成功才能保证 stream 真的在出帧
+      try {
+        await videoEl.value.play()
+      } catch (playErr) {
+        // Chrome 可能抛 AbortError（被新的 load 打断），但 srcObject 已绑好
+        if (playErr?.name !== 'AbortError') throw playErr
+      }
+
+      // 等 video 有了真实尺寸再设置 canvas
+      const waitSize = () => new Promise((resolve) => {
+        if (videoEl.value.videoWidth > 0) return resolve()
+        videoEl.value.addEventListener('loadedmetadata', resolve, { once: true })
+      })
+      await waitSize()
+      setupCanvas()
+
+      // 健康检查：video 是否真的在出帧（不是"黑屏 stream"）
+      const track = stream.getVideoTracks()[0]
+
+      await verifyVideoIsPlaying(track)
+
+      isStreaming.value = true
+      stopFlag = false
+      nextSendAt = 0
+      requestAnimationFrame(tick)
+
+      // 保存 FriendlyName（稳定）到 localStorage，而非 deviceId（易变）
+      localStorage.setItem('sign_camera_label', track.label || '')
+
+      const settings = track?.getSettings?.() || {}
+      ElMessage.success(
+        `✅ 已用「${track?.label || '摄像头'}」 ${settings.width || '?'}x${settings.height || '?'}`
+      )
+      break
+    } catch (e) {
+      const name = e?.name || 'UnknownError'
+      const msg = e?.message || String(e)
+      errors.push(`  ${c.label}: ${name} — ${msg.slice(0, 120)}`)
+      if (i === allCandidates.length - 1) {
+        const hint = interpretError(errors)
+        ElMessage.error(
+          `❌ 所有摄像头方案都打不开\n${errors.join('\n')}\n\n${hint}`,
+          { duration: 8000, showClose: true }
+        )
+      }
+    }
+  }
+  starting.value = false
+}
+
+/** 快速亮度检查 — getUserMedia 刚拿到 stream 时测一帧
+ *  返回 { ok: boolean, mean: number, brightRatio: number }
+ *  ok=true 表示画面不是全黑（mean > 2 或 非黑像素比例 > 10%）
+ */
+async function quickCheckBrightness(stream) {
   try {
-    stream = await navigator.mediaDevices.getUserMedia({
-      video: { width: { ideal: 640 }, height: { ideal: 480 }, facingMode: 'user' },
-      audio: false,
-    })
-    videoEl.value.srcObject = stream
-    await videoEl.value.play()
+    const v = document.createElement('video')
+    v.srcObject = stream; v.muted = true; v.playsInline = true
+    await new Promise(r => { v.onloadedmetadata = r; v.play().catch(() => r()) })
+    // 等 500ms 让摄像头 warm-up（前几帧经常是黑的）
+    await new Promise(r => setTimeout(r, 500))
 
-    // 等 video 有了真实尺寸再设置 canvas
-    const waitSize = () => new Promise((resolve) => {
-      if (videoEl.value.videoWidth > 0) return resolve()
-      videoEl.value.addEventListener('loadedmetadata', resolve, { once: true })
-    })
-    await waitSize()
-    setupCanvas()
+    const c = document.createElement('canvas')
+    c.width = 320; c.height = 240  // 小分辨率够快
+    const ctx = c.getContext('2d')
+    try { ctx.drawImage(v, 0, 0, c.width, c.height) } catch { return { ok: true, mean: 0, brightRatio: 0 } }
+    const data = ctx.getImageData(0, 0, c.width, c.height).data
+    let sum = 0, bright = 0
+    for (let i = 0; i < data.length; i += 4) {
+      const gray = (data[i] + data[i + 1] + data[i + 2]) / 3
+      sum += gray
+      if (gray > 5) bright++
+    }
+    const mean = sum / (data.length / 4)
+    const brightRatio = bright / (data.length / 4)
+    return { ok: mean > 2 || brightRatio > 0.1, mean, brightRatio }
+  } catch {
+    return { ok: true, mean: 0, brightRatio: 0 }  // 测不了就当通过
+  }
+}
 
-    isStreaming.value = true
-    stopFlag = false
-    nextSendAt = 0
-    requestAnimationFrame(tick)
+/** 等几帧确认 video 真的在出画面（不是空 stream） */
+function verifyVideoIsPlaying(track) {
+  return new Promise((resolve, reject) => {
+    const v = videoEl.value
+    const ctx = document.createElement('canvas').getContext('2d')
+    const w = v.videoWidth, h = v.videoHeight
+    if (!w || !h) { reject(new Error('video 无尺寸')); return }
+
+    let ticks = 0
+    let nonZeroTicks = 0
+    const check = () => {
+      ticks++
+      try {
+        ctx.drawImage(v, 0, 0, w, h, 0, 0, 1, 1)  // 缩到 1x1 省 CPU
+        const data = ctx.getImageData(0, 0, 1, 1).data
+        // 看 1x1 像素是不是全黑（全 0）
+        if (data[0] || data[1] || data[2]) nonZeroTicks++
+      } catch { /* SecurityError in some configs */ }
+
+      const rs = track?.readyState
+      if (rs === 'ended' || rs === 2 /*ended*/) {
+        reject(new Error('Track readyState=ended（设备已断开）'))
+        return
+      }
+      if (nonZeroTicks >= 2) { resolve(); return }
+      if (ticks > 30) {
+        reject(new Error('连续 30 帧全黑（设备被占用或 USB 供电不足）'))
+        return
+      }
+      requestAnimationFrame(check)
+    }
+    requestAnimationFrame(check)
+  })
+}
+
+/** 构建多级别 fallback 约束 */
+function buildConstraintsCandidates(deviceId) {
+  if (deviceId) {
+    return [
+      { label: '精确 deviceId(exact) + 640x480', constraints: { audio: false, video: { deviceId: { exact: deviceId }, width: { ideal: 640 }, height: { ideal: 480 } } } },
+      { label: 'deviceId(非 exact) + 640x480', constraints: { audio: false, video: { deviceId: deviceId, width: { ideal: 640 }, height: { ideal: 480 } } } },
+      { label: 'deviceId(无分辨率约束)', constraints: { audio: false, video: { deviceId: deviceId } } },
+      { label: '回退 facingMode:user', constraints: { audio: false, video: { facingMode: 'user', width: { ideal: 640 }, height: { ideal: 480 } } } },
+      { label: '回退 facingMode:environment', constraints: { audio: false, video: { facingMode: { ideal: 'environment' } } } },
+      { label: '裸 video:true (最宽松)', constraints: { audio: false, video: true } },
+    ]
+  }
+  return [
+    { label: 'facingMode:user + 640x480', constraints: { audio: false, video: { facingMode: 'user', width: { ideal: 640 }, height: { ideal: 480 } } } },
+    { label: 'facingMode:environment', constraints: { audio: false, video: { facingMode: { ideal: 'environment' } } } },
+    { label: '裸 video:true', constraints: { audio: false, video: true } },
+  ]
+}
+
+/** 把原始 error 名翻译成能让用户理解的话 */
+function interpretError(errors) {
+  const joined = errors.join(' ')
+  if (/PermissionDenied|NotAllowedError/i.test(joined))
+    return '👉 请在 Windows 设置 → 隐私和安全性 → 摄像头，确认「桌面应用可以访问摄像头」已开启'
+  if (/NotFoundError|Requested device not found/i.test(joined))
+    return '👉 该设备已被拔出或被其他程序（如微信/Zoom/OpenCV）占用，关闭后重试'
+  if (/NotReadableError|Could not start video source/i.test(joined))
+    return '👉 摄像头被其他程序独占（如微信/Zoom/笔记本指纹识别），关闭后重试；或尝试重启声行'
+  if (/OverconstrainedError/i.test(joined))
+    return '👉 设备不支持请求的分辨率/格式，已用最宽松约束重试过仍不行'
+  if (/AbortError/i.test(joined))
+    return '👉 设备初始化超时，可能是 USB 供电不足（手机摄像头常见），换个 USB 口或插电'
+  return '👉 试试：① 换 USB 口 ② 关闭其他用摄像头的程序 ③ 重启声行.exe'
+}
+
+// ── 摄像头设备扫描 ────────────────────────────────────────────
+// 绝对不能在这里调任何形式的 getUserMedia！
+// 原因：Electron 里 setPermissionRequestHandler / CheckHandler 已放行权限，
+// 不需要 probe。任何 getUserMedia（哪怕裸 video:true）都会触发 Windows 的
+// USB 摄像头握手 —— 当 OPPO 手机等 USB 摄像头插着时，会弹"断开连接"对话框，
+// 导致设备状态混乱。此函数只做纯枚举，不碰任何媒体流。
+
+// ⚠️ Windows 上所有摄像头 FriendlyName 全叫 "HD Webcam" — 无法用名字区分！
+// 之前的 PHONE_HINTS / VIRTUAL_HINTS 正则在 Windows 上完全没用，全部匹配不上。
+// 所以 scanDevices 现在直接返回所有 videoinput 设备，让用户自己选。
+// 枚举本身不会触发 USB 握手，只有 getUserMedia 才会。
+
+async function scanDevices() {
+  try {
+    if (!navigator.mediaDevices?.enumerateDevices) {
+      ElMessage.warning('浏览器不支持 enumerateDevices()')
+      return
+    }
+
+    // 纯枚举 —— 完全不调 getUserMedia（不触发 USB 握手）
+    const all = await navigator.mediaDevices.enumerateDevices()
+    const list = all
+      .filter(d => d.kind === 'videoinput')
+      .map((d, idx) => ({
+        deviceId: d.deviceId,
+        label: d.label || `摄像头 #${idx + 1}（未授权）`,
+      }))
+
+    devices.value = list
+
+    if (list.length === 0) {
+      ElMessage.warning('浏览器没枚举到任何摄像头 — 检查 Windows 隐私设置（桌面应用访问摄像头）')
+      selectedDeviceId.value = ''
+      return
+    }
+
+    // 自动选中：先用 localStorage 存的 FriendlyName 匹配（稳定）
+    // 没匹配上就选 list[0]（让 startCamera 里的亮度测试兜底）
+    const prevLabel = localStorage.getItem('sign_camera_label')
+    const matched = prevLabel && list.find(d => d.label === prevLabel)
+    selectedDeviceId.value = matched ? matched.deviceId : list[0].deviceId
   } catch (e) {
-    ElMessage.error('摄像头开启失败：' + (e?.message || e))
-  } finally {
-    starting.value = false
+    // 扫描失败静默
   }
 }
 
@@ -527,6 +777,12 @@ function handColor(label) {
   box-shadow: 0 1px 3px rgba(0,0,0,.06);
 }
 .sp-control .el-checkbox { margin-left: auto; }
+
+.sp-device {
+  background: #fff; border-radius: 8px;
+  padding: 10px; box-shadow: 0 1px 3px rgba(0,0,0,.06);
+}
+.sp-device-label { font-size: 12px; font-weight: 600; color: #2d3748; margin-bottom: 6px; }
 
 .sp-result {
   background: #fff; border-radius: 8px;

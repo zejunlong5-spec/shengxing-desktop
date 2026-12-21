@@ -1973,6 +1973,17 @@ if (!_gotLock) {
         permission === 'camera'
       )
     })
+    // 关键缺口：只 setPermissionRequestHandler 不够！
+    // navigator.permissions.query({name: 'camera'}) 走的是 CheckHandler，
+    // 没设它就会返回 'denied'，Chromium 内部可能因此跳过某些设备。
+    session.defaultSession.setPermissionCheckHandler((_wc, permission) => {
+      return (
+        permission === 'geolocation' ||
+        permission === 'media' ||
+        permission === 'microphone' ||
+        permission === 'camera'
+      )
+    })
     // 后端在后台启动，不阻塞主窗口/桌宠显示：前端本地优先，
     // useBackend 会自动重试探活，后端就绪后日历 store 补一次同步。
     startBackend().catch((e) => logBackend('后台启动后端异常: ' + e + '\n'))
@@ -1992,6 +2003,14 @@ if (!_gotLock) {
       tray.setToolTip('声行 · ' + (registeredHotkey || '无快捷键') + ' 切换桌宠')
       try { tray.setContextMenu(buildTrayMenu()) } catch (e) {}
     }
+
+    // 【已移除 VID 禁用逻辑】
+    // 之前的 VID_2B7E 异步禁用代码会把 OPPO 手机 USB 摄像头杀了。
+    // 但现在内置摄像头 (VID_04F2) 被 PnP 锁成 Unknown 状态，
+    // OPPO 是唯一能用的摄像头 — 绝对不能再自杀它！
+    //
+    // 如果以后有需要，改成"用户选了 OPPO 才禁"，而不是启动就禁。
+
     app.on('activate', () => {
       showMain()
     })
