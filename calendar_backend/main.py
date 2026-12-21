@@ -33,6 +33,7 @@ from routes.llm      import router as llm_router        # LLM 供应商状态/�
 from routes.vision   import router as vision_router     # 屏幕读取（截图→视觉模型→朗读文本）
 from routes.news     import router as news_router       # 每日时事热点（联网搜索+摘要）
 from routes.workflow import router as workflow_router   # Phase 4: 工作流录制/回放
+from routes.sign    import router as sign_router       # Phase 6: 手语识别 (MediaPipe Hands)
 from routes.sse      import broadcast, bind_loop
 from config import CORS_ORIGINS, REMINDER_SCAN_INTERVAL
 
@@ -105,6 +106,7 @@ app.include_router(llm_router)                        # LLM 供应商状态/切�
 app.include_router(vision_router)                     # 屏幕读取（截图→视觉模型→朗读文本）
 app.include_router(news_router)                       # 每日时事热点
 app.include_router(workflow_router)                   # Phase 4: 工作流录制/回放
+app.include_router(sign_router)                        # Phase 6: 手语识别
 
 
 @app.get("/api/health")
