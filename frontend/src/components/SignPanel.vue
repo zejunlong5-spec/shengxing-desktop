@@ -183,6 +183,14 @@ const lastHands    = ref([])    // [{handedness, landmarks}]
 const lastGestures = ref([])    // [{label, zh, finger_extended}]
 const fps          = ref(0)
 
+// 桌宠联动状态
+let petGestureSentAt  = 0       // 上次发 gesture 给桌宠的时间戳
+let petIdleSentAt     = 0       // 上次发 idle 给桌宠的时间戳
+let lastHandSeenAt    = 0       // 最近一次检测到手的时间戳
+let petToken          = 0        // 气泡 token（每次新气泡 +1）
+const PET_HOLD_MS     = 2500    // 连续 2.5s 没检测到手 → 让桌宠回 idle
+const PET_IPC_THROTTLE_MS = 1500 // 手势反馈节流
+
 // 节流
 const targetFPS  = 5
 const frameMs    = 1000 / targetFPS
@@ -333,10 +341,45 @@ async function captureAndSend() {
     lastHands.value = data.hands || []
     lastGestures.value = data.gestures || []
     drawSkeleton(lastHands.value)
+    notifyPet(data)
   } catch (e) {
     // silent 模式：网络问题等统一静默
   } finally {
     sending = false
+  }
+}
+
+// ── 桌宠联动（仅 Electron 环境有效；浏览器访问 window.electron 不存在）──
+
+function notifyPet(data) {
+  if (!window.electron || !isStreaming.value) return
+  const now = performance.now()
+
+  if ((data.hands?.length || 0) > 0) {
+    lastHandSeenAt = now
+    // 节流：避免每帧都发 IPC
+    if (now - petGestureSentAt < PET_IPC_THROTTLE_MS) return
+
+    // 取第一只手的手势
+    const gesture = (data.gestures && data.gestures[0]) || null
+    if (gesture && gesture.label !== 'unknown') {
+      petGestureSentAt = now
+      petToken++
+      // 桌宠进 gesture 状态（Three.js 形象会自动摆姿势）
+      window.electron.petSetState?.('gesture')
+      // 气泡反馈（token 每次 +1，防止被迟到的旧气泡 hide 掉）
+      const zh = gesture.zh
+      window.electron.petShowBubble?.(`我看到你比了 ${zh}`, String(petToken))
+    }
+  } else {
+    // 没检测到手 → 超时后让桌宠回 idle + 收起气泡
+    if (lastHandSeenAt && now - lastHandSeenAt > PET_HOLD_MS && now - petIdleSentAt > PET_HOLD_MS) {
+      petIdleSentAt = now
+      // 隐藏气泡（传当前 token，防止旧 hide 误杀新气泡）
+      window.electron.petHideBubble?.(String(petToken))
+      window.electron.petSetState?.('idle')
+      lastHandSeenAt = 0  // 重置，避免重复发
+    }
   }
 }
 
