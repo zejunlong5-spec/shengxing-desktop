@@ -505,10 +505,57 @@ def _mask_url(s):
     """隐藏 URL 中的凭据（token / password），防止写入日志"""
     return re.sub(r"(https?://)([^@\s/]+)@", r"\1***@", s)
 
+def _sync_trae_from_workspace(repo):
+    """把 Trae 工作区的 .trae/agent-team 和 .trae/skills 同步进仓库。
+    原因：Trae 运行时改的是工作区那份 (E:/OneDrive/文档/Trae-CN/default/.trae)，
+    而 TimePlay 仓库里那份 (D:/timeplay/TimePlay/.trae) 要手动 cp 才会进 git。
+    .gitignore 已显式追踪这两个目录，同步后 git add -A 就会把改动全抓到。
+    """
+    workspace_trae = r"E:\OneDrive\文档\Trae-CN\default\.trae"
+    repo_trae = os.path.join(repo, ".trae")
+    if not os.path.isdir(workspace_trae):
+        log(f"ℹ️ 工作区 .trae 不存在，跳过同步（{workspace_trae}）")
+        return
+    os.makedirs(repo_trae, exist_ok=True)
+    # 只同步 agent-team / skills（specs 已被两边 gitignore 排除）
+    synced = 0
+    for sub in ("agent-team", "skills"):
+        src = os.path.join(workspace_trae, sub)
+        dst = os.path.join(repo_trae, sub)
+        if not os.path.isdir(src):
+            continue
+        os.makedirs(dst, exist_ok=True)
+        # cp -ru 语义：保留 dst 里工作区没有的文件（保守不删），覆盖较新的
+        for root, dirs, files in os.walk(src):
+            rel = os.path.relpath(root, src)
+            dst_root = os.path.join(dst, rel) if rel != "." else dst
+            os.makedirs(dst_root, exist_ok=True)
+            for fn in files:
+                s = os.path.join(root, fn)
+                d = os.path.join(dst_root, fn)
+                try:
+                    if not os.path.exists(d) or os.path.getmtime(s) > os.path.getmtime(d):
+                        # 跳过 __pycache__ / .pyc / .tmp / .log
+                        if fn.endswith((".pyc", ".pyo", ".tmp", ".log")) or "__pycache__" in s:
+                            continue
+                        shutil.copy2(s, d)
+                        synced += 1
+                except OSError as e:
+                    log(f"  ⚠️ 同步失败 {s}: {e}")
+    if synced:
+        log(f"🔄 同步工作区 .trae → 仓库 .trae：{synced} 个文件")
+    else:
+        log(f"🔄 工作区 .trae 与仓库 .trae 已一致，无需同步")
+
+
 def push():
     """把 TimePlay 仓库**所有**工作区改动 add + commit + push 到 origin + gitee"""
     log("═══ git 全量推送 ═══")
     repo = DEV_ROOT
+
+    # 0) 先把工作区 .trae 同步进仓库（否则 cleaner 改的脚本漏推）
+    _sync_trae_from_workspace(repo)
+
     try:
         remotes = subprocess.run(["git", "-C", repo, "remote", "-v"],
                                  capture_output=True, text=True, timeout=10).stdout
