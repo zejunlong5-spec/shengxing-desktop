@@ -15,6 +15,16 @@ let scene, camera, renderer, robot, container, rafId;
 let destroyed = false;
 let currentState = 'idle';
 
+// ---- Phase 3 微动画：眨眼/眼神飘动/点头 ----
+let blinkTimer = 0;        // 距上次眨眼秒数
+let blinkDuration = 0;     // 当前眨眼进度（0=正常, >0=闭眼中）
+let gazeTarget = { x: 0, y: 0 };   // 眼神飘动目标（相对默认的偏移）
+let gazeTimer = 0;         // 距上次换眼神秒数
+let nodTimer = 0;          // 距上次点头秒数
+let nodPhase = 0;          // 点头动画进度 0→1→0
+const DEFAULT_EYE_X = { L: -0.16, R: 0.16 };  // 构建时的默认眼位
+const DEFAULT_EYE_Y = 0.05;
+
 // ---- 状态配置 ----
 const STATE_CONFIG = {
   idle:      { headRot: { x: 0, y: 0, z: 0 },    armL: { x: 0, z: 0.12 }, armR: { x: 0, z: -0.12 }, eye: { sx: 1, sy: 1, y: 0.05 }, wave: false },
@@ -96,7 +106,55 @@ function animate() {
   rafId = requestAnimationFrame(animate);
   const dt = clock.getDelta();
   const t = clock.elapsedTime;
-  robot.head.rotation.x = damp(robot.head.rotation.x, target.headRot.x, 6, dt);
+
+  // ---- Phase 3: idle 状态微动画叠加 ----
+  if (currentState === 'idle') {
+    // 眨眼：每 3-5 秒触发一次，持续 ~0.15s
+    blinkTimer += dt;
+    if (blinkDuration > 0) {
+      blinkDuration -= dt;
+      const blinkSy = blinkDuration > 0 ? 0.15 : 1;
+      [robot.eyeL, robot.eyeR].forEach(eye => {
+        eye.scale.y = damp(eye.scale.y, blinkSy, 20, dt);
+      });
+    } else if (blinkTimer > 3 + Math.random() * 2) {
+      blinkTimer = 0;
+      blinkDuration = 0.15;  // 闭眼倒计时
+    }
+
+    // 眼神飘动：每 2-4 秒换一个方向，最大偏移 ±0.12
+    gazeTimer += dt;
+    if (gazeTimer > 2 + Math.random() * 2) {
+      gazeTimer = 0;
+      gazeTarget = {
+        x: (Math.random() - 0.5) * 0.24,
+        y: (Math.random() - 0.5) * 0.12,
+      };
+    }
+    const defaultEyeY = DEFAULT_EYE_Y;
+    robot.eyeL.position.x = damp(robot.eyeL.position.x, DEFAULT_EYE_X.L + gazeTarget.x, 3, dt);
+    robot.eyeL.position.y = damp(robot.eyeL.position.y, defaultEyeY + gazeTarget.y, 3, dt);
+    robot.eyeR.position.x = damp(robot.eyeR.position.x, DEFAULT_EYE_X.R + gazeTarget.x, 3, dt);
+    robot.eyeR.position.y = damp(robot.eyeR.position.y, defaultEyeY + gazeTarget.y, 3, dt);
+
+    // 随机点头：每 8-15 秒一次，用 sin 波做点头曲线
+    nodTimer += dt;
+    if (nodPhase > 0) {
+      nodPhase -= dt * 2;  // 0.5s 完成一次点头
+      const nodOffset = Math.sin((1 - nodPhase) * Math.PI) * 0.12;
+      robot.head.rotation.x = damp(robot.head.rotation.x, nodOffset, 6, dt);
+    } else if (nodTimer > 8 + Math.random() * 7) {
+      nodTimer = 0;
+      nodPhase = 1;  // 触发点头
+    }
+  } else {
+    // 非 idle 状态：重置眼神/眨眼/点头，让状态机接管
+    gazeTarget = { x: 0, y: 0 };
+    blinkTimer = 0; blinkDuration = 0;
+    nodTimer = 0; nodPhase = 0;
+  }
+
+  robot.head.rotation.x = damp(robot.head.rotation.x, target.headRot.x + (currentState === 'idle' ? 0 : 0), 6, dt);
   robot.head.rotation.y = damp(robot.head.rotation.y, target.headRot.y, 6, dt);
   robot.head.rotation.z = damp(robot.head.rotation.z, target.headRot.z, 6, dt);
   robot.armL.rotation.x = damp(robot.armL.rotation.x, target.armL.x, 6, dt);
