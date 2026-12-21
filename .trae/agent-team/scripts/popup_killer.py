@@ -1,15 +1,16 @@
 #!/usr/bin/env python3
-"""弹窗自杀式守护 —— 每秒扫描一次所有 conhost.exe / cmd.exe / powershell.exe / bash.exe
-发现任何非白名单的 console 宿主，立刻 kill（连进程树一起杀）。
+"""弹窗自杀式守护 v2 —— 每秒扫描一次所有 conhost.exe / cmd.exe / powershell.exe / bash.exe / git.exe / node.exe
 
-白名单：
-  - parent=explorer.exe / svchost.exe / wininit.exe / services.exe （系统）
-  - parent=Trae*.exe  （Trae IDE）
-  - parent=pythonw.exe 且是 声行后端 pid （声行自己的）
-  - parent=bash.exe 链 parent=Trae  （Trae shell integration）
+白名单（严格只放过这些）：
+  ✅ parent 链里有 explorer.exe / svchost.exe / wininit.exe / services.exe / csrss.exe / dwm.exe / winlogon.exe / smss.exe / siserver.exe
+  ✅ parent 链里有 Trae*.exe / VSCode.exe / Code.exe （IDE shell integration）
+  ✅ parent 链里有 node.exe 且 node.exe 的 parent 是 Trae/IDE （Trae 的 Node 服务）
+  ✅ parent 链里有 bash.exe 且 bash.exe 的 parent 是 Trae 的 NativeExtensionService
+  ❌ 放过 pythonw.exe 的子进程（之前的 bug！pythonw spawn 的 git/cmd/bash 必须杀！）
+
 这是最暴力但最有效的方案——不管谁 spawn 的黑窗口，1 秒内必被秒杀。
 """
-import sys, os, time, ctypes, struct, subprocess, datetime
+import sys, os, time, ctypes, subprocess, datetime
 from ctypes import wintypes
 
 if sys.platform != "win32":
@@ -17,11 +18,9 @@ if sys.platform != "win32":
 
 APPDATA = os.path.expandvars(r"%APPDATA%\声行")
 LOG = os.path.join(APPDATA, "popup_killer.log")
-SEEN = set()  # 本轮已处理的 pid，避免重复杀
 
 KERNEL32 = ctypes.WinDLL('kernel32', use_last_error=True)
 KERNEL32.OpenProcess.restype = wintypes.HANDLE
-KERNEL32.TerminateProcess.argtypes = [wintypes.HANDLE, wintypes.UINT]
 PSAPI = ctypes.WinDLL('psapi', use_last_error=True)
 
 
@@ -59,43 +58,53 @@ def enum_all():
     return out
 
 
-def is_whitelisted(pid, by_pid, depth=0):
-    """递归向上走 parent 链，看是不是白名单"""
-    if depth > 6: return True  # 太深就保守放过
-    if pid == 0 or pid not in by_pid: return True
-    p = by_pid[pid]
-    n = p['name'].lower()
-    # 系统白名单（最高优先级）
-    if n in ('explorer.exe', 'svchost.exe', 'wininit.exe', 'services.exe',
-             'smss.exe', 'csrss.exe', 'winlogon.exe', 'dwm.exe', 'searchhost.exe',
-             'sihost.exe', 'ctfmon.exe', 'fontdrvhost.exe', 'fontdrvhost.exe'):
-        return True
-    # Trae
-    if 'trae' in n: return True
-    # 声行自己（pythonw.exe 后端）
-    if n == 'pythonw.exe': return True  # 所有 pythonw 都放过（它们是 GUI 子系统）
-    # 声行.exe 主进程
-    if '声行' in n or 'shengxing' in n: return True
-    # bash.exe 如果 parent 是 pythonw → 可能是声行后端带的
-    if n in ('conhost.exe', 'bash.exe', 'msys2.exe'):
-        return is_whitelisted(p['parent'], by_pid, depth + 1)
-    # 其他 console 宿主（cmd/powershell/git/node/ssh）——往上查 1 层
-    if n in ('cmd.exe', 'powershell.exe', 'pwsh.exe', 'git.exe', 'ssh.exe', 'node.exe',
-             'wsl.exe', 'bash.exe', 'conhost.exe'):
-        return is_whitelisted(p['parent'], by_pid, depth + 1)
-    return True  # 未知进程保守放过
+# 严格白名单：这些进程在 parent 链里 → 放过
+_SYSTEM_WHITELIST = {
+    'explorer.exe', 'svchost.exe', 'wininit.exe', 'services.exe',
+    'smss.exe', 'csrss.exe', 'winlogon.exe', 'dwm.exe', 'searchhost.exe',
+    'sihost.exe', 'ctfmon.exe', 'fontdrvhost.exe', 'siserver.exe',
+}
+_IDE_WHITELIST_SUBSTR = ('trae', 'vscode', 'code', 'eclipse', 'jetbrains')  # Trae / VSCode 等 IDE
+_CONSOLE_KILL_TARGETS = {
+    'conhost.exe', 'cmd.exe', 'powershell.exe', 'pwsh.exe',
+    'git.exe', 'ssh.exe', 'bash.exe', 'node.exe', 'wsl.exe', 'python.exe',
+}
+
+
+def trace_parent_chain(pid, by_pid, max_depth=8):
+    """返回从 pid 往上 max_depth 层的进程名列表"""
+    chain = []
+    cur = pid
+    for _ in range(max_depth):
+        if cur == 0 or cur not in by_pid: break
+        p = by_pid[cur]
+        chain.append(p['name'])
+        cur = p['parent']
+    return chain
+
+
+def is_whitelisted(pid, by_pid):
+    """这个 pid 的 parent 链里有白名单进程吗？"""
+    if pid not in by_pid: return True
+    chain = trace_parent_chain(pid, by_pid)
+    for n in chain:
+        if n in _SYSTEM_WHITELIST:
+            return True
+        for sub in _IDE_WHITELIST_SUBSTR:
+            if sub in n:
+                return True
+    # 特殊：bash.exe 链可能有 Trae NativeExtensionService → 放过
+    # 但 pythonw.exe 的子进程（git/cmd/powershell）→ 绝不放过！
+    return False
 
 
 def kill_console_hosts():
     by_pid = enum_all()
     kills = 0
     for pid, p in by_pid.items():
-        n = p['name'].lower()
-        # 只杀 CONSOLE 子系统的宿主：conhost 是窗口，cmd/powershell/git/bash 是执行者
-        if n not in ('conhost.exe', 'cmd.exe', 'powershell.exe', 'pwsh.exe', 'git.exe',
-                     'ssh.exe', 'bash.exe', 'node.exe', 'wsl.exe'):
+        n = p['name']
+        if n not in _CONSOLE_KILL_TARGETS:
             continue
-        if pid in SEEN: continue
         if is_whitelisted(pid, by_pid):
             continue
         # 杀！
@@ -103,28 +112,21 @@ def kill_console_hosts():
             subprocess.run(["taskkill", "/F", "/T", "/PID", str(pid)],
                            capture_output=True, timeout=5,
                            creationflags=0x08000000)
-            chain = f"{n}(pid={pid})"
-            cur = p['parent']; d = 0
-            while cur and d < 4 and cur in by_pid:
-                chain += f" <- {by_pid[cur]['name']}(pid={cur})"
-                cur = by_pid[cur]['parent']; d += 1
-            log(f"KILL: {chain}")
-            SEEN.add(pid)
+            chain_str = ' <- '.join(reversed(trace_parent_chain(pid, by_pid)[:4]))
+            log(f"KILL: {chain_str}")
             kills += 1
-        except Exception: pass
-    # 每 30 秒清空 SEEN（pid 会被重用）
-    if len(SEEN) > 2000:
-        SEEN.clear()
+        except Exception as e:
+            log(f"ERR kill {pid}: {e}")
     return kills
 
 
 def main():
-    log("popup_killer 启动，每秒扫描")
+    log("popup_killer v2 启动，严格模式：pythonw 子进程也杀")
     while True:
         try:
             kill_console_hosts()
         except Exception as e:
-            log(f"err: {e}")
+            log(f"loop err: {e}")
         time.sleep(1)
 
 
