@@ -2,6 +2,7 @@
 fastapi==0.115.14
 uvicorn[standard]==0.32.1
 pydantic==2.11.7
+pydantic_core==2.33.2   # 必须 pin！2.50.5+ 会导致 ImportError: validate_core_schema 缺失
 python-multipart==0.0.20
 sse-starlette==2.1.3
 
