@@ -576,7 +576,12 @@ def _sanitize_raw_dump(reply: str) -> str:
 
 
 # ── ④ 日程写操作确认硬闸门：新增/删除/修改前都必须用户明确确认 ──────
-_DESTRUCTIVE_TOOLS = ("create_event", "delete_event", "update_event")
+# Phase 2 扩展：navigate_to（开导航 = 执行外部操作）和 set_location（篡改定位）
+# 也需要确认。remember 是轻量写操作，已在工具结果里回复"已记住 XXX"，不弹窗。
+_DESTRUCTIVE_TOOLS = (
+    "create_event", "delete_event", "update_event",   # 日程写操作（原有）
+    "navigate_to", "set_location",                    # 执行型 + 定位写操作（Phase 2 新增）
+)
 # 确认令牌只对“上一次被拦截的那次工具调用”有效：绑定 session、工具名、
 # 完整参数（含 event_id 与变更摘要）、代次和 TTL，成功消费一次后立即删除。
 _EVENT_CONFIRM_TTL = 300.0
@@ -713,6 +718,23 @@ def _event_confirmation_prompt(tool_name: str,
             return prefix + "请确认是否仍要强制新增这条日程？" if conflict else "请确认是否新增这条日程？"
         action = "仍要强制新增" if conflict else "新增"
         return f"{prefix}请确认是否{action}日程「{title}」，时间为{event_date} {event_time}？"
+    if tool_name == "navigate_to":
+        args = args or {}
+        dest = str(args.get("destination") or "").strip()[:60]
+        mode_cn = {"car": "驾车", "walk": "步行", "bus": "公交", "ride": "骑行"}.get(
+            str(args.get("mode") or "car").strip().lower(), "驾车"
+        )
+        return f"请确认是否开始{mode_cn}导航去「{dest}」？" if dest else "请确认是否开始导航？"
+    if tool_name == "set_location":
+        args = args or {}
+        city = str(args.get("city") or "").strip()
+        lat = args.get("latitude")
+        lon = args.get("longitude")
+        if city:
+            return f"请确认是否把当前位置校正为「{city}」？"
+        if lat is not None and lon is not None:
+            return f"请确认是否把当前位置校正为经纬度（{lat}, {lon}）？"
+        return "请确认是否校正我的位置？"
     verb = "删除" if tool_name == "delete_event" else "修改"
     if conflict and tool_name == "update_event":
         return "该时段已有安排，尚未修改。请确认是否仍要强制修改这条日程？"
