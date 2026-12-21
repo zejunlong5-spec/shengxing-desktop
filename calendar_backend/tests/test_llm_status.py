@@ -32,7 +32,7 @@ def test_status_succeeds_without_any_configured_key(monkeypatch):
     assert data["available"] == []
     assert data["current_configured"] is False
     assert {p["name"]: p["configured"] for p in data["providers"]} == {
-        "zhipu": False, "deepseek": False, "qwen": False,
+        "zhipu": False, "deepseek": False, "qwen": False, "ollama": False,
     }
 
 

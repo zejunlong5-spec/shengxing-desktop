@@ -19,6 +19,26 @@ DEFAULT_USER = "default"
 VALID_CATEGORIES = {"preference", "location", "route", "person", "other"}
 
 
+def _fts_query(text: str) -> str:
+    """把自然语言 query 转成 FTS5 MATCH 语法。
+
+    unicode61 tokenizer 把连续中文当一个 token，所以：
+    - 整串 query 直接 MATCH（精确短语匹配）
+    - 英文单词/数字保留
+    - 去掉 FTS5 特殊字符（* 引号 括号等）
+    """
+    import re as _re
+    # 去掉 FTS5 特殊字符
+    cleaned = _re.sub(r'[*"\'()-:]', ' ', text)
+    # 英文单词/数字保持，中文整串保留（unicode61 会自动处理）
+    tokens = cleaned.split()
+    if not tokens:
+        return text
+    # 用 AND 连接（更严格），或换成 OR（更宽松）
+    # 用空格连接 = AND（FTS5 默认 AND）
+    return " ".join(tokens)
+
+
 def _norm_category(c: str) -> str:
     c = (c or "other").strip().lower()
     return c if c in VALID_CATEGORIES else "other"
@@ -50,9 +70,16 @@ def recall(category: Optional[str] = None, key: Optional[str] = None,
            query: Optional[str] = None, user_id: str = DEFAULT_USER) -> List[Dict[str, Any]]:
     """查记忆。
     - 传 category/key：精确匹配
-    - 传 query：在 key/value 里模糊搜（不区分大小写）
+    - 传 query：先走 FTS5 BM25 全文搜索（语义关键词），失败退回 LIKE
     - 都不传：返回全部
     """
+    # ── FTS5 BM25 语义搜索优先 ──
+    if query and not category and not key:
+        results = _fts_search(query, user_id)
+        if results is not None:
+            return results
+        # FTS5 没命中任何记忆？退回 LIKE
+
     sql = "SELECT category, key, value, updated_at FROM user_memory WHERE user_id = ?"
     params: List[Any] = [user_id]
     if category:
@@ -69,6 +96,33 @@ def recall(category: Optional[str] = None, key: Optional[str] = None,
     with get_db() as conn:
         rows = conn.execute(sql, params).fetchall()
     return [dict(r) for r in rows]
+
+
+def _fts_search(query: str, user_id: str) -> Optional[List[Dict[str, Any]]]:
+    """FTS5 BM25 全文搜索，没命中或失败返回 None（调用方退回 LIKE）。
+
+    unicode61 tokenizer 把连续中文当一个 token，所以：
+    - "靠窗" 能 MATCH "靠窗"
+    - "窗户" 不能 MATCH "靠窗"（语义相似但字面不同 → 退回 LIKE，再以后升级 embedding）
+    """
+    try:
+        with get_db() as conn:
+            rows = conn.execute(
+                """
+                SELECT m.category, m.key, m.value, m.updated_at
+                FROM user_memory_fts fts
+                JOIN user_memory m ON m.id = fts.rowid AND m.user_id = ?
+                WHERE user_memory_fts MATCH ?
+                ORDER BY bm25(user_memory_fts)
+                LIMIT 20
+                """,
+                (user_id, _fts_query(query)),
+            ).fetchall()
+        if rows:
+            return [dict(r) for r in rows]
+    except Exception:  # noqa: BLE001
+        pass
+    return None
 
 
 def list_memory(user_id: str = DEFAULT_USER) -> List[Dict[str, Any]]:

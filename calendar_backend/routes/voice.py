@@ -740,6 +740,24 @@ async def voice_recognize(file: UploadFile = File(...)):
                             latency_ms=(time.perf_counter() - started) * 1000)
         return _fail("麦克风被静音或被其他程序占用，请检查录音设备")
 
+    # ── Silero VAD 过滤：录音够长但全是噪声/静音 → 友好拒绝 ──
+    # 复用 vad_service（faster-whisper 内置 ONNX，零新增依赖）
+    from fastapi import HTTPException as _FastAPIEx
+    try:
+        from vad_service import analyze_bytes as _vad_analyze
+        vad = await asyncio.to_thread(_vad_analyze, audio_bytes)
+        logger.info(f"VAD check: available={vad.get('available')} rejected={vad.get('rejected')} ratio={vad.get('speech_ratio')}")
+        if vad.get("available") and vad.get("rejected"):
+            ratio = vad.get("speech_ratio", 0)
+            record_voice_metric("recognize", success=False,
+                                latency_ms=(time.perf_counter() - started) * 1000)
+            logger.info(f"VAD 拒绝: audio_ms={vad.get('audio_ms')} speech_ms={vad.get('speech_ms')} ratio={ratio}")
+            return _fail("没检测到你说话，请对着麦克风大声一点")
+    except _FastAPIEx:
+        raise  # _fail() 抛的 HTTPException 直接往上抛，别吞
+    except Exception as _ve:  # noqa: BLE001 — VAD 挂了不影响主链路
+        logger.warning(f"VAD 跳过: {type(_ve).__name__}: {_ve}")
+
     try:
         asr = await asyncio.to_thread(recognize_audio, audio_bytes)
     except Exception as e:

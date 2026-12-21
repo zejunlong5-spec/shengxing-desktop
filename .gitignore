@@ -53,6 +53,10 @@ db_snapshot.json
 # Local ASR model (download separately)
 calendar_backend/models/
 
+# FunASR llama.cpp runtime (download separately: exe + GGUF models are binary)
+calendar_backend/funasr_runtime/bin/
+calendar_backend/funasr_runtime/models/
+
 # Training dataset dumps (large, regenerated) — keep dataset_info.json tracked
 calendar_backend/training/data/*.jsonl
 # Training eval reports (script output, not source)

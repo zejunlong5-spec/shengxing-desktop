@@ -4,9 +4,10 @@
     摄像头帧 (bytes/base64) → cv2 → mediapipe.tasks.vision.HandLandmarker
     → 21 关键点 × 双手 → 可选静态手势分类（欧式距离匹配）
 
-依赖探测（固化唯一分支）：
-    - mediapipe 0.10.x（tasks/vision 入口；Windows wheel 已裁掉 solutions）
-    - cv2 / numpy / onnxruntime（后端 venv 已装）
+依赖：
+    - mediapipe >= 0.10（本生产环境装的是 1.5.0，Tasks API 路径：
+      mediapipe.tasks.vision.HandLandmarker / mediapipe.Image / mediapipe.tasks.BaseOptions）
+    - cv2 / numpy（后端 venv 已装）
     - task 文件 runtime 下载到 <backend>/models/hand_landmarker.task
 
 ⚠️ 同一个 HandLandmarker 实例必须串行化调用（参考经验 #2）：
@@ -27,7 +28,7 @@ import cv2
 import numpy as np
 from loguru import logger
 
-# ── 能力探测：固化唯一 API 分支 ──────────────────────────────────
+# ── 能力探测：mediapipe 1.5.0+ Tasks API（正确 import 路径）──────────
 
 _MP_VERSION: Optional[str] = None
 _HANDLANDMARKER_CLASS = None
@@ -51,40 +52,39 @@ _TASK_URL = (
 def _probe() -> None:
     """单点能力探测 + 模块初始化（进程只跑一次，线程安全）。
 
-    注意：mediapipe 0.10.x 在 Windows wheel 下 __init__.py 会 ``del core``，
-    不能用 ``from mediapipe.tasks.python.vision import HandLandmarker`` 这种路径。
-    必须用 importlib.util 直接加载 .py 文件，绕开被 del 掉的子模块。
+    兼容 mediapipe 0.10.x 和 1.5.x — 两者 import 路径略有差异：
+        0.10.x: BaseOptions 在 mediapipe.tasks.python.core.base_options
+        1.5.x : BaseOptions 在 mediapipe.tasks (顶层)
+        RunningMode 同理（0.10.x 在 vision.RunningMode，1.5.x 在 vision.core）
     """
     global _MP_VERSION, _HANDLANDMARKER_CLASS, _HANDLANDMARKER_OPTIONS_CLASS, _IMAGE_CLASS, _IMAGE_FORMAT_CLASS, _INIT_OK, _INIT_ERROR, _BASE_OPTIONS_CLASS, _RUNNING_MODE_CLASS
     if _INIT_OK or _INIT_ERROR is not None:
         return
     try:
-        import importlib.util as _iu
         import mediapipe as mp
+        from mediapipe.tasks.python import vision
+
         _MP_VERSION = getattr(mp, "__version__", "unknown")
+        _HANDLANDMARKER_CLASS = vision.HandLandmarker
+        _HANDLANDMARKER_OPTIONS_CLASS = vision.HandLandmarkerOptions
+        _IMAGE_CLASS = mp.Image
+        _IMAGE_FORMAT_CLASS = mp.ImageFormat
 
-        mp_root = os.path.dirname(mp.__file__)  # .../site-packages/mediapipe
-        python_root = os.path.join(mp_root, "tasks", "python")
+        # BaseOptions: 0.10.x → mediapipe.tasks.python.core.base_options
+        #             1.5.x  → mediapipe.tasks
+        try:
+            from mediapipe.tasks import tasks as _mp_tasks
+            _BASE_OPTIONS_CLASS = _mp_tasks.BaseOptions
+        except ImportError:
+            from mediapipe.tasks.python.core import base_options as _bo_mod
+            _BASE_OPTIONS_CLASS = _bo_mod.BaseOptions
 
-        def _load(package: str, filename: str):
-            p = os.path.join(python_root, *package.split("."), filename)
-            spec = _iu.spec_from_file_location(package + "." + filename[:-3], p)
-            m = _iu.module_from_spec(spec)
-            spec.loader.exec_module(m)
-            return m
-
-        hl_mod = _load("vision", "hand_landmarker.py")
-        img_mod = _load("vision.core", "image.py")
-        bo_mod = _load("core", "base_options.py")
-        # running_mode 需要 VisionTaskRunningMode
-        rm_mod = _load("vision.core", "vision_task_running_mode.py")
-
-        _HANDLANDMARKER_CLASS = hl_mod.HandLandmarker
-        _HANDLANDMARKER_OPTIONS_CLASS = hl_mod.HandLandmarkerOptions
-        _IMAGE_CLASS = img_mod.Image
-        _IMAGE_FORMAT_CLASS = img_mod.ImageFormat
-        _BASE_OPTIONS_CLASS = bo_mod.BaseOptions
-        _RUNNING_MODE_CLASS = rm_mod.VisionTaskRunningMode
+        # RunningMode: 不同版本位置不同，先试 vision.RunningMode
+        try:
+            _RUNNING_MODE_CLASS = vision.RunningMode
+        except AttributeError:
+            from mediapipe.tasks.python.vision.core import vision_task_running_mode as _vrm
+            _RUNNING_MODE_CLASS = _vrm.VisionTaskRunningMode
 
         if not os.path.exists(_TASK_PATH):
             _download_task()
@@ -135,8 +135,8 @@ def _get_detector():
                 base_options=bo,
                 running_mode=_RUNNING_MODE_CLASS.IMAGE,
                 num_hands=2,
-                min_hand_detection_confidence=0.2,
-                min_hand_presence_confidence=0.1,
+                min_hand_detection_confidence=0.1,
+                min_hand_presence_confidence=0.05,
             )
             _detector = _HANDLANDMARKER_CLASS.create_from_options(opts)
         except Exception as e:  # noqa: BLE001
@@ -193,6 +193,28 @@ def detect_hands(frame_input, max_num_hands: int = 2) -> Dict[str, Any]:
 
     base["image_shape"] = {"h": int(rgb.shape[0]), "w": int(rgb.shape[1])}
 
+    # ── 图像预处理增强（关键！OPPO 等 USB 摄像头画面极暗 brightness≈33）──
+    # MediaPipe 对暗画面特征检测差，必须在送进去前把画面拉亮。
+    # 做两层增强：alpha/beta 拉伸 + CLAHE 自适应直方图均衡（对光照不均更鲁棒）
+    try:
+        mean_bright = float(rgb.mean())
+        if mean_bright < 80:  # ← 从 10 提到 80！OPPO brightness=33 触发增强
+            # Layer 1: 简单亮度/对比度拉伸 — 目标拉到 mean≈60
+            alpha = min(5.0, 60.0 / max(mean_bright, 0.5))
+            beta = 40
+            rgb = cv2.convertScaleAbs(rgb, alpha=alpha, beta=beta)
+
+            # Layer 2: CLAHE — 对光照不均更鲁棒
+            lab = cv2.cvtColor(rgb, cv2.COLOR_RGB2LAB)
+            l, a, b = cv2.split(lab)
+            clahe = cv2.createCLAHE(clipLimit=4.0, tileGridSize=(8, 8))
+            l = clahe.apply(l)
+            rgb = cv2.cvtColor(cv2.merge([l, a, b]), cv2.COLOR_LAB2RGB)
+
+            logger.debug(f"[sign] brightness enhance: {mean_bright:.1f}→{float(rgb.mean()):.1f} alpha={alpha:.2f}")
+    except Exception as e:
+        logger.debug(f"图像预处理跳过: {e}")
+
     det = _get_detector()
     if det is None:
         base["error"] = "HandLandmarker 初始化失败"
@@ -208,6 +230,16 @@ def detect_hands(frame_input, max_num_hands: int = 2) -> Dict[str, Any]:
             logger.warning(f"HandLandmarker.detect 失败: {e}")
             base["error"] = f"detect 失败: {type(e).__name__}: {e}"
             return base
+
+    # DEBUG: 打印每次检测的关键指标
+    try:
+        nh = len(getattr(result, "hand_landmarks", None) or [])
+        logger.info(
+            f"[sign] detect: rgb_mean={rgb.mean():.1f} shape={rgb.shape[1]}x{rgb.shape[0]} "
+            f"num_hands={nh} min_det={0.1} min_presence={0.05}"
+        )
+    except Exception:
+        pass
 
     hands_out: List[Dict[str, Any]] = []
     handedness_list = getattr(result, "handedness", None) or []
@@ -264,55 +296,96 @@ def _norm_vec(landmarks: List[Dict[str, float]]) -> np.ndarray:
     return arr.flatten()
 
 
-def classify_gesture(detect_result: Dict[str, Any]) -> List[Dict[str, Any]]:
-    """把 detect_hands 的输出做简单启发式静态分类（极轻量零依赖）。
+# 静态手势 → 小伴建议对话映射（启发式分类完直接带过去，前端拿来触发对话）
+_AGENT_PROMPT = {
+    "open_palm": "你好，今天想做什么？",
+    "fist":     "加油！我支持你！",
+    "thumbs_up": "👍 好的，我马上帮你办。",
+    "peace":    "耶！有什么开心事？",
+    "rock_on":  "🤘 太棒了！继续加油！",
+    "point":    "你是指这个方向吗？",
+    "victory":  "✌️ 太棒了，我们胜利啦！",
+    "thumbs_down": "看起来你不太高兴，怎么了？",
+}
 
-    规则（基于手指伸展）：
-      - 手指伸展判定：指尖 y < PIP 关节 y（图像坐标从上到下为正，手掌朝下时指尖更靠上 → y 更小）
-      - 拇指单独判定：比较 tip x 与 ip x
+
+def classify_gesture(detect_result: Dict[str, Any]) -> List[Dict[str, Any]]:
+    """把 detect_hands 的输出做启发式静态分类 + 建议对话。
+
+    规则（基于 21 landmarks 的相对位置）：
+      - 手指伸展：tip.y < pip.y（图像坐标 y 向下为正，tip 更靠上）
+      - 拇指方向：tip.x 与 ip.x 比较 + 手腕方向（判断大拇指向上/向下）
+      - 手掌是否正对：wrist 到中指尖向量的 y 分量判断
     """
     if not detect_result.get("available") or detect_result.get("num_hands", 0) == 0:
         return []
     out: List[Dict[str, Any]] = []
     for h in detect_result["hands"]:
         lm = h["landmarks"]
-        # list → numpy array（x,y）做 fancy indexing
         arr = np.array([(l["x"], l["y"]) for l in lm], dtype=np.float32)
-        tips = arr[[4, 8, 12, 16, 20]]   # 拇指 tip / 四指 tip
-        pips = arr[[3, 6, 10, 14, 18]]   # 拇指 IP / 四指 PIP
-        # 图像坐标：y 向下为正 → 伸展时 tip.y < pip.y（tip 更靠上）
-        extended = tips[:, 1] < (pips[:, 1] - 0.02)  # 给个容差
-        thumb_extended = extended[0]
-        idx_ext, mid_ext, ring_ext, pinky_ext = bool(extended[1]), bool(extended[2]), bool(extended[3]), bool(extended[4])
+        tips = arr[[4, 8, 12, 16, 20]]
+        pips = arr[[3, 6, 10, 14, 18]]
+        wrist = arr[0]
+        mcp = arr[[1, 5, 9, 13, 17]]
 
-        fingers = sum([idx_ext, mid_ext, ring_ext, pinky_ext])
-        label = "unknown"
-        zh = "未知手势"
-        if not idx_ext and not mid_ext and not ring_ext and not pinky_ext and thumb_extended:
-            label, zh = "thumbs_up", "👍 点赞"
-        elif idx_ext and mid_ext and not ring_ext and not pinky_ext:
+        # 手指伸展（容差 -0.04：手掌正对镜头时 tip/pip y 差小，放宽判定）
+        extended = tips[:, 1] < (pips[:, 1] - 0.04)
+        thumb_ext = bool(extended[0])
+        idx_e, mid_e, ring_e, pinky_e = bool(extended[1]), bool(extended[2]), bool(extended[3]), bool(extended[4])
+        fingers = sum([idx_e, mid_e, ring_e, pinky_e])
+
+        # 拇指方向：tip.x - ip.x（右手正值=向右/向上，左手相反 — 用 handedness 校正）
+        handed = h["handedness"].lower()
+        thumb_tip_x = tips[0][0]
+        thumb_ip_x  = pips[0][0]
+        # 手腕 → 中指 MCP 向量：判断手掌朝向
+        palm_dir = mcp[2] - wrist    # 中指 MCP 相对 wrist 的方向
+        palm_up  = palm_dir[1] < -0.05   # y 分量负 = 手掌朝上
+
+        label, zh = "unknown", "未知手势"
+
+        # 1. 全握拳
+        if fingers == 0 and not thumb_ext:
+            label, zh = "fist", "👊 拳头"
+        # 2. 全张开（5 指全伸）
+        elif fingers == 4 and thumb_ext:
+            label, zh = "open_palm", "🖐️ 手掌展开"
+        # 3. 大拇指单独伸出 → 向上/向下
+        elif fingers == 0 and thumb_ext:
+            thumb_up = tips[0][1] < (pips[0][1] - 0.05)  # tip 更靠上 → 向上
+            label, zh = ("thumbs_up", "👍 点赞") if thumb_up else ("thumbs_down", "👎 不好")
+        # 4. 食指 + 中指（剪刀/peace）
+        elif idx_e and mid_e and not ring_e and not pinky_e:
             label, zh = "peace", "✌️ 剪刀"
-        elif idx_ext and not mid_ext and not ring_ext and pinky_ext:
+        # 5. 食指 + 小指（摇滚 🤘）
+        elif idx_e and not mid_e and not ring_e and pinky_e:
             label, zh = "rock_on", "🤘 摇滚"
-        elif idx_ext and mid_ext and ring_ext and pinky_ext and thumb_extended:
-            label, zh = "open_palm", "手掌展开"
-        elif not idx_ext and not mid_ext and not ring_ext and not pinky_ext:
-            label, zh = "fist", "拳头"
-        elif idx_ext and not mid_ext and not ring_ext and not pinky_ext:
-            label, zh = "point", "☝️ 指"
+        # 6. 只有食指伸（指）
+        elif idx_e and not mid_e and not ring_e and not pinky_e:
+            label, zh = "point", "☝️ 指向"
+        # 7. 食指 + 中指 + 小指（victory with thumb in）
+        elif idx_e and mid_e and not ring_e and pinky_e:
+            label, zh = "victory", "✌️ 胜利"
+        # 8. 拇指 + 食指（OK 👌）
+        elif thumb_ext and idx_e and not mid_e and not ring_e and not pinky_e:
+            # 进一步确认拇指 tip 靠近食指 tip → OK
+            dist = np.linalg.norm(tips[0] - tips[1])
+            if dist < 0.15:
+                label, zh = "ok", "👌 OK"
+            else:
+                label, zh = "point", "☝️ 指向"
 
         out.append({
             "handedness": h["handedness"],
             "label": label,
             "zh": zh,
             "finger_extended": {
-                "thumb": thumb_extended,
-                "index": idx_ext,
-                "middle": mid_ext,
-                "ring": ring_ext,
-                "pinky": pinky_ext,
+                "thumb": thumb_ext, "index": idx_e, "middle": mid_e,
+                "ring": ring_e, "pinky": pinky_e,
             },
-            "confidence": 0.6,  # 启发式无置信度，给个占位
+            "confidence": 0.6,
+            # ↓ 小伴建议对话 — 前端拿到后触发对话气泡
+            "agent_prompt": _AGENT_PROMPT.get(label, None),
         })
     return out
 

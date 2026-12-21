@@ -620,6 +620,20 @@ function notifyPet(data) {
       // 气泡反馈（token 每次 +1，防止被迟到的旧气泡 hide 掉）
       const zh = gesture.zh
       window.electron.petShowBubble?.(`我看到你比了 ${zh}`, String(petToken))
+
+      // 🆕 触发小伴对话：agent_prompt 是后端给的建议对话
+      const prompt = gesture.agent_prompt
+      if (prompt && now - (window._signLastAgentPromptAt || 0) > 8000) {
+        // 节流 8s：同一种手势不要反复触发对话
+        window._signLastAgentPromptAt = now
+        window.electron.petShowBubble?.(prompt, String(petToken + 1))
+        // 触发 AgentChat（如果有全局事件总线/方法的话）
+        if (typeof window.electron?.signAgentPrompt === 'function') {
+          window.electron.signAgentPrompt(prompt)
+        }
+        // 兜底：发事件让 App.vue/AgentChat.vue 监听
+        window.dispatchEvent(new CustomEvent('sign-agent-prompt', { detail: { prompt } }))
+      }
     }
   } else {
     // 没检测到手 → 超时后让桌宠回 idle + 收起气泡

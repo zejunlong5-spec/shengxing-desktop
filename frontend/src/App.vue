@@ -52,6 +52,12 @@
         <el-button class="settings-btn" @click="signOpen = true" title="手语识别（MediaPipe Hands）">
           🤟 手语
         </el-button>
+        <el-button class="settings-btn" @click="faceOpen = true" title="表情识别（MediaPipe Face Landmarker）">
+          😊 表情
+        </el-button>
+        <el-button class="settings-btn" @click="memoryOpen = true" title="记忆向量搜索">
+          🧠 记忆
+        </el-button>
         <el-button class="settings-btn" @click="settingsOpen = true" title="显示与无障碍设置">
           ⚙️ 设置
         </el-button>
@@ -179,6 +185,29 @@
       <SignPanel @close="signOpen = false" />
     </el-dialog>
 
+    <!-- Phase 7: 表情识别面板 -->
+    <el-dialog
+      v-model="faceOpen"
+      title="😊 表情识别 · MediaPipe Face Landmarker"
+      width="min(1000px, 96vw)"
+      top="4vh"
+      :close-on-click-modal="false"
+      destroy-on-close
+    >
+      <FacePanel @close="faceOpen = false" />
+    </el-dialog>
+
+    <!-- Phase 7: 记忆面板 -->
+    <el-dialog
+      v-model="memoryOpen"
+      title="🧠 记忆 · 向量语义搜索"
+      width="min(600px, 92vw)"
+      top="8vh"
+      destroy-on-close
+    >
+      <MemoryPanel />
+    </el-dialog>
+
     <footer v-show="view !== 'chat' || !settings.isCare" class="app-footer">
       <span>{{ projectInfo.competition }} · {{ projectInfo.stage }} · {{ projectInfo.category }}</span>
       <span>{{ projectInfo.name }}</span>
@@ -214,7 +243,9 @@ import ProjectIntro from '@/components/ProjectIntro.vue'      // 参赛作品介
 import AgentChat from '@/components/AgentChat.vue'           // 智能助手（LLM agent）
 import SettingsPanel from '@/components/SettingsPanel.vue'   // 显示与无障碍设置
 import WorkflowPanel from '@/components/WorkflowPanel.vue'   // Phase 4: 工作流录制回放
-import SignPanel from '@/components/SignPanel.vue'           // Phase 6: 手语识别 MediaPipe
+import SignPanel   from '@/components/SignPanel.vue'           // Phase 6: 手语识别 MediaPipe
+import FacePanel   from '@/components/FacePanel.vue'           // Phase 7: 表情识别 MediaPipe Face Landmarker
+import MemoryPanel from '@/components/MemoryPanel.vue'  // Phase 7: 记忆向量搜索
 import projectInfo from '@/config/project'
 import logoImg from '@/assets/shengxing-logo.png'
 
@@ -224,6 +255,10 @@ const settings = useSettingsStore()        // 显示与无障碍（标准 / 安�
 const settingsOpen = ref(false)
 const workflowOpen = ref(false)   // Phase 4: 工作流面板
 const signOpen = ref(false)       // Phase 6: 手语识别面板
+const faceOpen = ref(false)       // Phase 7: 表情识别面板
+const memoryOpen = ref(false)  // Phase 7: 记忆面板
+const ttsVoice = ref(localStorage.getItem('tts_voice') || 'zh-CN-XiaoxiaoNeural')
+const ttsRate = ref(localStorage.getItem('tts_rate') || '+0%')
 const { speak, stop: stopSpeech } = useSpeech()
 const cue = useCue()
 const syncStatus = ref('syncing') // syncing | ready | error
@@ -468,6 +503,12 @@ watch(() => settings.minimalHome, (enabled) => {
   if (enabled && view.value === 'calendar' && store.selectedDate !== store.today) {
     store.fetchDayEvents(store.today)
   }
+})
+
+// Phase 7: TTS 设置持久化
+watch([ttsVoice, ttsRate], ([v, r]) => {
+  localStorage.setItem('tts_voice', v)
+  localStorage.setItem('tts_rate', r)
 })
 
 // F1：开启「我在哪」后询问当前位置；焦点在 INPUT/TEXTAREA 时不拦截，避免影响打字

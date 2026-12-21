@@ -29,6 +29,13 @@ def _load_backend(name: str):
     if name == "aliyun":
         from cloud_asr import recognize_audio
         return recognize_audio
+    if name == "funasr":
+        from funasr_asr import recognize_audio
+        return recognize_audio
+    if name == "sherpa":
+        from local_asr import recognize_audio
+        return recognize_audio
+    # 默认 sherpa/vosk
     from local_asr import recognize_audio
     return recognize_audio
 

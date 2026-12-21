@@ -1,17 +1,24 @@
-"""屏幕读取：前端截一张屏幕图 → 视觉模型提取页面关键信息 → 口语化文本，供前端朗读。
+"""屏幕读取：前端截一张屏幕图 → 本地 RapidOCR 离线识别 → LLM 口语化润色 → 朗读。
+
+省钱策略：
+1. 先走 RapidOCR 本地（零成本，< 1s）
+2. 识别出文字 → 走 LLM 轻量润色（glm-5.3-flash，token 极少）
+3. 识别失败（图表/复杂布局/空白）→ fallback 到云端 VLM（glm-4v-plus，贵）
 
 用户说「读一下屏幕 / 现在屏幕上有什么 / 念一下这个页面」时触发：
     渲染进程截主屏 → POST 本接口 → 拿到文本 → 走 TTS 朗读。
 """
 import base64
 import binascii
+import io
 import re
+import asyncio
 
 from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel, Field
 from loguru import logger
 
-from agent.llm import chat_with_image
+from agent.llm import chat_with_image, chat
 
 router = APIRouter(prefix="/api/vision", tags=["视觉"])
 
@@ -96,6 +103,70 @@ def _clean_tech_words(text: str) -> str:
 # 图片体积上限（base64 后约 8MB，对应 JPEG 约 6MB，足够一张 1080p 截图）
 _MAX_IMAGE_B64 = 8 * 1024 * 1024
 
+# RapidOCR 全局单例（懒加载，避免 import 时就占内存）
+_ocr_instance = None
+
+
+def _get_ocr():
+    global _ocr_instance
+    if _ocr_instance is None:
+        try:
+            from rapidocr_onnxruntime import RapidOCR
+            _ocr_instance = RapidOCR()
+            logger.info("RapidOCR 加载成功")
+        except Exception as e:  # noqa: BLE001
+            logger.warning(f"RapidOCR 加载失败: {e}")
+    return _ocr_instance
+
+
+async def _try_ocr_local(image_bytes: bytes) -> str | None:
+    """本地 RapidOCR 识别屏幕截图文字。
+
+    Returns:
+        拼接后的文本（≥ 30 字符才算命中），None 表示识别失败/文字太少。
+    """
+    ocr = _get_ocr()
+    if ocr is None:
+        return None
+    try:
+        # RapidOCR 吃 PIL Image 或 numpy array 或 bytes
+        import numpy as np
+        from PIL import Image
+        img = Image.open(io.BytesIO(image_bytes))
+        arr = np.array(img)
+        result, _ = await asyncio.to_thread(ocr, arr)
+        if not result:
+            return None
+        lines = []
+        for item in result:
+            # item: [box, text, confidence]
+            if len(item) >= 2:
+                lines.append(str(item[1]))
+        text = "\n".join(lines).strip()
+        logger.info(f"RapidOCR: {len(lines)} 行, {len(text)} chars")
+        return text if text else None
+    except Exception as e:  # noqa: BLE001
+        logger.warning(f"RapidOCR 执行异常: {e}")
+        return None
+
+
+async def _ocr_polish(ocr_text: str, original_prompt: str) -> str:
+    """用 LLM 把 OCR 原文润色成口语化文本（glm-5.3-flash，token 极少）。
+
+    OCR 原文是一堆按行拼接的文字，可能有乱码、残缺、换行很乱。
+    让 LLM 整理成自然口语播报，不重新"看"图。
+    """
+    polish_prompt = (
+        f"以下是本地 OCR 识别一张电脑屏幕截图得到的文字（可能有乱码、换行错乱）：\n"
+        f"```\n{ocr_text[:1500]}\n```\n\n"
+        f"请把这些文字整理成自然的中文口语播报。{original_prompt}\n"
+        f"只依据上面 OCR 原文，不要猜测没识别到的内容。120 字以内。"
+    )
+    msgs = [{"role": "user", "content": polish_prompt}]
+    result = await chat(msgs, temperature=0.1, max_tokens=200, tools=None)
+    # chat() 返回 LLMResponse 对象，.text 属性是纯文本
+    return getattr(result, "text", None) or str(result)
+
 
 class ReadScreenReq(BaseModel):
     image: str = Field(..., description="屏幕截图的 base64（可带 data: 前缀）")
@@ -110,13 +181,30 @@ async def read_screen(req: ReadScreenReq):
         img = img.split(",", 1)[-1]
     # 校验是合法 base64，避免把脏数据传给模型
     try:
-        base64.b64decode(img, validate=True)
+        image_bytes = base64.b64decode(img, validate=True)
     except (binascii.Error, ValueError):
         raise HTTPException(status_code=400, detail="图片数据不合法")
     if len(img) > _MAX_IMAGE_B64:
         raise HTTPException(status_code=400, detail="图片过大，请缩小后再试")
     prompt = (req.prompt or "").strip() or DEFAULT_PROMPT
     provider = (req.provider or "zhipu").strip().lower()
+
+    # ── Phase 1: 本地 RapidOCR（零成本） ──
+    ocr_text = await _try_ocr_local(image_bytes)
+    if ocr_text and len(ocr_text.strip()) >= 30:
+        # OCR 识别出足够文字 → 用 LLM 轻量润色（glm-5.3-flash token 极少）
+        logger.info(f"屏幕读取: RapidOCR 命中 ({len(ocr_text)} chars) → LLM 润色")
+        try:
+            polished = await _ocr_polish(ocr_text, prompt)
+            text = polished or ocr_text[:300]
+        except Exception as _pe:  # noqa: BLE001
+            logger.warning(f"OCR 润色失败，用原文: {_pe}")
+            text = ocr_text[:300]
+        text = _clean_tech_words(text)
+        return {"status": "ok", "data": {"text": text, "source": "ocr_local"}}
+
+    # ── Phase 2: fallback 到云端 VLM ──
+    logger.info(f"屏幕读取: OCR 未命中 → fallback VLM (provider={provider})")
     try:
         text = await chat_with_image(img, prompt, provider=provider, temperature=0.1)
         # 自定义提示词可能用于特定识别任务，不套用默认读屏的模板重试策略。
@@ -137,4 +225,4 @@ async def read_screen(req: ReadScreenReq):
     text = _clean_tech_words(text)   # 兜底：去掉英文技术词/网址，让朗读内容普通人能听懂
     if not text:
         text = _UNRELIABLE_FALLBACK
-    return {"status": "ok", "data": {"text": text}}
+    return {"status": "ok", "data": {"text": text, "source": "vlm_cloud"}}

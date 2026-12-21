@@ -34,6 +34,9 @@ from routes.vision   import router as vision_router     # 屏幕读取（截图�
 from routes.news     import router as news_router       # 每日时事热点（联网搜索+摘要）
 from routes.workflow import router as workflow_router   # Phase 4: 工作流录制/回放
 from routes.sign    import router as sign_router       # Phase 6: 手语识别 (MediaPipe Hands)
+from routes.face    import router as face_router       # Phase 7: 表情/人脸识别 (MediaPipe Face Landmarker)
+from routes.tts      import router as tts_router       # Phase 7: 本地 TTS
+from routes.memory  import router as memory_router  # Phase 7: 记忆向量搜索 (n-gram 零依赖嵌入)
 from routes.sse      import broadcast, bind_loop
 from config import CORS_ORIGINS, REMINDER_SCAN_INTERVAL
 
@@ -107,6 +110,9 @@ app.include_router(vision_router)                     # 屏幕读取（截图→
 app.include_router(news_router)                       # 每日时事热点
 app.include_router(workflow_router)                   # Phase 4: 工作流录制/回放
 app.include_router(sign_router)                        # Phase 6: 手语识别
+app.include_router(face_router)                       # Phase 7: 表情/人脸识别
+app.include_router(tts_router)
+app.include_router(memory_router)                       # Phase 7: 记忆向量搜索
 
 
 @app.get("/api/health")

@@ -16,6 +16,12 @@ const http = axios.create({
 const NETWORK_TOAST_DEDUPE_MS = 1500
 let lastNetworkToastAt = -Infinity
 
+// 启动期静默窗口：Electron 冷启动后端需 3-5 秒（import MediaPipe 等重依赖），
+// 窗口内所有自动请求失败都不弹红色 toast — 10 秒足够后端起来。
+// 只有 generic network failure（不是用户主动操作的 4xx/5xx）才静默。
+const BOOT_SILENCE_MS = 10_000
+const APP_STARTED_AT = Date.now()
+
 // ---- 响应拦截器：统一错误处理 ----
 http.interceptors.response.use(
   (res) => {
@@ -40,6 +46,12 @@ http.interceptors.response.use(
       '网络异常，请稍后重试'
     const genericNetworkFailure = !err.response && msg === '网络异常，请稍后重试'
     const now = Date.now()
+
+    // 🎯 关键修复：启动期前 10 秒内的 generic network failure 不弹 toast
+    if (genericNetworkFailure && now - APP_STARTED_AT < BOOT_SILENCE_MS) {
+      return Promise.reject(err)  // 静默 reject，让 useBackend.probe() 的重试机制接管
+    }
+
     if (!genericNetworkFailure || now - lastNetworkToastAt >= NETWORK_TOAST_DEDUPE_MS) {
       ElMessage.error(msg)
       if (genericNetworkFailure) lastNetworkToastAt = now

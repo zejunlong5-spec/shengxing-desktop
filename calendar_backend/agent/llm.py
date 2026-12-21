@@ -74,6 +74,17 @@ _PROVIDERS: dict[str, dict[str, str]] = {
         "default_model": "qwen4-max",
         "model_env": "QWEN_MODEL",
     },
+    "ollama": {
+        # 本地 Ollama：零成本、离线可用、100% 隐私。
+        # 前置：装 Ollama（https://ollama.com/download）+ ollama pull qwen2.5:7b
+        # 设 OLLAMA_API_KEY=local 即可激活（Ollama 实际不需要 key）。
+        # 也兼容 vLLM / LM Studio / 任何 OpenAI 兼容本地端点——改 OLLAMA_BASE_URL 就行。
+        "base_url": "http://localhost:11434/v1",
+        "base_url_env": "OLLAMA_BASE_URL",
+        "api_key_env": "OLLAMA_API_KEY",
+        "default_model": "qwen2.5:7b",
+        "model_env": "OLLAMA_MODEL",
+    },
 }
 
 

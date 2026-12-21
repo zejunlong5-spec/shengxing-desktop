@@ -35,7 +35,6 @@ class DetectReq(BaseModel):
     frame_bytes: Optional[str] = Field(None, description="已由前端预先编码的原始图像 bytes 的 base64（同 frame_base64）")
     image_url: Optional[str] = Field(None, description="可访问的图像 URL（后端下载）")
     max_num_hands: int = Field(2, ge=1, le=4)
-    min_detection_confidence: float = Field(0.4, ge=0.1, le=1.0)
     classify: bool = Field(True, description="是否同时跑静态手势分类")
 
 
@@ -69,7 +68,6 @@ async def sign_detect(req: DetectReq):
         result = await asyncio.to_thread(
             detect_hands, frame_input,
             max_num_hands=req.max_num_hands,
-            min_detection_confidence=req.min_detection_confidence,
         )
     except Exception as e:  # noqa: BLE001
         _fail(f"检测异常: {type(e).__name__}: {e}", 500)

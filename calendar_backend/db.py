@@ -77,6 +77,10 @@ CREATE TABLE IF NOT EXISTS user_memory (
 CREATE INDEX IF NOT EXISTS idx_memory_user ON user_memory(user_id, category);
 CREATE UNIQUE INDEX IF NOT EXISTS idx_memory_uniq ON user_memory(user_id, category, key);
 
+-- FTS5 全文搜索：recall(query=...) 用语义关键词匹配代替 LIKE '%...%'
+CREATE VIRTUAL TABLE IF NOT EXISTS user_memory_fts
+    USING fts5(key, value, category, content=user_memory, content_rowid=id);
+
 -- 智能助手会话历史持久化（跨重启不丢，桌宠/助手共用同一 session_id）
 CREATE TABLE IF NOT EXISTS chat_sessions (
     id              TEXT PRIMARY KEY,                         -- session_id（前端/后端生成）

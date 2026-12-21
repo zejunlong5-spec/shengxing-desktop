@@ -79,6 +79,12 @@ const STATE_ANIM = {
   goodbye: 'anim-wave',        // 道别：挥手
   hover: 'anim-hover',         // 悬停：上浮轻摇
   dragging: 'anim-drag',       // 拖动：被拎起
+  // Phase 7: 表情识别联动（新状态，不碰现有形象图片）
+  expr_smile: 'anim-smile',         // 微笑：轻微放大
+  expr_frown: 'anim-frown',         // 皱眉：轻微倾斜+缩小
+  expr_surprise: 'anim-surprise',   // 惊讶：快速放大+回弹
+  expr_blink: 'anim-blink',         // 眨眼：快速缩放
+  expr_mouth_open: 'anim-bounce',   // 张嘴：上下弹跳
 }
 
 let avatar, curImg, bubbleEl, menuEl
@@ -342,6 +348,17 @@ function injectStyles(){
       50%    { transform: translateY(-9px) scale(1.09) rotate(2deg); }
     }
     .pop{ animation: pop .32s cubic-bezier(.2,1.4,.4,1) !important; }
+    /* Phase 7: 表情识别联动 — 5 个新状态动画，只改 transform/scale/opacity，不换形象图片 */
+    @keyframes smileA    { 0%,100%{transform:scale(1)} 50%{transform:scale(1.08)} }
+    @keyframes frownA    { 0%,100%{transform:scale(1) rotate(0)} 50%{transform:scale(.95) rotate(-3deg)} }
+    @keyframes surpriseA { 0%,100%{transform:scale(1)} 30%{transform:scale(1.15)} 60%{transform:scale(.97)} }
+    @keyframes blinkA    { 0%,100%{transform:scale(1) scaleY(1)} 45%,55%{transform:scale(1) scaleY(.15)} 50%{transform:scale(1.1) scaleY(.12)} }
+    @keyframes bounceA   { 0%,100%{transform:translateY(0) scale(1)} 50%{transform:translateY(-6px) scale(1.03)} }
+    .anim-smile    { animation: smileA 2.0s ease-in-out infinite; }
+    .anim-frown    { animation: frownA 1.6s ease-in-out infinite; }
+    .anim-surprise { animation: surpriseA 0.6s ease-out; animation-fill-mode: both; }
+    .anim-blink    { animation: blinkA 3.5s ease-in-out infinite; }
+    .anim-bounce   { animation: bounceA 1.0s ease-in-out infinite; }
   `
   document.head.appendChild(s)
 }

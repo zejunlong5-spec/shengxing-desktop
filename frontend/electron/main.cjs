@@ -404,6 +404,15 @@ function buildBackendEnv() {
   if (ffmpegDir) env.PATH = ffmpegDir + ';' + (env.PATH || '')
   env.PYTHONIOENCODING = 'utf-8'
   env.PYTHONUTF8 = '1'
+  // 注入开发 venv site-packages（RapidOCR/onnxruntime 等）
+  // fastapi/starlette/pydantic 已对齐版本，避免路由参数冲突
+  const devSitePkgs = 'D:/timeplay/TimePlay/calendar_backend/.venv/Lib/site-packages'
+  try {
+    if (fs.existsSync(devSitePkgs)) {
+      const existing = env.PYTHONPATH || ''
+      env.PYTHONPATH = devSitePkgs + (existing ? ';' + existing : '')
+    }
+  } catch (e) { /* ignore */ }
   // 数据库默认持久化到 userData；显式 DB_PATH（进程环境或用户 .env）优先。
   // 只有默认 userData 库才执行首次迁移，绝不能覆盖外部测试/自定义库。
   try {
@@ -1984,6 +1993,13 @@ if (!_gotLock) {
         permission === 'camera'
       )
     })
+    // Electron 21+ 支持 setDevicePermissionHandler，让 enumerateDevices() 能枚举到设备。
+    // 旧版 Electron 没有此方法 — try-catch 安全降级，不让它搞崩整个启动。
+    try {
+      if (typeof session.defaultSession.setDevicePermissionHandler === 'function') {
+        session.defaultSession.setDevicePermissionHandler((_details) => true)
+      }
+    } catch (e) { /* ignore — 旧版 Electron 不支持 */ }
     // 后端在后台启动，不阻塞主窗口/桌宠显示：前端本地优先，
     // useBackend 会自动重试探活，后端就绪后日历 store 补一次同步。
     startBackend().catch((e) => logBackend('后台启动后端异常: ' + e + '\n'))
