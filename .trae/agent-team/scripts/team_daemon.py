@@ -144,14 +144,14 @@ def round_once(state):
         bad = [l.strip() for l in out.splitlines() if "[WARN]" in l or "[ERROR]" in l]
         roles["巡警"] = {"ts": now(), "status": "WARN" if bad else "OK", "detail": f"{len(bad)} 条告警"}
         for l in bad[:5]:
-            emit_event("architect", "WARN", l)
+            emit_event("后端工程师", "WARN", l)
         # 弹窗盯哨：同样每 5 轮
         code_pw, out_pw = run_py(os.path.join(SKILLS, "shengxing-watchdog", "scripts", "popup_watcher.py"), timeout=15)
         pw_lines = [l.strip() for l in out_pw.splitlines() if l.startswith("[WARN]")]
         roles["弹窗盯哨"] = {"ts": now(), "status": "WARN" if pw_lines else "OK",
                               "detail": f"异常弹窗 {len(pw_lines)} 个" if pw_lines else "无异常弹窗"}
         for l in pw_lines[:3]:
-            emit_event("architect", "WARN", f"弹窗盯哨: {l}")
+            emit_event("弹窗盯哨", "WARN", f"自发现问题（自我修复）: {l}")
 
     # 每 15 轮：角色守护（自动补知识库入口 + 刷新快照）
     if rnd == 2 or rnd % 15 == 0:

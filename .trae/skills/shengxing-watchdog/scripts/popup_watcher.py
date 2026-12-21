@@ -8,6 +8,7 @@ import os, sys, datetime, subprocess, json
 
 LOG = os.path.expandvars(r"%APPDATA%\声行\popup_watcher.log")
 REPORT = os.path.expandvars(r"%APPDATA%\声行\popup_watcher_report.md")
+SELF_NAME = "弹窗盯哨"  # 派单自指
 
 # 允许名单：命令行里包含这些关键字就算"自己人"
 ALLOWED_CMD_KEYWORDS = [
@@ -26,6 +27,18 @@ ALLOWED_CMD_KEYWORDS = [
 
 # 绝对名字允许（pythonw 本来就不弹，兜一下）
 ALLOWED_NAMES = {"pythonw.exe"}
+
+# ── 豆包 MCP 止血目标 ──
+# 这些 cmd.exe / powershell.exe 是豆包 MCP Helper 拉起 MCP server 时产生的黑窗口
+# 杀了之后豆包 MCP Helper 会自动重拉，不会丢功能
+MCP_CMD_MARKERS = [
+    r"Doubao\User Data\sandbox_runtime",
+    r"npx.CMD",
+    "@processon/mcp-server-processon-node",
+    "@capcut/jianying-mcp",
+    "jianying-mcp",
+    "mcp-server-",          # 泛匹配：所有 cmd / powershell 拉的 mcp-server-*
+]
 
 def log(msg, level="INFO"):
     ts = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
@@ -103,14 +116,113 @@ def write_report(anomalies):
     with open(REPORT, "w", encoding="utf-8") as f:
         f.write("\n".join(lines))
 
+def kill_mcp_cmds():
+    """自动止血：杀豆包 MCP Helper 拉起的 cmd.exe / powershell.exe
+    返回 kill 掉的数量
+    """
+    procs = run_ps()
+    kills = []
+    for p in procs:
+        name = (p.get("Name") or "").lower()
+        cmd = (p.get("CommandLine") or "") or ""
+        # cmd.exe 和 powershell.exe 都可能是豆包 MCP Helper 拉的
+        if name not in ("cmd.exe", "powershell.exe"): continue
+        is_mcp = any(kw.lower() in cmd.lower() for kw in MCP_CMD_MARKERS)
+        if not is_mcp: continue
+        pid = p.get("ProcessId")
+        kills.append(pid)
+
+    if not kills:
+        return 0
+
+    # 用 taskkill /T /F 连子进程树一起杀（含 npx.cmd → node.exe → mcp-server）
+    for pid in kills:
+        try:
+            subprocess.run(
+                ["taskkill", "/F", "/T", "/PID", str(pid)],
+                capture_output=True, timeout=8,
+                creationflags=0x08000000 if sys.platform == "win32" else 0,
+            )
+            log(f"kill mcp-host pid={pid} (Doubao MCP Helper 拉的 MCP server)")
+        except Exception as e:
+            log(f"kill mcp-host pid={pid} 失败: {e}", "WARN")
+    return len(kills)
+
+
 def main():
     args = sys.argv[1:]
+    do_kill_mcp = "--kill-mcp-cmd" in args or "--silent-fix" in args or "--once" in args
+    # 默认也杀（安全目标，豆包会自动重拉），除非 --no-kill
+    if "--no-kill" in args:
+        do_kill_mcp = False
+
+    # ── 自动止血：先 kill 豆包 MCP Helper 拉的 cmd.exe ──
+    mcp_killed = 0
+    if do_kill_mcp:
+        mcp_killed = kill_mcp_cmds()
+
+    # ── 自我修复：读自己 inbox 里的黑窗口告警，按 PID 杀掉 ──
+    # 派单来自 daemon 第 154 行 emit_event("弹窗盯哨", "WARN", f"自发现问题...")
+    bus = None
+    bus_path_candidates = []
+    here = os.path.dirname(os.path.abspath(__file__))
+    for rel in ("../../../agent-team/scripts/role_bus.py",
+                "../../../../agent-team/scripts/role_bus.py",
+                "../agent-team/scripts/role_bus.py"):
+        p = os.path.normpath(os.path.join(here, rel))
+        bus_path_candidates.append(p)
+        if os.path.exists(p):
+            try:
+                import importlib.util as _iu
+                spec = _iu.spec_from_file_location("role_bus", p)
+                bus = _iu.module_from_spec(spec)
+                spec.loader.exec_module(bus)
+                break
+            except Exception:
+                bus = None
+
+    fixed_count = 0
+    if bus:
+        records = bus.inbox_read(SELF_NAME)
+        if records:
+            print(f"[INFO] 📥 弹窗盯哨收件箱 {len(records)} 条，开始自我修复")
+            for r in records:
+                msg = r.get("msg", "")
+                # msg 形如 "自发现问题（自我修复）: [WARN] cmd.exe pid=50504 parent=37508: ..."
+                import re as _re
+                m = _re.search(r'pid=(\d+)', msg)
+                if not m: continue
+                pid = int(m.group(1))
+                # 先确认 PID 还活着且真是异常进程（再扫一遍核对）
+                cur_ps = scan_once()
+                target = [p for p in cur_ps if p["pid"] == pid]
+                if not target:
+                    print(f"  🔍 pid={pid} 已自行消失，无需处理")
+                    fixed_count += 1
+                    continue
+                proc = target[0]
+                print(f"  🔧 kill {proc['name']} pid={pid} cmd={proc['cmdline'][:80]}")
+                try:
+                    subprocess.run(["taskkill", "/F", "/PID", str(pid)],
+                                   capture_output=True, timeout=5,
+                                   creationflags=0x08000000 if sys.platform == "win32" else 0)
+                    fixed_count += 1
+                except Exception as e:
+                    print(f"    ❌ kill 失败: {e}")
+            bus.inbox_clear(target=SELF_NAME)
+            print(f"[INFO] 📮 弹窗盯哨收件箱已清空，自我修复 {fixed_count}/{len(records)} 个")
+
+    # ── 常规扫描 ──
     anom = scan_once()
     for a in anom:
         cmd = (a["cmdline"][:150] or "(空)")
         print(f"[WARN] {a['name']} pid={a['pid']} parent={a['parent']}: {cmd}")
     print(f"---")
     print(f"异常弹窗数: {len(anom)}")
+    if mcp_killed:
+        print(f"豆包 MCP 自动止血: {mcp_killed} 个 cmd.exe 已杀掉（豆包会自动重拉）")
+    if fixed_count:
+        print(f"Inbox 自我修复: {fixed_count} 个")
     write_report(anom)
     return 1 if anom else 0
 
