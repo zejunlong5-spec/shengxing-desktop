@@ -918,8 +918,15 @@ def _remember(args: Dict) -> str:
     category = (args.get("category") or "").strip()
     key = (args.get("key") or "").strip()
     value = (args.get("value") or "").strip()
+    content = (args.get("content") or args.get("text") or "").strip()
+
+    # 如果 LLM 只传了 content（自然语言），自动拆成 key/value
+    # 例：content="小明生日是6月1号" → key="小明生日" value="6月1号"
+    if content and (not key or not value):
+        key, value = _split_content_to_key_value(content)
+
     if not key or not value:
-        return _err("记住一条信息需要 key 和 value")
+        return _err("记住一条信息需要 key 和 value（或 content 自然语言）")
     try:
         from agent.memory import remember
         ok = remember(category, key, value)
@@ -930,6 +937,41 @@ def _remember(args: Dict) -> str:
     except Exception as e:
         logger.exception("remember 失败")
         return _err(f"保存记忆失败：{e}")
+
+
+def _split_content_to_key_value(text: str) -> tuple[str, str]:
+    """把自然语言记忆内容拆成 key=value。
+
+    支持的模式：
+    - "X 是 Y" / "X 为 Y" / "X = Y" / "X：Y"
+    - "我喜欢 X" / "我常用 X" → key=用户偏好, value=X
+    - "家在 X" / "公司在 X" → key=地点, value=X
+    - 都不匹配 → key=content 前10字, value=全文
+    """
+    import re
+    text = text.strip()
+
+    # 1. 显式分隔符：是/为/=/:/：
+    for sep in ["是", "为", "=", "：", ":"]:
+        if sep in text:
+            parts = text.split(sep, 1)
+            k, v = parts[0].strip().rstrip("，,。."), parts[1].strip()
+            if k and v and len(v) <= 100:
+                return k, v
+
+    # 2. 偏好模式：我喜欢/我偏好/我爱/常用
+    pref_match = re.match(r"(我(?:喜欢|偏好|爱|常用|习惯)(?:用|要)?)(.+)", text)
+    if pref_match:
+        return "用户偏好", pref_match.group(2).strip()
+
+    # 3. 地点模式：家在/公司在/住在
+    loc_match = re.match(r"(家|公司|住)(?:在|是)(.+)", text)
+    if loc_match:
+        return f"{loc_match.group(1)}的位置", loc_match.group(2).strip()
+
+    # 4. 兜底：key 取前 10 字 + "等信息"，value 全文
+    key = text[:10].rstrip("，,。. ") + ("…" if len(text) > 10 else "")
+    return key, text
 
 
 def _recall(args: Dict) -> str:
@@ -1163,11 +1205,12 @@ _SCHEMAS: List[Dict] = [
             "parameters": {
                 "type": "object",
                 "properties": {
+                    "content": {"type": "string", "description": "自然语言记忆内容（推荐），如「小明生日是6月1号」「我喜欢简洁播报」「家在朝阳门」。后端会自动拆成 key=value。"},
                     "category": {"type": "string", "description": "分类：preference(偏好)/location(地点)/route(路线车次)/person(人物)/other，默认 other。"},
-                    "key": {"type": "string", "description": "记忆的键，简短描述，如「常用出发站」「家」「播报风格」。必填。"},
-                    "value": {"type": "string", "description": "记忆的内容。必填。"},
+                    "key": {"type": "string", "description": "记忆的键，简短描述，如「常用出发站」「家」「播报风格」。传 content 时自动生成，也可手动指定。"},
+                    "value": {"type": "string", "description": "记忆的内容。传 content 时自动生成，也可手动指定。"},
                 },
-                "required": ["key", "value"],
+                "required": [],
             },
         },
     },
