@@ -536,10 +536,13 @@ def _mask_url(s):
     return re.sub(r"(https?://)([^@\s/]+)@", r"\1***@", s)
 
 def _sync_trae_from_workspace(repo):
-    """把 Trae 工作区的 .trae/agent-team 和 .trae/skills 同步进仓库。
-    原因：Trae 运行时改的是工作区那份 (E:/OneDrive/文档/Trae-CN/default/.trae)，
-    而 TimePlay 仓库里那份 (D:/timeplay/TimePlay/.trae) 要手动 cp 才会进 git。
-    .gitignore 已显式追踪这两个目录，同步后 git add -A 就会把改动全抓到。
+    """从 Trae 工作区补充新文件到仓库，但**绝不覆盖仓库已有文件**！
+
+    TimePlay 仓库才是 source of truth（我手动改的 ctypes / SILENT_ENV 等都在仓库里）。
+    Trae-CN/default 只是 Trae 运行时创建新 Skill / 新脚本的地方。
+    之前用 mtime 比较 → Trae 旧文件因 touch/写入 mtime 反而更大 → 反向覆盖仓库新版！
+
+    这次改成：只补充仓库里没有的文件，已有的一律不碰。
     """
     workspace_trae = r"E:\OneDrive\文档\Trae-CN\default\.trae"
     repo_trae = os.path.join(repo, ".trae")
@@ -547,15 +550,13 @@ def _sync_trae_from_workspace(repo):
         log(f"ℹ️ 工作区 .trae 不存在，跳过同步（{workspace_trae}）")
         return
     os.makedirs(repo_trae, exist_ok=True)
-    # 只同步 agent-team / skills（specs 已被两边 gitignore 排除）
-    synced = 0
+    synced = 0; skipped = 0
     for sub in ("agent-team", "skills"):
         src = os.path.join(workspace_trae, sub)
         dst = os.path.join(repo_trae, sub)
         if not os.path.isdir(src):
             continue
         os.makedirs(dst, exist_ok=True)
-        # cp -ru 语义：保留 dst 里工作区没有的文件（保守不删），覆盖较新的
         for root, dirs, files in os.walk(src):
             rel = os.path.relpath(root, src)
             dst_root = os.path.join(dst, rel) if rel != "." else dst
@@ -564,18 +565,19 @@ def _sync_trae_from_workspace(repo):
                 s = os.path.join(root, fn)
                 d = os.path.join(dst_root, fn)
                 try:
-                    if not os.path.exists(d) or os.path.getmtime(s) > os.path.getmtime(d):
-                        # 跳过 __pycache__ / .pyc / .tmp / .log
-                        if fn.endswith((".pyc", ".pyo", ".tmp", ".log")) or "__pycache__" in s:
-                            continue
-                        shutil.copy2(s, d)
-                        synced += 1
+                    if fn.endswith((".pyc", ".pyo", ".tmp", ".log")) or "__pycache__" in s:
+                        continue
+                    if os.path.exists(d):
+                        skipped += 1  # 仓库已有 → 不碰（仓库才是 source of truth）
+                        continue
+                    shutil.copy2(s, d)
+                    synced += 1
                 except OSError as e:
                     log(f"  ⚠️ 同步失败 {s}: {e}")
     if synced:
-        log(f"🔄 同步工作区 .trae → 仓库 .trae：{synced} 个文件")
+        log(f"🔄 补充新文件 {synced} 个（已有文件跳过 {skipped} 个，仓库为 source of truth）")
     else:
-        log(f"🔄 工作区 .trae 与仓库 .trae 已一致，无需同步")
+        log(f"🔄 工作区 .trae 与仓库 .trae 已一致（跳过 {skipped} 个已有文件）")
 
 
 def push():
