@@ -325,14 +325,24 @@ def round_once(state):
     return state
 
 def alive(pid):
-    """PID 是否存活 —— 零 spawn（ctypes OpenProcess）"""
+    """PID 是否为活着的守护（pythonw.exe）—— 零 spawn（ctypes）
+    关键：必须同时检查进程名，防止 Windows PID 重用导致误判！
+    """
     try:
         kernel32 = ctypes.WinDLL('kernel32', use_last_error=True)
-        h = kernel32.OpenProcess(0x1000, False, pid)
-        if h:
+        psapi = ctypes.WinDLL('psapi', use_last_error=True)
+        kernel32.OpenProcess.restype = wintypes.HANDLE
+        h = kernel32.OpenProcess(0x1000 | 0x0010, False, pid)
+        if not h:
+            return False
+        nb = ctypes.create_unicode_buffer(260)
+        name = ""
+        try:
+            if psapi.GetModuleBaseNameW(h, None, nb, 260):
+                name = nb.value.lower()
+        finally:
             kernel32.CloseHandle(h)
-            return True
-        return False
+        return name == "pythonw.exe"
     except Exception:
         return False
 
