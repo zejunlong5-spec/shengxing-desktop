@@ -387,8 +387,9 @@ export const readScreen = (image, prompt = '', provider = 'zhipu') =>
 /** 查询当前 LLM 供应商/模型及可用列表。定时轮询，失败静默（避免后端重启时反复弹网络错误）。 */
 export const getLlmStatus = () => http.get('/llm/status', { silent: true })
 
-/** 切换 LLM 供应商（即时生效，重启后恢复 .env 默认）。provider ∈ available */
-export const switchLlm = (provider) => http.post('/llm/switch', { provider })
+/** 切换 LLM 供应商/模型（即时生效，重启后恢复 .env 默认）。provider ∈ available；model 可选（供应商白名单内，不传回落 .env 默认）。 */
+export const switchLlm = (provider, model) =>
+  http.post('/llm/switch', model ? { provider, model } : { provider })
 
 // ---- Phase 4: 工作流录制与回放 ----
 

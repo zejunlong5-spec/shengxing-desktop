@@ -10,7 +10,18 @@
             <div class="brand-sub">智能助手</div>
           </div>
         </div>
-        <el-button size="small" type="primary" class="new-btn" :disabled="loading" @click="onNewChat">＋ 新对话</el-button>
+        <div class="new-row">
+          <el-button size="small" type="primary" class="new-btn" :disabled="loading" @click="onNewChat">＋ 新对话</el-button>
+          <el-button
+            v-if="store.sessions.length"
+            size="small"
+            type="danger"
+            plain
+            class="clear-btn"
+            :disabled="loading || clearing"
+            @click="onClearAll"
+          >清空</el-button>
+        </div>
         <div class="sessions-list">
           <div
             v-for="s in store.sessions"
@@ -53,7 +64,7 @@
           <div class="model-bar" v-if="llmInfo.current">
             <span class="model-label">模型</span>
             <el-select
-              :model-value="llmInfo.current"
+              :model-value="currentModelKey"
               size="small"
               class="model-select"
               aria-label="切换对话模型"
@@ -64,7 +75,7 @@
               <el-option
                 v-for="p in modelOptions"
                 :key="p.name"
-                :label="p.configured ? modelLabel(p.name) : `${modelLabel(p.name)}（待配置 Key）`"
+                :label="p.configured ? modelLabel(p) : `${modelLabel(p)}（待配置 Key）`"
                 :value="p.name"
                 :disabled="!p.configured"
               />
@@ -237,7 +248,7 @@
 
 <script setup>
 import { ref, computed, nextTick, onMounted, onBeforeUnmount, watch } from 'vue'
-import { ElMessage } from 'element-plus'
+import { ElMessage, ElMessageBox } from 'element-plus'
 import { agentChat, agentChatStream, getLlmStatus, switchLlm, readScreen, recognizeAsr, recognizeAsrPartial } from '@/api'
 import { runComputerAction } from '@/utils/computerAction'
 import { cleanAssistantText, hasToolCallMetadata } from '@/utils/chatContent'
@@ -481,11 +492,29 @@ const listRef = ref(null)
 const llmInfo = ref({ current: '', model: '', available: [], providers: [] })
 const llmSwitching = ref(false)
 // 兼容旧后端：没有 providers 明细时，available 中的供应商视为已配置。
+// 有 models 白名单的供应商拆成“供应商|模型”复合选项（如 智谱·flash / 智谱·flashx）。
 const modelOptions = computed(() => {
-  if (Array.isArray(llmInfo.value.providers) && llmInfo.value.providers.length) {
-    return llmInfo.value.providers
+  const provs = Array.isArray(llmInfo.value.providers) && llmInfo.value.providers.length
+    ? llmInfo.value.providers
+    : (llmInfo.value.available || []).map(name => ({ name, configured: true }))
+  const out = []
+  for (const p of provs) {
+    const models = Array.isArray(p.models) ? p.models : []
+    if (models.length) {
+      for (const m of models) {
+        out.push({ name: `${p.name}|${m}`, provider: p.name, model: m, configured: p.configured })
+      }
+    } else {
+      out.push({ name: p.name, provider: p.name, model: '', configured: p.configured })
+    }
   }
-  return (llmInfo.value.available || []).map(name => ({ name, configured: true }))
+  return out
+})
+// 当前选中项的复合 key（供应商|模型），供下拉回显
+const currentModelKey = computed(() => {
+  const cur = llmInfo.value.current
+  if (!cur) return ''
+  return llmInfo.value.model ? `${cur}|${llmInfo.value.model}` : cur
 })
 // WGS84 → GCJ02（火星坐标系）转换。
 // 前端 navigator.geolocation 拿到的是 WGS84，但高德导航/逆地理/POI 搜索都要 GCJ02，
@@ -1132,9 +1161,36 @@ async function onDelete(id) {
   try { await store.deleteSession(id) } catch { /* ignore */ }
 }
 
-function modelLabel(name) {
-  const map = { zhipu: '智谱', deepseek: 'DeepSeek', qwen: '千问' }
-  return map[name] || name
+// 一键清空全部历史对话（确认后逐个删除；全删完自动新建一个空会话）
+const clearing = ref(false)
+async function onClearAll() {
+  if (loading.value || clearing.value || !store.sessions.length) return
+  try {
+    await ElMessageBox.confirm(
+      `将删除全部 ${store.sessions.length} 个历史对话，删除后不可恢复。确定清空？`,
+      '清空历史对话',
+      { confirmButtonText: '清空', cancelButtonText: '取消', type: 'warning' }
+    )
+  } catch { return }  // 用户取消
+  clearing.value = true
+  try {
+    const ok = await store.clearAllSessions()
+    ElMessage.success(ok ? '已清空全部历史对话' : '部分对话没删掉，可以再点一次清空')
+    speak(ok ? '已清空全部历史对话' : '部分对话删除失败，可以再试一次')
+  } catch { /* ignore */ } finally {
+    clearing.value = false
+  }
+}
+
+const PROVIDER_LABELS = { zhipu: '智谱', deepseek: 'DeepSeek', qwen: '千问' }
+const MODEL_SHORT = { 'glm-5.3-flash': 'flash', 'glm-5.3-flashx': 'flashx' }
+function modelLabel(p) {
+  // 兼容两种入参：供应商名字符串（旧调用）或 { provider, model } 复合对象
+  const prov = typeof p === 'string' ? p : p.provider
+  const model = typeof p === 'string' ? '' : (p.model || '')
+  const base = PROVIDER_LABELS[prov] || prov
+  if (!model) return base
+  return `${base} · ${MODEL_SHORT[model] || model}`
 }
 
 let llmStatusRequestId = 0
@@ -1150,18 +1206,23 @@ async function refreshLlmStatus() {
   } catch { /* 后端未启动时忽略；下次打开聊天可重试 */ }
 }
 
-// 下拉切换可用模型；即时生效，重启后端后恢复 .env 默认
-async function switchModelTo(provider) {
-  if (!provider || provider === llmInfo.value.current || llmSwitching.value) return
+// 下拉切换可用模型（供应商或供应商|模型）；即时生效，重启后端后恢复 .env 默认
+async function switchModelTo(key) {
+  if (!key || llmSwitching.value) return
+  const sep = key.indexOf('|')
+  const provider = sep >= 0 ? key.slice(0, sep) : key
+  const model = sep >= 0 ? key.slice(sep + 1) : ''
+  if (provider === llmInfo.value.current && (model || '') === (llmInfo.value.model || '')) return
   // 使切换前发出的状态请求失效，防止旧响应把下拉覆盖回旧供应商。
   llmStatusRequestId += 1
   llmSwitching.value = true
   try {
-    const res = await switchLlm(provider)
+    const res = await switchLlm(provider, model || undefined)
     if (res && res.data) llmInfo.value = res.data
-    const label = modelLabel(llmInfo.value.current)
+    const label = modelLabel({ provider: llmInfo.value.current, model: llmInfo.value.model })
     ElMessage.success(`已切换到：${label}`)
-    speak(`已切换到${label}`)
+    // 语音播报用纯文本，不带间隔符
+    speak(`已切换到${PROVIDER_LABELS[llmInfo.value.current] || llmInfo.value.current}${llmInfo.value.model ? (MODEL_SHORT[llmInfo.value.model] || llmInfo.value.model) : ''}`)
   } catch { /* ignore */ } finally {
     llmSwitching.value = false
   }
@@ -1285,7 +1346,7 @@ onBeforeUnmount(() => {
 .chat-shell {
   display: flex;
   width: 100%;
-  max-width: 1120px;
+  max-width: 1360px;
   height: 100%;
   min-height: 0;
   background: #fff;
@@ -1330,7 +1391,9 @@ onBeforeUnmount(() => {
   color: #9aa4b2;
   margin-top: 2px;
 }
-.new-btn { width: 100%; }
+.new-row { display: flex; gap: 8px; }
+.new-row .new-btn { flex: 1; width: auto; }
+.new-row .clear-btn { flex-shrink: 0; margin-left: 0; }
 .sessions-list {
   flex: 1;
   min-height: 0;

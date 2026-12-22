@@ -132,6 +132,50 @@ def get_runtime_provider() -> Optional[str]:
     return _runtime_provider
 
 
+# ── 模型级切换（供应商下的具体模型，如 zhipu 的 flash / flashx）─────────
+# 白名单：每家可选模型；空列表 = 不限（如 ollama 本地模型名不定）。
+_MODELS: dict[str, list[str]] = {
+    "zhipu": ["glm-5.3-flash", "glm-5.3-flashx"],
+    "deepseek": ["deepseek-v4-flash", "deepseek-v4-pro"],
+    "qwen": ["qwen4-max", "qwen3.8-flash"],
+    "ollama": [],
+}
+
+# 运行时模型覆盖（provider -> model），重启后恢复 .env 默认
+_runtime_model: dict[str, str] = {}
+
+
+def set_runtime_model(provider: str, model: Optional[str]) -> None:
+    """设置某供应商的运行时模型；model 传 None/空 = 清除覆盖（回落 .env 默认）。"""
+    provider = (provider or "").strip().lower()
+    if provider not in _PROVIDERS:
+        raise ValueError(f"未知供应商: {provider!r}，可选: {list(_PROVIDERS)}")
+    model = (model or "").strip()
+    if not model:
+        _runtime_model.pop(provider, None)
+        return
+    allowed = _MODELS.get(provider) or []
+    if allowed and model not in allowed:
+        raise ValueError(f"供应商 {provider} 不支持模型 {model!r}，可选: {allowed}")
+    _runtime_model[provider] = model
+
+
+def get_runtime_model(provider: Optional[str] = None) -> Optional[str]:
+    """读某供应商的运行时模型覆盖（None = 无覆盖，走 .env 默认）。"""
+    name = (provider or _runtime_provider or os.getenv("LLM_PROVIDER", "zhipu")).strip().lower()
+    return _runtime_model.get(name)
+
+
+def list_provider_models(provider: str) -> list[str]:
+    """某供应商的可选模型白名单（空列表 = 不限）。"""
+    return list(_MODELS.get((provider or "").strip().lower()) or [])
+
+
+def _resolve_model(name: str, cfg: dict) -> str:
+    """模型解析优先级：运行时覆盖 > .env > 注册表默认。"""
+    return _runtime_model.get(name) or os.getenv(cfg["model_env"], "").strip() or cfg["default_model"]
+
+
 def provider_has_api_key(name: str) -> bool:
     """只检查凭据是否存在，不构建客户端、不发起网络请求。"""
     cfg = _PROVIDERS[name]
@@ -156,7 +200,7 @@ def get_status_provider(name: Optional[str] = None) -> Provider:
     if name not in _PROVIDERS:
         raise ValueError(f"未知 LLM 供应商: {name!r}，可选: {list(_PROVIDERS)}")
     cfg = _PROVIDERS[name]
-    model = os.getenv(cfg["model_env"], "").strip() or cfg["default_model"]
+    model = _resolve_model(name, cfg)
     base_url = os.getenv(cfg.get("base_url_env", ""), "").strip() or cfg["base_url"]
     return Provider(name=name, base_url=base_url, api_key="", model=model)
 
@@ -179,7 +223,7 @@ def get_provider(name: Optional[str] = None) -> Provider:
         raise RuntimeError(
             f"供应商 {name} 未配置 API Key，请在 .env 中设置 {cfg['api_key_env']}"
         )
-    model = os.getenv(cfg["model_env"], "").strip() or cfg["default_model"]
+    model = _resolve_model(name, cfg)
     # base_url 可由环境变量覆盖（如千问切到带 WorkspaceId 的地域新域名），未设则用表内默认
     base_url = os.getenv(cfg.get("base_url_env", ""), "").strip() or cfg["base_url"]
     return Provider(

@@ -228,6 +228,31 @@ export const useConversationsStore = defineStore('conversations', {
       return true
     },
 
+    /** 一键清空全部历史对话：逐个删除（SQLite 串行写更稳），全删完自动新建空会话。 */
+    async clearAllSessions() {
+      const ids = this.sessions.map((s) => s.id)
+      let allOk = true
+      for (const id of ids) {
+        try { await deleteAgentSession(id) } catch { allOk = false }
+      }
+      // 批量删除后统一失效旧请求世代，防止过期的列表/消息响应回写
+      this._sessionsRequestId += 1
+      this._messagesRequestId += 1
+      const listed = await this.refreshSessions()
+      if (listed && !this.sessions.length) {
+        this.activeId = null
+        this.messages = []
+        this._loadedSessionId = null
+        this._messagesOwnerId = null
+        await this.newSession()
+      } else if (this.activeId && !this.sessions.some((s) => s.id === this.activeId)) {
+        // 部分删除失败且当前会话已被删：切到剩余第一个
+        if (this.sessions.length) await this.switchSession(this.sessions[0].id)
+      }
+      try { E()?.chatSessionsChanged?.() } catch { /* ignore */ }
+      return allOk
+    },
+
     _pushUnique(msg, sessionId = this.activeId) {
       if (!msg || !msg.id || sessionId !== this.activeId) return false
       if (this.messages.some((m) => m.id === msg.id)) return false   // IPC 去重
