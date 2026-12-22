@@ -56,6 +56,7 @@ def _check_available() -> bool:
         r = subprocess.run(
             [str(_EXE), "--help"],
             capture_output=True, text=True, timeout=5,
+            creationflags=0x08000000,  # CREATE_NO_WINDOW：pythonw 下不弹黑窗
         )
         _AVAILABLE = r.returncode == 0 or r.returncode == 1  # 1 也可能是正常 help
         if _AVAILABLE:
@@ -112,6 +113,7 @@ def recognize_audio(audio_bytes: bytes) -> AsrResult:
                     capture_output=True,
                     text=True,
                     timeout=30,
+                    creationflags=0x08000000,  # CREATE_NO_WINDOW：pythonw 下不弹黑窗
                 )
             except subprocess.TimeoutExpired:
                 logger.error("FunASR 超时（30s）")

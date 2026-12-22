@@ -36,6 +36,7 @@ def _find_nvda_exe_dir() -> str | None:
                 "(Get-CimInstance Win32_Process -Filter \"name='nvda.exe'\").ExecutablePath",
             ],
             capture_output=True, text=True, timeout=5,
+            creationflags=0x08000000,  # CREATE_NO_WINDOW：不弹黑窗
         )
         lines = [ln.strip() for ln in (out.stdout or "").splitlines() if ln.strip()]
         path = lines[0] if lines else ""

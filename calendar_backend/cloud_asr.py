@@ -65,7 +65,8 @@ def _ffmpeg_to_pcm(data: bytes) -> bytes:
     ]
     try:
         proc = subprocess.run(
-            cmd, input=data, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=30
+            cmd, input=data, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=30,
+            creationflags=0x08000000,  # CREATE_NO_WINDOW：ffmpeg 是控制台程序，不弹黑窗
         )
     except (OSError, subprocess.SubprocessError) as exc:
         raise AudioConversionError(f"音频解码失败：{type(exc).__name__}") from exc
