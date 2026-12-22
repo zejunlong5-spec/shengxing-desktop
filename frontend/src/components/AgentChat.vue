@@ -499,6 +499,7 @@ const modelOptions = computed(() => {
     : (llmInfo.value.available || []).map(name => ({ name, configured: true }))
   const out = []
   for (const p of provs) {
+    if (!p.configured) continue  // 未配置 Key 的供应商（如 ollama）不进切换列表
     const models = Array.isArray(p.models) ? p.models : []
     if (models.length) {
       for (const m of models) {
