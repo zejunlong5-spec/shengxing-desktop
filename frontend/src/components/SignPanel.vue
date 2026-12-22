@@ -12,7 +12,6 @@
 <template>
   <div class="sign-panel">
     <header class="sp-header">
-      <h3 class="sp-title">🤟 手语识别 · MediaPipe Hands</h3>
       <div class="sp-header-right">
         <span class="sp-status" :class="statusOk ? 'ok' : 'bad'">
           {{ statusOk ? '引擎就绪' : (status.error || '引擎未就绪') }}
@@ -332,6 +331,7 @@ async function startCamera() {
       stopFlag = false
       nextSendAt = 0
       requestAnimationFrame(tick)
+      console.log(`[sign-diag] 摄像头开启成功（${track?.label || '?'}），detect 循环启动`)
 
       // 保存 FriendlyName（稳定）到 localStorage，而非 deviceId（易变）
       localStorage.setItem('sign_camera_label', track.label || '')
@@ -567,7 +567,10 @@ async function captureAndSend() {
     const v = videoEl.value
     // 用 videoWidth/Height 截帧，不是 clientWidth/Height（前者是像素）
     const w = v.videoWidth, h = v.videoHeight
-    if (!w || !h) return
+    if (!w || !h) {
+      _signDiag('video 尺寸为 0，跳过截帧')
+      return
+    }
 
     const tmp = document.createElement('canvas')
     tmp.width = w; tmp.height = h
@@ -586,17 +589,28 @@ async function captureAndSend() {
 
     if (data.error) {
       // 单帧后端报错（偶发）→ 静默跳过，保留上一次骨架
+      _signDiag(`后端报错: ${data.error}`)
       return
     }
+    _signDiag(`帧${w}x${h} ${Math.round(b64.length / 1024)}KB hands=${data.num_hands ?? '?'} ${((data.gestures || []).map(g => g.zh || g.label).join('/')) || '-'}`)
     lastHands.value = data.hands || []
     lastGestures.value = data.gestures || []
     drawSkeleton(lastHands.value)
     notifyPet(data)
   } catch (e) {
     // silent 模式：网络问题等统一静默
+    console.log(`[sign-diag] 捕获/发送异常: ${e?.name || 'Error'}: ${String(e?.message || e).slice(0, 120)}`)
   } finally {
     sending = false
   }
+}
+
+/** [sign-diag] 节流诊断日志（2s 一条）→ 渲染进程 console 进 crash.log */
+function _signDiag(msg) {
+  const now = performance.now()
+  if (now - (window._signDiagAt || 0) < 2000) return
+  window._signDiagAt = now
+  console.log(`[sign-diag] ${msg}`)
 }
 
 // ── 桌宠联动（仅 Electron 环境有效；浏览器访问 window.electron 不存在）──
