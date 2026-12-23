@@ -51,11 +51,25 @@ const ElButton = defineComponent({
 let wrapper
 beforeEach(() => {
   settings.isCare = false
+  // providers+models 与真实后端白名单响应同构：modelOptions 会拆出
+  // “供应商|模型”复合选项，currentModelKey 回显也用同一复合 key。
   getLlmStatus.mockResolvedValue({
-    data: { current: 'zhipu', model: 'glm-test', available: ['zhipu', 'deepseek'] },
+    data: {
+      current: 'zhipu', model: 'glm-test', available: ['zhipu', 'deepseek'],
+      providers: [
+        { name: 'zhipu', configured: true, models: ['glm-test'] },
+        { name: 'deepseek', configured: true, models: ['deepseek-test'] },
+      ],
+    },
   })
   switchLlm.mockResolvedValue({
-    data: { current: 'deepseek', model: 'deepseek-test', available: ['zhipu', 'deepseek'] },
+    data: {
+      current: 'deepseek', model: 'deepseek-test', available: ['zhipu', 'deepseek'],
+      providers: [
+        { name: 'zhipu', configured: true, models: ['glm-test'] },
+        { name: 'deepseek', configured: true, models: ['deepseek-test'] },
+      ],
+    },
   })
   store.sessions = [
     { id: 's1', title: '第一个会话' },
@@ -125,8 +139,8 @@ describe('AgentChat model selector in standard and care modes', () => {
     const select = wrapper.find('.model-select-stub')
     expect(bar.exists()).toBe(true)
     expect(select.exists()).toBe(true)
-    expect(select.element.value).toBe('zhipu')
-    expect(wrapper.findAll('option').map(o => o.text())).toEqual(['智谱', 'DeepSeek'])
+    expect(select.element.value).toBe('zhipu|glm-test')
+    expect(wrapper.findAll('option').map(o => o.text())).toEqual(['智谱 · glm-test', 'DeepSeek · deepseek-test'])
     expect(wrapper.find('.model-id').exists()).toBe(!isCare)
   })
 
@@ -139,31 +153,29 @@ describe('AgentChat model selector in standard and care modes', () => {
     await wrapper.findComponent({ name: 'ElSelect' }).vm.$emit('change', 'deepseek')
     await flushPromises()
 
-    expect(switchLlm).toHaveBeenCalledWith('deepseek')
-    expect(wrapper.find('.model-select-stub').element.value).toBe('deepseek')
+    expect(switchLlm).toHaveBeenCalledWith('deepseek', undefined)
+    expect(wrapper.find('.model-select-stub').element.value).toBe('deepseek|deepseek-test')
     expect(store.newSession).not.toHaveBeenCalled()
     expect(store.appendUser).not.toHaveBeenCalled()
     expect(store.switchSession).not.toHaveBeenCalled()
   })
 
-  it('shows all providers and disables unconfigured ones when no key exists', async () => {
+  it('hides unconfigured providers from the switcher', async () => {
     getLlmStatus.mockResolvedValue({
       data: {
         current: 'zhipu', model: 'glm-test', available: [], current_configured: false,
         providers: [
           { name: 'zhipu', configured: false },
-          { name: 'deepseek', configured: false },
+          { name: 'deepseek', configured: true, models: ['deepseek-test'] },
           { name: 'qwen', configured: false },
         ],
       },
     })
     await mountChat()
 
-    const options = wrapper.findAll('option')
-    expect(options.map(o => o.text())).toEqual([
-      '智谱（待配置 Key）', 'DeepSeek（待配置 Key）', '千问（待配置 Key）',
-    ])
-    expect(options.every(o => o.attributes('disabled') !== undefined)).toBe(true)
+    // 未配置 Key 的供应商（zhipu/qwen）不进下拉，只显示已配置的 deepseek
+    expect(wrapper.findAll('option').map(o => o.text())).toEqual(['DeepSeek · deepseek-test'])
+    expect(wrapper.find('.model-bar').exists()).toBe(true)
     expect(wrapper.find('.model-select-stub').exists()).toBe(true)
   })
 
@@ -174,19 +186,28 @@ describe('AgentChat model selector in standard and care modes', () => {
 
     await wrapper.setProps({ modelValue: false })
     getLlmStatus.mockResolvedValueOnce({
-      data: { current: 'zhipu', model: 'glm-test', available: ['zhipu'] },
+      data: {
+        current: 'zhipu', model: 'glm-test', available: ['zhipu'],
+        providers: [{ name: 'zhipu', configured: true, models: ['glm-test'] }],
+      },
     })
     await wrapper.setProps({ modelValue: true })
     await flushPromises()
 
     expect(getLlmStatus).toHaveBeenCalledTimes(2)
     expect(wrapper.find('.model-bar').exists()).toBe(true)
-    expect(wrapper.find('.model-select-stub').element.value).toBe('zhipu')
+    expect(wrapper.find('.model-select-stub').element.value).toBe('zhipu|glm-test')
   })
 
   it('does not let a stale status response overwrite a completed provider switch', async () => {
     getLlmStatus.mockResolvedValueOnce({
-      data: { current: 'zhipu', model: 'glm-test', available: ['zhipu', 'deepseek'] },
+      data: {
+        current: 'zhipu', model: 'glm-test', available: ['zhipu', 'deepseek'],
+        providers: [
+          { name: 'zhipu', configured: true, models: ['glm-test'] },
+          { name: 'deepseek', configured: true, models: ['deepseek-test'] },
+        ],
+      },
     })
     await mountChat()
     await wrapper.setProps({ modelValue: false })
@@ -196,14 +217,14 @@ describe('AgentChat model selector in standard and care modes', () => {
 
     await wrapper.findComponent({ name: 'ElSelect' }).vm.$emit('change', 'deepseek')
     await flushPromises()
-    expect(wrapper.find('.model-select-stub').element.value).toBe('deepseek')
+    expect(wrapper.find('.model-select-stub').element.value).toBe('deepseek|deepseek-test')
 
     resolveStatus({
       data: { current: 'zhipu', model: 'stale', available: ['zhipu', 'deepseek'] },
     })
     await flushPromises()
 
-    expect(wrapper.find('.model-select-stub').element.value).toBe('deepseek')
+    expect(wrapper.find('.model-select-stub').element.value).toBe('deepseek|deepseek-test')
     expect(switchLlm).toHaveBeenCalledTimes(1)
   })
 })

@@ -31,7 +31,8 @@ jobs:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
         with:
-          node-version: "20"
+          # vitest 5 内部用到 Map.groupBy（Node 21+），本地开发环境是 Node 26
+          node-version: "24"
       - name: Install dependencies
         run: npm ci
       - name: Run vitest
