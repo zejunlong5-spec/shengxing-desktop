@@ -1,0 +1,40 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  backend-tests:
+    # requirements.txt 含 pywinauto/pyttsx3 等 Windows 专属包，必须跑 Windows
+    runs-on: windows-latest
+    defaults:
+      run:
+        working-directory: calendar_backend
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install dependencies
+        run: pip install -r requirements.txt -r requirements-dev.txt
+      - name: Run pytest
+        run: python -m pytest tests -q --tb=short
+
+  frontend-tests:
+    runs-on: windows-latest
+    defaults:
+      run:
+        working-directory: frontend
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+      - name: Install dependencies
+        run: npm ci
+      - name: Run vitest
+        run: npm run test
+      - name: Run electron node tests
+        run: npm run test:electron

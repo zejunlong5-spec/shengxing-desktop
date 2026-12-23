@@ -91,7 +91,7 @@ AgentTeam 编排文件位于工作区 `.trae/agent-team/`（`COORDINATOR.md` / `
 | 语义记忆 | `agent/embedding.py`（智谱 embedding-3）+ `user_memory_vec` 表 + sqlite-vec 融合召回，缺失时降级 |
 | 流式语音 | `routes/voice.py` 新增 `/api/voice/ws-stream`；`funasr_streaming.py` 两层引擎；`useRecorder.js` 状态机重写 |
 | 工作流 | 录制/回放独立 SQLite；向量语义检索；Agent 工具 `search_workflow` / `run_workflow` |
-| 手语与训练（测试中） | `sign_hands.py` GestureRecognizer 优先 + 启发式兜底；序列缓冲与采集/训练脚本 |
+| 手语与训练 | `sign_hands.py` GestureRecognizer 优先 + 31 类集成模型兜底（MLP+RF，测试集 99.98%，真实摄像头复验中）；序列缓冲与采集/训练脚本 |
 | 桌宠 | 事件→状态触发 `petTrigger.js`，带持续时间自动回落；新增表情贴图 |
 | 稳定性 | 修复读屏润色字段读取、Windows 端口 TIME_WAIT、`.env` 加载路径、后端重启复用 |
 | 弹窗治理 | 后台进程无窗口启动；`popup_killer.py` 按完整路径放行声行自身 python |
@@ -148,7 +148,7 @@ TimePlay/
 |------|------|
 | vitest 前端 | ✅ **31 文件 / 353 用例全过** |
 | pytest 后端 | ✅ **652 passed** |
-| API 烟测 | ✅ **17/18 全通**（唯一失败：新闻热点外部限流） |
+| API 烟测 | ✅ **17/18 全通**（唯一失败项「新闻热点外部限流」已于 12-23 修复：智谱+中新社 RSS 混合取材，端到端复测通过） |
 | 真实 LLM 回复 | ✅ 通过 |
 | 真实 TTS 合成 | ✅ 通过（XiaoxiaoNeural 女声，实测 9936 bytes） |
 | 实时航班时刻表 | ✅ 通过（飞猪 API，实测 10+ 条北京→上海航班带价格） |
@@ -204,7 +204,7 @@ AMAP_WEB_KEY=xxx
 声行是**场景化试点**，不是完整无障碍读屏器，主要面向**老年人、视障人士，以及希望更省事地完成日常事务的人**：
 
 - ❌ 不替代 Windows 讲述人 / VoiceOver
-- ❌ 手语识别仅支持有限静态手势，仍在测试与数据积累阶段，**不能替代中国手语翻译，也尚未为聋哑人解决沟通问题**
+- ❌ 手语识别已升级为 31 类集成模型（测试集 99.98%），但真实摄像头场景复验仍在进行，**不能替代中国手语翻译，也尚未为聋哑人解决沟通问题**
 - ❌ 桌宠表情联动可用，但"识别用户表情"仍属实验；生产链路没有本地微调模型
 - ❌ 不声称已落地社区或获得政策背书
 - ❌ 不做视障/老年目标用户的对照实验（voice_metrics 614 条以开发者日常使用为主）
