@@ -38,7 +38,8 @@ python3 "<SKILL_DIR>/scripts/cleaner.py" --watch             # 后台常驻（60
 - 白名单：`calendar_backend/**/__pycache__`、`*.pyc`、`crash.log`/`patrol_report.log` 超 5MB 时轮转
 - 禁止：删除 `calendar.db`、`user_memory`、源码、用户截图/录屏、训练数据
 - 推送：`git add -A` 包含删除，commit 带 `+a ~m -d Rr` 摘要，push 失败如实报告
-- Gitee：已配置 `gitee` remote（token 只存本地 `.git/config`，不写入代码/日志）
+- Gitee：`gitee` remote 已改为 SSH（`git@gitee.com:jun-longze/shengxing-desktop.git`，密钥 `~/.ssh/id_ed25519`）；2026-12-24 起不再使用 OAuth token，本地 `.git/config` 无明文凭据
+- 自动推送：Windows 计划任务 `ShengXingCleanerPush` 每天 09:00 跑 `--doc-sync --push`（pythonw 无窗口；错过时间开机补跑）
 
 ## 知识库
 
