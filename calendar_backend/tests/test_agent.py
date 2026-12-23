@@ -311,6 +311,8 @@ async def test_tonight_reminder_receives_explicit_date_and_time_without_clarific
         return LLMResponse(content="好的，今晚八点提醒你吃药。", tool_calls=[], usage={})
 
     monkeypatch.setattr(agent_mod, "chat", fake_chat)
+    # CI 无本地 .env：需有 Key 才走云端(mock)路径，否则落入离线确定性路径
+    monkeypatch.setenv("ZHIPU_API_KEY", "test-key")
 
     result = await agent_mod.run_agent("提醒我今晚八点吃药", sid)
 
@@ -324,6 +326,7 @@ async def test_run_agent_returns_reply_and_persists_history(monkeypatch):
     sid = "agent_run_sid"
     agent_mod.reset_session(sid)
     monkeypatch.setattr(agent_mod, "chat", _make_fake_chat("你好，世界"))
+    monkeypatch.setenv("ZHIPU_API_KEY", "test-key")  # CI 无 .env
 
     result = await agent_mod.run_agent("测试消息", sid)
 
@@ -382,6 +385,7 @@ async def test_explicit_flight_query_runs_flight_tool_without_llm(monkeypatch):
 
     monkeypatch.setattr(agent_mod, "execute_tool", fake_execute)
     monkeypatch.setattr(agent_mod, "chat", unexpected_chat)
+    monkeypatch.setenv("ZHIPU_API_KEY", "test-key")  # CI 无 .env：显式查票路径在云端检查之后
     result = await agent_mod.run_agent("明天早上武汉天河到成都天府的机票", sid)
     assert calls[0][0] == "query_flights"
     assert calls[0][1]["to_city"] == "成都天府机场"
@@ -414,6 +418,7 @@ async def test_explicit_train_query_runs_tool_before_llm(monkeypatch):
 
     monkeypatch.setattr(agent_mod, "execute_tool", fake_execute)
     monkeypatch.setattr(agent_mod, "chat", fake_chat)
+    monkeypatch.setenv("ZHIPU_API_KEY", "test-key")  # CI 无 .env：显式查票路径在云端检查之后
     result = await agent_mod.run_agent("明天早上武汉到昆明的火车票", sid)
 
     assert calls == [("query_trains", calls[0][1])]
@@ -430,6 +435,7 @@ async def test_run_agent_accumulates_usage(monkeypatch):
     monkeypatch.setattr(
         agent_mod, "chat", _make_fake_chat(usage={"total_tokens": 42, "prompt_tokens": 10})
     )
+    monkeypatch.setenv("ZHIPU_API_KEY", "test-key")  # CI 无 .env
     result = await agent_mod.run_agent("hi", sid)
     assert result["usage"].get("total_tokens") == 42
 
@@ -439,6 +445,7 @@ async def test_run_agent_handles_location_without_crash(monkeypatch):
     sid = "agent_loc_sid"
     agent_mod.reset_session(sid)
     monkeypatch.setattr(agent_mod, "chat", _make_fake_chat("收到定位"))
+    monkeypatch.setenv("ZHIPU_API_KEY", "test-key")  # CI 无 .env
     result = await agent_mod.run_agent(
         "附近有什么", sid, location={"lat": 30.5, "lon": 114.3}
     )
