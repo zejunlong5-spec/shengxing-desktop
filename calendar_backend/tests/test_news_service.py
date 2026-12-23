@@ -175,6 +175,8 @@ def test_full_width_structural_punctuation_is_repaired_without_changing_facts():
 
 def test_search_request_uses_recent_day_and_never_logs_key(monkeypatch):
     monkeypatch.setenv("ZHIPU_API_KEY", "test-secret")
+    # 本测试只校验搜索请求格式；RSS 取材由独立请求发出，打桩隔离。
+    monkeypatch.setattr(news_service, "_fetch_rss_sources", lambda now: [])
     captured = {"bodies": []}
 
     class FakeResponse:

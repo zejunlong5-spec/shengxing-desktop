@@ -1,23 +1,30 @@
 """每日时事热点：真实联网搜索 + 受来源约束的中文摘要。
 
-搜索使用智谱 Web Search API，摘要走项目当前选择的 LLM。模型只能引用搜索素材，
-不允许用模型记忆补新闻；任何无法映射回搜索结果的条目都会被丢弃。
+搜索优先使用智谱 Web Search API；当智谱不可用（额度用尽/限频/网络）时，
+自动切换到中新社滚动新闻 RSS 免费兜底源。摘要走项目当前选择的 LLM。
+模型只能引用搜索素材，不允许用模型记忆补新闻；任何无法映射回搜索结果
+的条目都会被丢弃。
 """
 
 from __future__ import annotations
 
+import html
 import json
 import os
 import re
 import urllib.error
 import urllib.request
+import xml.etree.ElementTree as ET
 from datetime import datetime, timedelta
+from email.utils import parsedate_to_datetime
 from typing import Any
 
 from loguru import logger
 
 _SEARCH_URL = "https://open.bigmodel.cn/api/paas/v4/web_search"
 _SEARCH_TIMEOUT = 10.0
+_RSS_URL = "https://www.chinanews.com/rss/scroll-news.xml"
+_RSS_MEDIA = "中国新闻网"
 _SEARCH_COUNT = 10
 _MAX_SOURCES = 18
 _AUTHORITATIVE_MEDIA = (
@@ -28,6 +35,9 @@ _AUTHORITATIVE_MEDIA = (
 _REPUTABLE_TECH_MEDIA = ("36氪", "极客公园", "量子位", "机器之心", "IT之家", "快科技", "中关村在线")
 _MAX_ITEMS = 5
 _MAX_CONTENT_CHARS = 2000
+# 摘要 prompt 尺寸控制：全量素材会让 LLM 响应超过超时
+_SUMMARY_MAX_SOURCES = 12
+_SUMMARY_PROMPT_CHARS = 400
 
 _SYSTEM_PROMPT = """你是面向老人与视障用户的中文新闻编辑。只能依据用户给出的搜索素材筛选和改写新闻，不得使用素材之外的事实，不得编造日期、数字、人物或来源。
 规则：
@@ -193,15 +203,12 @@ def _request_search(query: str, now: datetime, api_key: str, suffix: str) -> dic
     return payload
 
 
-def _search_web(now: datetime) -> list[dict[str, Any]]:
-    api_key = os.getenv("ZHIPU_API_KEY", "").strip()
-    if not api_key:
-        raise NewsError("时事热点需要智谱搜索服务，请先配置 ZHIPU_API_KEY。")
-
-    date_text = f"{now:%Y年%m月%d日}"
+def _search_zhipu(now: datetime, api_key: str) -> list[dict[str, Any]]:
+    # 查询词不带完整日期：带日期会吸引老黄历/日历类 SEO 页面，
+    # 新鲜度由 search_recency_filter=oneDay 保证。
     queries = [
-        f"{date_text} 今日要闻 国内 国际 社会民生 新华社 人民日报",
-        f"{date_text} 今日科技 人工智能 科研 产业",
+        "今日 国内 国际 重要新闻 新华社 央视新闻",
+        "人工智能 科技新闻 最新进展 科研 产业",
     ]
     merged: list[dict[str, Any]] = []
     errors = 0
@@ -236,6 +243,100 @@ def _search_web(now: datetime) -> list[dict[str, Any]]:
     if not unique:
         raise NewsError("暂时没有检索到可核查的新闻，请稍后再试。")
     return unique[:_MAX_SOURCES]
+
+
+def _fetch_rss_sources(now: datetime) -> list[dict[str, Any]]:
+    """智谱搜索不可用（额度/限频/网络）时，改用中新社滚动新闻 RSS 兜底。
+
+    RSS 条目转成与搜索素材相同的格式，复用 normalize_search_results
+    的去重与旧闻过滤，以及后续 LLM 摘要管线。
+    """
+    req = urllib.request.Request(
+        _RSS_URL,
+        headers={"User-Agent": "ShengXing/1.0"},
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=_SEARCH_TIMEOUT) as response:
+            raw = response.read()
+    except (urllib.error.URLError, TimeoutError, OSError) as exc:
+        logger.warning("news RSS fetch failed: {}", type(exc).__name__)
+        raise NewsError("新闻兜底源暂时不可用，请稍后再试。") from exc
+
+    try:
+        root = ET.fromstring(raw.decode("utf-8", "ignore"))
+    except ET.ParseError as exc:
+        logger.warning("news RSS parse failed")
+        raise NewsError("新闻兜底源暂时不可用，请稍后再试。") from exc
+
+    pseudo: list[dict[str, Any]] = []
+    for item in root.iter("item"):
+        title = (item.findtext("title") or "").strip()
+        link = (item.findtext("link") or "").strip()
+        description = (item.findtext("description") or "").strip()
+        if not title or not link:
+            continue
+        text = re.sub(r"<[^>]+>", " ", description)
+        text = re.sub(r"\s+", " ", html.unescape(text)).strip()
+        try:
+            published = parsedate_to_datetime(
+                (item.findtext("pubDate") or "").strip(),
+            ).astimezone().strftime("%Y-%m-%d")
+        except (TypeError, ValueError):
+            published = ""
+        pseudo.append({
+            "title": title,
+            "link": link,
+            "content": text,
+            "media": _RSS_MEDIA,
+            "publish_date": published,
+        })
+
+    items = normalize_search_results({"search_result": pseudo}, now)
+    if not items:
+        raise NewsError("暂时没有检索到可核查的新闻，请稍后再试。")
+    logger.info("news RSS fallback parsed {} valid sources", len(items))
+    return items[:_MAX_SOURCES]
+
+
+def _search_web(now: datetime) -> list[dict[str, Any]]:
+    """智谱搜索 + 中新社 RSS 混合取材：任一可用即产出，两者合并去重。
+
+    智谱 oneDay 索引偏薄且限额波动，RSS 稳定提供权威源；反之 RSS
+    单源覆盖面窄，智谱正常时补充全网结果。单源失败不影响另一路。
+    """
+    api_key = os.getenv("ZHIPU_API_KEY", "").strip()
+    if not api_key:
+        raise NewsError("时事热点需要智谱搜索服务，请先配置 ZHIPU_API_KEY。")
+    zhipu_error: NewsError | None = None
+    try:
+        merged = _search_zhipu(now, api_key)
+    except NewsError as exc:
+        logger.warning("news zhipu search unavailable ({}), trying RSS fallback", exc)
+        zhipu_error = exc
+        merged = []
+    try:
+        fallback = _fetch_rss_sources(now)
+    except NewsError as exc:
+        logger.warning("news RSS fallback unavailable: {}", exc)
+        fallback = []
+    if not fallback:
+        if merged:
+            return merged
+        if zhipu_error is not None:
+            raise zhipu_error
+        raise NewsError("暂时没有检索到可核查的新闻，请稍后再试。")
+    # 智谱结果在前，RSS 补足；按 URL+标题去重
+    seen: set[str] = set()
+    combined: list[dict[str, Any]] = []
+    for item in merged + fallback:
+        url_key = item["url"].lower().rstrip("/")
+        title_key = re.sub(r"[\s\W_]+", "", item["title"]).lower()[:80]
+        if url_key in seen or title_key in seen:
+            continue
+        seen.add(url_key)
+        seen.add(title_key)
+        combined.append(item)
+    return combined
 
 
 def _repair_common_json_punctuation(text: str) -> str:
@@ -330,33 +431,56 @@ def summarize_news(sources: list[dict[str, Any]], llm_chat=None) -> list[dict[st
     if llm_chat is None:
         from agent.llm import chat_sync as llm_chat
 
+    # 控制送进 prompt 的素材量：太多/太长会让 LLM 响应超时
+    prompt_sources = sources[:_SUMMARY_MAX_SOURCES]
+
+    # glm-4-flash 偶尔返回无法解析/无可核查条目的结果，自动重试一次
+    last_exc: Exception | None = None
+    for attempt in (1, 2):
+        try:
+            selected = _summarize_once(prompt_sources, llm_chat)
+        except Exception as exc:
+            last_exc = exc
+            logger.warning("news summary LLM failed (attempt {}): {}", attempt, type(exc).__name__)
+            continue
+        if selected:
+            return selected
+        logger.warning("news summary attempt {} produced no verifiable items", attempt)
+
+    if last_exc is not None:
+        raise NewsError("新闻整理服务暂时不可用，请稍后再试。") from last_exc
+    raise NewsError("没有生成可核查的新闻摘要，请稍后再试。")
+
+
+def _summarize_once(
+    prompt_sources: list[dict[str, Any]],
+    llm_chat,
+) -> list[dict[str, Any]]:
     source_input = [
         {
             "source_index": index,
             "title": item["title"],
             "media": item["media"],
             "published_at": item["published_at"],
-            "content": item["summary"],
+            "content": item["summary"][:_SUMMARY_PROMPT_CHARS],
         }
-        for index, item in enumerate(sources, start=1)
+        for index, item in enumerate(prompt_sources, start=1)
     ]
-    try:
-        response = llm_chat(
-            [{"role": "user", "content": json.dumps(source_input, ensure_ascii=False)}],
-            system=_SYSTEM_PROMPT,
-            max_tokens=2500,
-            temperature=0.5,
-            timeout=40.0,
-            max_retries=0,
-        )
-    except Exception as exc:
-        logger.warning("news summary LLM failed: {}", type(exc).__name__)
-        raise NewsError("新闻整理服务暂时不可用，请稍后再试。") from exc
+    # glm-5.3-flash 是推理模型（强制 thinking + 无 max_tokens 上限），
+    # 大 prompt 摘要容易超过超时；新闻摘要用非推理的 glm-4-flash 更稳。
+    response = llm_chat(
+        [{"role": "user", "content": json.dumps(source_input, ensure_ascii=False)}],
+        system=_SYSTEM_PROMPT,
+        model="glm-4-flash",
+        max_tokens=2500,
+        temperature=0.5,
+        timeout=60.0,
+        max_retries=0,
+    )
 
     parsed = _extract_json_object(getattr(response, "content", "") or "")
     selected: list[dict[str, Any]] = []
     seen_titles: set[str] = set()
-    seen_events: set[str] = set()  # 按事件去重（标题相似 + 来源不同 → 同事件）
     for raw in parsed["items"]:
         if not isinstance(raw, dict):
             continue
@@ -366,9 +490,9 @@ def summarize_news(sources: list[dict[str, Any]], llm_chat=None) -> list[dict[st
             source_index = int(raw.get("source_index"))
         except (TypeError, ValueError):
             continue
-        if not title or not summary or not (1 <= source_index <= len(sources)):
+        if not title or not summary or not (1 <= source_index <= len(prompt_sources)):
             continue
-        source = sources[source_index - 1]
+        source = prompt_sources[source_index - 1]
         if not _has_source_evidence(title, summary, source):
             logger.info("news item dropped: insufficient source evidence index={}", source_index)
             continue
@@ -388,8 +512,6 @@ def summarize_news(sources: list[dict[str, Any]], llm_chat=None) -> list[dict[st
         if len(selected) >= _MAX_ITEMS:
             break
 
-    if not selected:
-        raise NewsError("没有生成可核查的新闻摘要，请稍后再试。")
     return selected
 
 
