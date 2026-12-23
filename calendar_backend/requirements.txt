@@ -30,6 +30,12 @@ hassil==3.13.1                 # 确定性意图快速通道（LLM 前置分类�
 # 提醒播报
 pyttsx3==2.98
 
+# 出行/加密
+cryptography==51.0.1          # fliggy_client AESGCM 参数加密（漏装会导致 import 失败）
+
+# 手语视觉
+opencv-contrib-python==5.1.0.95  # sign_hands/sign_collect/sign_face 的 cv2 依赖
+
 # 日志
 loguru==0.7.3
 
