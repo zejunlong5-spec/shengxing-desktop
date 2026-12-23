@@ -35,6 +35,13 @@ cryptography==51.0.1          # fliggy_client AESGCM 参数加密（漏装会导
 
 # 手语视觉
 opencv-contrib-python==5.1.0.95  # sign_hands/sign_collect/sign_face 的 cv2 依赖
+mediapipe==0.10.35              # GestureRecognizer 手部关键点（sign_hands.py）
+
+# 站点/机场解析
+pypinyin==0.55.0                # 拼音模糊匹配（crud.py 站点检索）
+
+# 语音合成
+edge-tts==7.4.2                 # edge-tts 主路径 TTS（tts.py / sign_tts.py）
 
 # 日志
 loguru==0.7.3

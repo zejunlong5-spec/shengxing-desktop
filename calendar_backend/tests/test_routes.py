@@ -122,6 +122,8 @@ def test_chat_endpoint_with_mocked_llm(client, monkeypatch):
     async def fake_chat(history, **kw):
         return LLMResponse(content="路由回复", tool_calls=[], usage={})
     monkeypatch.setattr(agent_mod, "chat", fake_chat)
+    # CI 无本地 .env：_cloud_configured 需要有 Key 才走云端(mock)路径而非离线路径
+    monkeypatch.setenv("ZHIPU_API_KEY", "test-key")
 
     data = _ok(client.post("/api/agent/chat", json={"message": "你好", "session_id": "rt1"}))
     assert data["reply"] == "路由回复"
@@ -151,6 +153,7 @@ async def test_concurrent_same_session_is_serialized(monkeypatch):
         return LLMResponse(content="ok", tool_calls=[], usage={})
 
     monkeypatch.setattr(agent_mod, "chat", fake_chat)
+    monkeypatch.setenv("ZHIPU_API_KEY", "test-key")  # CI 无 .env，需显式配置
 
     async def call(msg):
         sid = "conc_sid"
@@ -239,6 +242,7 @@ async def test_different_sessions_can_overlap(monkeypatch):
         return LLMResponse(content="ok", tool_calls=[], usage={})
 
     monkeypatch.setattr(agent_mod, "chat", fake_chat)
+    monkeypatch.setenv("ZHIPU_API_KEY", "test-key")  # CI 无 .env，需显式配置
 
     async def call(sid, msg):
         async with await _get_session_lock(sid):

@@ -59,6 +59,9 @@ calendar_backend/funasr_runtime/models/
 
 # Training dataset dumps (large, regenerated) — keep dataset_info.json tracked
 calendar_backend/training/data/*.jsonl
+# 例外：v10 数据首行是 local router 的 system/tools 模板源（agent/local_router.py
+# _load_prompt 依赖），缺失会让本地学生路由整体不可用，必须随仓库分发
+!calendar_backend/training/data/shengxing_toolcall_v10.jsonl
 # Training eval reports (script output, not source)
 calendar_backend/training/*.txt
 
