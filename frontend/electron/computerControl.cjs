@@ -63,6 +63,13 @@ const SUCCESS_MESSAGES = Object.freeze({
   stop_screen_record: '录屏已停止并保存。',
 })
 
+// 静音切换后需按切换后的实际状态播报。部分机器的音频驱动 hook 了 IMMDevice，
+// 系统静音状态无法可靠查询（Activate 返回 S_OK 但不写接口指针），因此采用本地
+// 状态追踪：声行是用户静音操作的主入口，每次点击翻转状态并按预期状态播报；
+// 若用户经外部多媒体键改变系统状态，播报可能与系统不同步，以声行操作为准。
+const VOLUME_UNMUTE_MESSAGE = '已取消静音。'
+let lastKnownMuteState = false
+
 const FAILURE_LABELS = Object.freeze({
   volume_up: '调高音量失败',
   volume_down: '调低音量失败',
@@ -855,6 +862,16 @@ async function executeAction(payload, deps = {}) {
       encoded,
     ])
 
+    if (action === 'volume_mute') {
+      // VK_VOLUME_MUTE 只是切换；播报前按追踪状态确定本次切换的方向。
+      lastKnownMuteState = !lastKnownMuteState
+      return {
+        ok: true,
+        action,
+        message: lastKnownMuteState ? SUCCESS_MESSAGES.volume_mute : VOLUME_UNMUTE_MESSAGE,
+      }
+    }
+
     return { ok: true, action, message: SUCCESS_MESSAGES[action] }
   } catch (error) {
     return catchFailure(action, error)
@@ -871,4 +888,6 @@ module.exports = Object.freeze({
   executeAction,
   // 保留语义明确的别名，便于主进程按既有命名接入。
   executeComputerControl: executeAction,
+  // 测试专用：重置静音状态追踪（仅测试注入 runner 的场景使用）。
+  __resetMuteStateForTest: () => { lastKnownMuteState = false },
 })

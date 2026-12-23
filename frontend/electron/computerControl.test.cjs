@@ -15,6 +15,7 @@ const {
   APP_WHITELIST,
   validateRequest,
   executeAction,
+  __resetMuteStateForTest,
 } = require('./computerControl.cjs')
 
 // 仅用于通过 PNG 签名校验；执行层不会真正解码像素。
@@ -105,6 +106,21 @@ test('6 个按键动作只调用固定 runner，且不携带请求字符串', as
     // 编码后的固定脚本不含任何外部输入；参数数量固定。
     assert.equal(c.args.length, 6)
   }
+})
+
+test('volume_mute 按追踪状态交替播报：静音、取消静音、静音', async () => {
+  __resetMuteStateForTest()
+  const runner = async () => {}
+  const first = await executeAction({ action: 'volume_mute' }, { runner })
+  assert.equal(first.ok, true)
+  assert.equal(first.message, '已切换静音。')
+  const second = await executeAction({ action: 'volume_mute' }, { runner })
+  assert.equal(second.ok, true)
+  assert.equal(second.message, '已取消静音。')
+  const third = await executeAction({ action: 'volume_mute' }, { runner })
+  assert.equal(third.ok, true)
+  assert.equal(third.message, '已切换静音。')
+  __resetMuteStateForTest()
 })
 
 test('runner 抛错/返回失败时返回 ok:false 且不 reject', async () => {
