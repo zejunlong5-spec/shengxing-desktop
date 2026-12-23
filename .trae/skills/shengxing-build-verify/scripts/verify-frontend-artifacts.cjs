@@ -60,6 +60,19 @@ function printResults() {
   }
 }
 
+function loadAsar() {
+  // @electron/asar v4 是 ESM-only（package.json 用 exports 而非 main），
+  // require(包目录) 会报 Cannot find module，需要回退到 lib/asar.js。
+  try {
+    return require(asarModulePath)
+  } catch (err) {
+    if (err && err.code === 'MODULE_NOT_FOUND') {
+      return require(path.join(asarModulePath, 'lib', 'asar.js'))
+    }
+    throw err
+  }
+}
+
 function normalizeAsarPath(file) {
   return file.replace(/^[\\/]+/, '').replace(/\//g, '\\')
 }
@@ -69,7 +82,7 @@ function listDistFiles(files) {
 }
 
 function getAppAssetTextsFromAsar(archive) {
-  const asar = require(asarModulePath)
+  const asar = loadAsar()
   const files = asar.listPackage(archive)
   const distFiles = listDistFiles(files)
   const cssFiles = distFiles.filter(f => /^[\\/]?dist[\\/]assets[\\/][^\\/]+\.css$/i.test(f))
@@ -147,7 +160,7 @@ function verifyArchiveMatchesDist(archive, directory) {
     check('asar.dist-matches-build', false, `dist directory missing: ${directory}`)
     return
   }
-  const asar = require(asarModulePath)
+  const asar = loadAsar()
   const local = new Map()
   for (const file of listLocalFiles(directory)) {
     const rel = path.relative(directory, file).split(path.sep).join('/')
