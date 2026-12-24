@@ -8,6 +8,7 @@ const { spawn, exec, execFileSync } = require('child_process')
 const http = require('http')
 const { toClipboardText, extractHttpUrl } = require('./clipboardText.cjs')
 const { registerComputerControlIpc } = require('./computerIpc.cjs')
+const { executeAction } = require('./computerControl.cjs')
 const { loadUserBackendEnv, resolveBackendDir, resolveBackendDbPath, resolveBackendPort } = require('./userEnv.cjs')
 const { createBackendSupervisor } = require('./backendSupervisor.cjs')
 const { createSpeechArbiter } = require('./speechArbiter.cjs')
@@ -766,6 +767,91 @@ function killBackend() {
   }
 }
 
+// ── 手势常驻监听：隐藏窗口后台盯摄像头，张开手掌停留 1s 唤醒，手势触发电脑动作 ──
+// 两段式（与语音唤醒词同思路）：待命 2fps 低功耗（320px 小帧送后端 sign/detect）
+// → 手掌停留 1s → 激活 10fps 完整识别 → 新出现的手势触发动作（媒体键/音量）
+// → 3s 无手回待命。必须用隐藏 BrowserWindow 而不是主窗口后台 tab：
+// 主窗口最小化后 rAF 会被 Electron 节流停帧，这里 backgroundThrottling:false 保活。
+let gestureWatchWin = null
+let gestureWatchEnabled = true   // 启动即常驻；托盘可关
+const gestureLastFire = {}       // label → ts（主进程侧二次冷却，防页面重复上报）
+const GESTURE_ACTION_MAP = {
+  fist: 'media_play_pause',     // 👊 播放/暂停
+  peace: 'media_next',          // ✌️ 下一首
+  victory: 'media_next',
+  ok: 'media_previous',         // 👌 上一首
+  thumbs_up: 'volume_up',       // 👍 音量+
+  thumbs_down: 'volume_down',   // 👎 音量-
+}
+function createGestureWatcher() {
+  if (gestureWatchWin && !gestureWatchWin.isDestroyed()) return
+  try {
+    gestureWatchWin = new BrowserWindow({
+      show: false,
+      width: 320,
+      height: 240,
+      title: '声行手势监听',
+      webPreferences: {
+        preload: path.join(__dirname, 'gestureWatchPreload.cjs'),
+        backgroundThrottling: false,   // 隐藏窗口仍跑定时器/截帧循环
+        contextIsolation: true,
+        nodeIntegration: false,
+        sandbox: false,
+      },
+    })
+    const q = 'host=' + encodeURIComponent(BACKEND_HOST) + '&port=' + encodeURIComponent(BACKEND_PORT)
+    gestureWatchWin.loadFile(path.join(__dirname, 'gestureWatch.html'), { search: q })
+    gestureWatchWin.on('closed', () => { gestureWatchWin = null })
+    diag('手势监听窗口已创建 port=' + BACKEND_PORT)
+  } catch (e) {
+    diag('手势监听窗口创建失败: ' + e)
+    gestureWatchWin = null
+  }
+}
+function destroyGestureWatcher() {
+  try { if (gestureWatchWin && !gestureWatchWin.isDestroyed()) gestureWatchWin.close() } catch (e) {}
+  gestureWatchWin = null
+}
+function setGestureWatch(enabled) {
+  gestureWatchEnabled = !!enabled
+  diag('手势监听开关: ' + (gestureWatchEnabled ? '开' : '关'))
+  if (gestureWatchEnabled) {
+    // 等后端就绪再开（后端挂了页面自己会轮询重探，这里只是避免无谓的摄像头空开）
+    ensureBackendReady().then(() => createGestureWatcher()).catch(() => createGestureWatcher())
+  } else {
+    destroyGestureWatcher()
+  }
+  try { if (tray) tray.setContextMenu(buildTrayMenu()) } catch (e) {}
+}
+function notifyGestureUi(type, payload) {
+  for (const w of [mainWindow, petWindow]) {
+    try { if (w && !w.isDestroyed()) w.webContents.send('gesture:action', Object.assign({ type }, payload || {})) } catch (e) {}
+  }
+}
+ipcMain.on('gesture-watch:diag', (_e, msg) => diag('[手势监听] ' + String(msg || '').slice(0, 300)))
+ipcMain.on('gesture-watch:event', (_e, evt) => {
+  if (!evt || typeof evt !== 'object') return
+  const type = String(evt.type || '')
+  if (type === 'camera-ok') diag('[手势监听] 摄像头已连接 ' + (evt.device || ''))
+  else if (type === 'camera-error') diag('[手势监听] 摄像头异常: ' + (evt.message || '?'))
+  else if (type === 'wake') { diag('[手势监听] 手掌停留 1s → 识别模式'); notifyGestureUi('wake', { zh: '🖐️ 手势监听已唤醒' }) }
+  else if (type === 'sleep') diag('[手势监听] 手离开 → 待命')
+  else if (type === 'state') { /* 轻量状态心跳，不落日志 */ }
+  else if (type === 'gesture') {
+    const label = String(evt.label || '')
+    const action = GESTURE_ACTION_MAP[label]
+    if (!action) return
+    const now = Date.now()
+    if (now - (gestureLastFire[label] || 0) < 2500) return
+    gestureLastFire[label] = now
+    diag('[手势监听] 动作 ' + label + ' → ' + action)
+    Promise.resolve(executeAction({ action })).then((r) => {
+      diag('[手势监听] 动作结果 ' + label + ': ' + (r && r.ok ? 'ok ' + (r.message || '') : 'fail ' + ((r && r.message) || '')))
+      notifyGestureUi('action', { label: label, zh: evt.zh || label, action, ok: !!(r && r.ok), message: (r && r.message) || '' })
+    }).catch((e) => diag('[手势监听] 动作执行异常: ' + e))
+  }
+})
+
 // ── 系统托盘：关主窗口后驻留托盘，小伴保留桌面，托盘可唤回/退出 ──────
 function resolveTrayIcon() {
   // 候选：开发态 electron/ 目录、打包后 asar 内、项目根 assets
@@ -787,6 +873,8 @@ function buildTrayMenu() {
   return Menu.buildFromTemplate([
     { label: '打开主窗口', click: () => showMain() },
     { label: '显示/隐藏桌宠' + (registeredHotkey ? `（${registeredHotkey}）` : ''), click: () => togglePet() },
+    { type: 'separator' },
+    { label: '手势常驻监听（摄像头）', type: 'checkbox', checked: gestureWatchEnabled, click: (item) => setGestureWatch(item.checked) },
     { type: 'separator' },
     { label: '退出声行', click: () => quitApp() },
   ])
@@ -2069,6 +2157,12 @@ if (!_gotLock) {
     createPetWindow()
     startClipboardWatch()   // 监听剪贴板新网址，主动提醒盲人说「读一下」
     createTray()   // 启动即建托盘，关主窗口后随时可唤回/退出
+    // 手势常驻监听：启动即开（等后端就绪再连摄像头，避免启动竞态）
+    ensureBackendReady().then(() => {
+      if (gestureWatchEnabled) createGestureWatcher()
+    }).catch(() => {
+      if (gestureWatchEnabled) createGestureWatcher()   // 页面自身会轮询重探后端
+    })
     // 全局快捷键：切换桌宠显示/隐藏。逐个尝试，自动选第一个未被其它应用占用的组合，避免冲突。
     const HOTKEY_CANDIDATES = ['Control+Alt+H', 'Control+Shift+H', 'Alt+H', 'Super+H', 'Control+Alt+Shift+H']
     for (const acc of HOTKEY_CANDIDATES) {

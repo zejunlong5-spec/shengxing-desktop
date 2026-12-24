@@ -1,0 +1,296 @@
+<!doctype html>
+<html lang="zh">
+<head>
+<meta charset="utf-8">
+<title>声行 · 手势常驻监听</title>
+</head>
+<body>
+<!-- 隐藏监听页：由主进程以 show:false + backgroundThrottling:false 的 BrowserWindow 加载。
+     两段式状态机（与语音唤醒词同一思路）：
+       boot    — 轮询后端 /api/sign/status 就绪
+       waitcam — 枚举摄像头逐个尝试 getUserMedia（被占用则退避重试）
+       idle    — 待命 2fps 低功耗盯（320px 小帧），「张开手掌停留 1s」→ 激活
+       active  — 10fps 完整识别，手势新出现即触发电脑动作；3s 无手回待命
+-->
+<video id="v" autoplay playsinline muted style="position:absolute;left:-9999px;top:0;width:320px;height:240px"></video>
+<canvas id="c" style="display:none"></canvas>
+<script>
+'use strict'
+
+// ── 配置（主进程通过 query 传入后端地址）─────────────────────────
+const qs = new URLSearchParams(location.search)
+const HOST = qs.get('host') || '127.0.0.1'
+const PORT = String(qs.get('port') || '8000')
+const API = 'http://' + HOST + ':' + PORT + '/api'
+
+// ── 状态机参数 ──
+const BOOT_POLL_MS = 2000          // 轮询后端就绪间隔
+const IDLE_INTERVAL_MS = 500       // 待命 2fps
+const ACTIVE_INTERVAL_MS = 100     // 激活 10fps
+const IDLE_FRAME_W = 320           // 待命帧缩小省 CPU
+const WAKE_HITS_NEEDED = 2         // 连续 2 帧 ≈ 1 秒手掌 → 唤醒
+const WAKE_MIN_PALM = 0.18         // wrist→middle_mcp 归一化距离阈值，过滤远处背景的手
+const ACTIVE_TIMEOUT_MS = 3000     // 激活态 3s 无手 → 回待命
+const ACTION_COOLDOWN_MS = 2200    // 同一手势最小触发间隔
+const CAM_RETRY_MS = 5000
+const MAX_NET_FAILS = 8            // 待命态连续网络失败 → 回 boot 重探后端
+
+// 手势 → 电脑动作（主进程 executeAction 执行 PowerShell 媒体键）
+const GESTURE_ACTIONS = {
+  fist:        'media_play_pause',  // 👊 播放/暂停
+  peace:       'media_next',        // ✌️ 下一首
+  victory:     'media_next',
+  ok:          'media_previous',    // 👌 上一首
+  thumbs_up:   'volume_up',         // 👍 音量+
+  thumbs_down: 'volume_down',       // 👎 音量-
+}
+// 唤醒手势（不触发动作）
+const WAKE_LABELS = ['open_palm', 'open_hand']
+
+const video = document.getElementById('v')
+const canvas = document.getElementById('c')
+const cctx = canvas.getContext('2d')
+
+let state = 'boot'          // boot → waitcam → idle ⇄ active
+let stream = null
+let sending = false
+let timer = null
+let netFails = 0
+let wakeHits = 0
+let lastHandAt = 0
+const activeLabels = new Set()   // 激活态本轮已出现的手势（新出现才触发）
+const lastFireAt = {}            // label → ts
+
+function report(type, extra) {
+  try { window.gestureWatch.report(Object.assign({ type: type }, extra || {})) } catch (e) {}
+}
+const _diagAt = {}
+function diag(msg) {
+  const now = Date.now()
+  if (now - (_diagAt[msg] || 0) < 5000) return   // 同一消息 5s 节流
+  _diagAt[msg] = now
+  try { window.gestureWatch.diag(msg) } catch (e) {}
+}
+
+// ── boot：轮询后端就绪 ──
+async function pollBackend() {
+  try {
+    const r = await fetch(API + '/sign/status', { cache: 'no-store' })
+    if (r.ok) {
+      const j = await r.json().catch(() => ({}))
+      const d = j && (j.data || j)
+      if (d && d.available === false) {
+        diag('后端在但 sign 模块不可用，10s 后重试')
+        timer = setTimeout(pollBackend, 10000)
+        return
+      }
+      diag('后端就绪，开始连接摄像头')
+      state = 'waitcam'
+      connectCamera()
+      return
+    }
+  } catch (e) { /* 后端未就绪，继续轮询 */ }
+  timer = setTimeout(pollBackend, BOOT_POLL_MS)
+}
+
+// ── waitcam：枚举摄像头逐个尝试，失败退避 ──
+async function connectCamera() {
+  let devices = []
+  try { devices = (await navigator.mediaDevices.enumerateDevices()).filter(d => d.kind === 'videoinput') } catch (e) {}
+  if (!devices.length) {
+    diag('没有视频设备（10s 后重试）')
+    report('camera-error', { message: 'no-device' })
+    timer = setTimeout(connectCamera, 10000)
+    return
+  }
+  for (const d of devices) {
+    try {
+      stream = await navigator.mediaDevices.getUserMedia({
+        video: { deviceId: d.deviceId ? { exact: d.deviceId } : undefined, width: { ideal: 640 }, height: { ideal: 480 }, frameRate: { ideal: 15 } },
+      })
+      video.srcObject = stream
+      await video.play().catch(() => {})
+      // 等首帧真实尺寸（OPPO 虚拟摄像头可能延迟出帧），最长 12s
+      let waited = 0
+      while ((!video.videoWidth || !video.videoHeight) && waited < 12000) {
+        await new Promise(r => setTimeout(r, 300))
+        waited += 300
+      }
+      diag(video.videoWidth
+        ? '摄像头已连接: ' + (d.label || d.deviceId) + ' 首帧 ' + video.videoWidth + 'x' + video.videoHeight + ' (等了' + Math.round(waited / 1000) + 's)'
+        : '摄像头已连接但 12s 无首帧: ' + (d.label || ''))
+      report('camera-ok', { device: d.label || '', frame: (video.videoWidth || 0) + 'x' + (video.videoHeight || 0) })
+      enterIdle()
+      return
+    } catch (e) {
+      const name = (e && e.name) || 'Error'
+      diag('摄像头尝试失败 [' + name + ']: ' + (d.label || '?'))
+      if (name === 'NotAllowedError') {
+        report('camera-error', { message: name })
+        timer = setTimeout(connectCamera, 30000)
+        return
+      }
+      // NotReadableError = 被占用（手语面板/其他程序）→ 换下一个/退避重试
+    }
+  }
+  diag('全部摄像头尝试失败，' + Math.round(CAM_RETRY_MS / 1000) + 's 后重试')
+  report('camera-error', { message: 'busy-or-failed' })
+  timer = setTimeout(connectCamera, CAM_RETRY_MS)
+}
+
+function stopCamera() {
+  if (stream) { try { stream.getTracks().forEach(t => t.stop()) } catch (e) {} stream = null }
+  try { video.srcObject = null } catch (e) {}
+}
+
+// ── 截帧 ──
+function grabFrame(targetW, quality) {
+  const vw = video.videoWidth, vh = video.videoHeight
+  if (!vw || !vh) return null
+  const w = Math.min(targetW, vw)
+  const h = Math.round(w * vh / vw)
+  canvas.width = w; canvas.height = h
+  cctx.drawImage(video, 0, 0, w, h)
+  const url = canvas.toDataURL('image/jpeg', quality)
+  return url.split(',')[1]
+}
+
+async function postDetect(b64, timeoutMs) {
+  const ctrl = new AbortController()
+  const to = setTimeout(() => { try { ctrl.abort() } catch (e) {} }, timeoutMs || 3000)
+  try {
+    const r = await fetch(API + '/sign/detect', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ frame_base64: b64 }),
+      signal: ctrl.signal,
+      cache: 'no-store',
+    })
+    if (!r.ok) return null
+    const j = await r.json()
+    if (j && j.error) return null
+    return j && j.data ? j.data : j
+  } catch (e) {
+    return null
+  } finally { clearTimeout(to) }
+}
+
+// ── idle：2fps 低功耗盯，手掌停留 1s 唤醒 ──
+function enterIdle() {
+  state = 'idle'; wakeHits = 0; netFails = 0
+  report('state', { state: 'idle' })
+  clearTimeout(timer)
+  idleStep()
+}
+async function idleStep() {
+  if (state !== 'idle') return
+  if (!sending) {
+    sending = true
+    try {
+      const b64 = grabFrame(IDLE_FRAME_W, 0.6)
+      if (b64) {
+        const d = await postDetect(b64, 2500)
+        if (d) {
+          netFails = 0
+          if (hasNearPalm(d)) {
+            wakeHits++
+            if (wakeHits >= WAKE_HITS_NEEDED) { enterActive(); return }
+          } else wakeHits = 0
+        } else {
+          netFails++
+          diag('待命帧发送失败 x' + netFails)   // 3s 节流由 diag 端保证
+          if (netFails >= MAX_NET_FAILS) { diag('后端持续失联，回 boot 重探'); enterBoot(); return }
+        }
+      } else {
+        diag('video 无首帧（尺寸 0），截帧跳过')
+      }
+    } finally { sending = false }
+  }
+  timer = setTimeout(idleStep, IDLE_INTERVAL_MS)
+}
+
+// 手掌"够近"且是张开手型 → 才算唤醒帧
+function hasNearPalm(d) {
+  if (!d || !d.num_hands || !(d.hands || []).length) return false
+  const labels = (d.gestures || []).map(g => String(g.label || ''))
+  if (!labels.some(l => WAKE_LABELS.indexOf(l) >= 0)) return false
+  for (const h of d.hands) {
+    const lm = (h && h.landmarks) || []
+    if (lm.length >= 10) {
+      const dx = lm[0].x - lm[9].x, dy = lm[0].y - lm[9].y
+      if (Math.sqrt(dx * dx + dy * dy) >= WAKE_MIN_PALM) return true
+    }
+  }
+  return false
+}
+
+// ── active：10fps 完整识别，3s 无手回待命 ──
+function enterActive() {
+  state = 'active'; wakeHits = 0; netFails = 0
+  lastHandAt = Date.now()
+  activeLabels.clear()
+  report('state', { state: 'active' })
+  report('wake')
+  diag('检测到手掌停留 → 进入识别模式')
+  clearTimeout(timer)
+  activeStep()
+}
+async function activeStep() {
+  if (state !== 'active') return
+  if (!sending) {
+    sending = true
+    try {
+      const b64 = grabFrame(640, 0.72)
+      if (b64) {
+        const d = await postDetect(b64, 2000)
+        if (d) {
+          netFails = 0
+          const now = Date.now()
+          if (d.num_hands > 0) {
+            lastHandAt = now
+            const seen = new Set()
+            for (const g of (d.gestures || [])) {
+              const label = String(g.label || '')
+              seen.add(label)
+              if (WAKE_LABELS.indexOf(label) >= 0) continue      // 唤醒手势本身不触发动作
+              if (!GESTURE_ACTIONS[label]) continue
+              if (activeLabels.has(label)) continue              // 必须是"新出现"的手势
+              if (now - (lastFireAt[label] || 0) < ACTION_COOLDOWN_MS) continue
+              lastFireAt[label] = now
+              report('gesture', { label: label, zh: g.zh || label })
+              diag('手势动作: ' + label)
+            }
+            for (const l of Array.from(activeLabels)) if (!seen.has(l)) activeLabels.delete(l)
+            for (const l of seen) activeLabels.add(l)
+          } else {
+            activeLabels.clear()                                 // 手放下清空，重新出现可再触发
+          }
+          if (now - lastHandAt > ACTIVE_TIMEOUT_MS) { exitActive(); return }
+        } else {
+          netFails++
+          if (netFails >= 5) { exitActive(); return }
+        }
+      }
+    } finally { sending = false }
+  }
+  timer = setTimeout(activeStep, ACTIVE_INTERVAL_MS)
+}
+function exitActive() {
+  diag('手离开 3s → 回到待命')
+  report('sleep')
+  enterIdle()
+}
+
+function enterBoot() {
+  state = 'boot'
+  clearTimeout(timer)
+  stopCamera()
+  report('state', { state: 'boot' })
+  timer = setTimeout(pollBackend, BOOT_POLL_MS)
+}
+
+pollBackend()
+window.addEventListener('beforeunload', () => { clearTimeout(timer); stopCamera() })
+</script>
+</body>
+</html>
