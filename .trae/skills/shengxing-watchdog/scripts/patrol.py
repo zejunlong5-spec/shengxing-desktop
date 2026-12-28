@@ -11,7 +11,9 @@ LOG = os.path.expandvars(r"%APPDATA%\声行\patrol_report.log")
 CRASH_LOG = os.path.expandvars(r"%APPDATA%\声行\crash.log")
 
 DEV_ROOT = r"D:\timeplay\TimePlay\calendar_backend"
-PROD_ROOT = r"D:\timeplay\ShengXing\resources\calendar_backend"
+# 2026-12-29：原来指向 12-28 之前的旧安装版 D:\timeplay\ShengXing，导致"7 个不同步"天天报假警。
+# 现在对准当前出包（win-unpacked），语义变成"源码 vs 最新包"，报出来才是真的忘了重打包。
+PROD_ROOT = r"D:\timeplay\TimePlay\frontend\dist-electron\win-unpacked\resources\calendar_backend"
 
 CHECK_INTERVAL = 300  # 5 分钟
 DEV_VENV = os.path.join(DEV_ROOT, ".venv", "Scripts", "python.exe")
@@ -84,7 +86,10 @@ def check_crash_new():
             return "OK", f"crash.log 最近 {age_min:.0f} 分钟没更新"
         # 读最新 30 行看有无关键词
         with open(CRASH_LOG, "r", encoding="utf-8", errors="replace") as f:
-            tail = "".join(f.readlines()[-30:]).lower()
+            lines = f.readlines()[-30:]
+        # 2026-12-29：GPU 进程 crashed 是 Electron 在虚拟显卡/远程桌面/驱动不兼容时的常见降级，
+        # 会自动 fallback 软件渲染、界面照常可用，不是功能缺陷。剔除这行，避免每 5 轮假警报。
+        tail = "".join(l for l in lines if '"serviceName":"GPU"' not in l).lower()
         bad_kw = ["error", "exception", "crashed", "import", "lock", "singleton"]
         hits = [k for k in bad_kw if k in tail]
         if hits:

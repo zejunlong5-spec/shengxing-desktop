@@ -170,6 +170,14 @@ def scan_once():
             # 它们不是声行的弹窗缺陷，报出来只刷噪音，被误杀后宿主还会重拉造成反复闪窗。
             if is_doubao:
                 continue
+            # 2026-12-29：python.exe 本身是 console 子系统，但只要由 Start-Process
+            # -WindowStyle Hidden / 守护进程 / Windows 服务拉起，用户根本看不到窗口
+            # （声行后端 uvicorn 就是这种方式）。真正会弹黑窗的只有"从 cmd 里手敲 python"，
+            # 所以只报 parent 是 cmd.exe 的那一种，其余一律放过，避免每 5 轮刷一条假警报。
+            if name == "python.exe":
+                pname = ((by_pid.get(parent) or {}).get("Name") or "").lower()
+                if pname != "cmd.exe":
+                    continue
             # 如果是我们自己允许的忽略
             if not is_allowed({"Name": name, "CommandLine": ""}):
                 anomalies.append({
