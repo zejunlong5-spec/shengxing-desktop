@@ -1019,6 +1019,16 @@ def _departure_brief(args: Dict, session_id: str = "") -> str:
             from agent.session_store import get_session_location
             loc = get_session_location(session_id) or {}
             city = loc.get("city") or ""
+            if not city:
+                # 前端只传 address（如「武汉市」），从中匹配 CITY_GEO 认识的城市名，
+                # 免得模型忘了传 city 就直接失败、还得再问一遍用户。
+                addr = (loc.get("address") or "").strip()
+                if addr:
+                    from agenda.weather import CITY_GEO
+                    for name in CITY_GEO:
+                        if name in addr:
+                            city = name
+                            break
         except Exception:
             city = ""
     if not city:
