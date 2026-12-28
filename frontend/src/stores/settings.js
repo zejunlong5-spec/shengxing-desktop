@@ -8,6 +8,21 @@ const STORAGE_KEY = 'sx_settings_v1'
 export const SPEECH_VOLUME_MIN = 0
 export const SPEECH_VOLUME_MAX = 100
 
+// 朗读语速档位（视障用户普遍用 1.5–2 倍；这里给 0.75–2.0 六档，够用且不会失控）
+export const SPEECH_RATE_OPTIONS = ['-25%', '+0%', '+25%', '+50%', '+75%', '+100%']
+export const SPEECH_RATE_LABELS = {
+  '-25%': '0.75 倍（更慢）',
+  '+0%': '1.0 倍（正常）',
+  '+25%': '1.25 倍',
+  '+50%': '1.5 倍',
+  '+75%': '1.75 倍',
+  '+100%': '2.0 倍（视障常用）',
+}
+/** 只接受预设档位；其余（含旧存档缺失）回落正常速度。 */
+export function normalizeSpeechRate(value, fallback = '+0%') {
+  return SPEECH_RATE_OPTIONS.includes(value) ? value : fallback
+}
+
 /** 只接受 0–100 的有限数字；旧配置缺失或损坏时保持 100%。 */
 export function normalizeSpeechVolume(value, fallback = 100) {
   if (typeof value !== 'number' && typeof value !== 'string') return fallback
@@ -31,6 +46,7 @@ const DEFAULTS = {
   confirmGate: true,         // 危险操作确认闸门（全局默认开）
   auditoryFeedback: true,    // 操作听觉反馈（全局默认开）
   speechVolume: 80,          // 默认可听见（80%）；老存档已保存的音量不受影响
+  speechRate: '+0%',         // 朗读语速档位，见 SPEECH_RATE_OPTIONS；独立于模式预设
   onboarded: false,          // 是否完成首启模式选择+三步引导（老存档视为已完成，见 load）
   minimalHome: false,        // 极简主页（两大入口）
   quickActions: false,       // 常用需求大按钮
@@ -84,6 +100,7 @@ function load() {
       // 只有全新安装（无存档）或明确存了 onboarded:false 时才弹首启选择。
       onboarded: parsed.onboarded === undefined ? true : parsed.onboarded === true,
       speechVolume: normalizeSpeechVolume(parsed.speechVolume),
+      speechRate: normalizeSpeechRate(parsed.speechRate),
       newsEnabled: parsed.newsEnabled === true,
       newsTimes: normalizeNewsTimes(parsed.newsTimes),
       newsPlayed: normalizeNewsPlayed(parsed.newsPlayed),
@@ -124,6 +141,7 @@ export const useSettingsStore = defineStore('settings', {
           confirmGate: this.confirmGate,
           auditoryFeedback: this.auditoryFeedback,
           speechVolume: this.speechVolume,
+          speechRate: this.speechRate,
           onboarded: this.onboarded,
           minimalHome: this.minimalHome,
           quickActions: this.quickActions,
@@ -194,6 +212,20 @@ export const useSettingsStore = defineStore('settings', {
       this._persist()
       this._broadcast()
       this._notifySpeechVolume()
+    },
+    /** 朗读语速：独立项，切模式时保留；同时写 localStorage.tts_rate 并广播事件。 */
+    setSpeechRate(value) {
+      const next = normalizeSpeechRate(value, this.speechRate)
+      if (next === this.speechRate) return
+      this.speechRate = next
+      try { localStorage.setItem('tts_rate', next) } catch { /* 非浏览器环境 */ }
+      this._persist()
+      this._broadcast()
+      try {
+        if (typeof window !== 'undefined' && typeof CustomEvent === 'function') {
+          window.dispatchEvent(new CustomEvent('sx-speech-rate', { detail: next }))
+        }
+      } catch { /* 非浏览器环境 */ }
     },
     /** 每日简报设置（独立于模式预设）；只接受合法字段，避免损坏 localStorage。 */
     setBriefing(patch = {}) {

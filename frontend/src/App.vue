@@ -547,6 +547,12 @@ watch([ttsVoice, ttsRate], ([v, r]) => {
   localStorage.setItem('tts_voice', v)
   localStorage.setItem('tts_rate', r)
 })
+// 设置面板改朗读语速 → 同步本窗口 ref，避免反向覆盖 localStorage
+try {
+  window.addEventListener('sx-speech-rate', (e) => {
+    if (e?.detail) ttsRate.value = e.detail
+  })
+} catch { /* 非浏览器环境 */ }
 
 // F1：开启「我在哪」后询问当前位置；焦点在 INPUT/TEXTAREA 时不拦截，避免影响打字
 function onGlobalKeydown(e) {

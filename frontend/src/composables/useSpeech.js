@@ -170,7 +170,13 @@ export function useSpeech() {
       const u = new SpeechSynthesisUtterance(text)
       u.lang = 'zh-CN'
       if (zhVoice) u.voice = zhVoice
-      u.rate = 1
+      u.rate = (() => {
+        // 浏览器语音兜底也尊重朗读语速设置（后端不可用时）
+        try {
+          const m = { '-25%': 0.75, '+0%': 1, '+25%': 1.25, '+50%': 1.5, '+75%': 1.75, '+100%': 2 }
+          return m[localStorage.getItem('tts_rate') || '+0%'] ?? 1
+        } catch { return 1 }
+      })()
       u.volume = getSpeechVolume()
       u.onend = finish
       u.onerror = finish

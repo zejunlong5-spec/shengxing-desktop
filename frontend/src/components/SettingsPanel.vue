@@ -66,6 +66,26 @@
       </div>
     </div>
 
+    <div v-if="settings.isCare" class="speech-volume-row">
+      <div class="toggle-info">
+        <div class="toggle-title">朗读语速</div>
+        <div class="toggle-desc">视障用户常听 1.5–2 倍，熟练后更快更省时；听不清可用 0.75 倍。切换模式时保留。</div>
+      </div>
+      <div class="volume-control">
+        <el-slider
+          :model-value="rateIndex"
+          :min="0"
+          :max="5"
+          :step="1"
+          :show-tooltip="false"
+          aria-label="朗读语速"
+          @input="changeSpeechRate"
+        />
+        <span class="volume-value" aria-live="polite">{{ rateLabel }}</span>
+        <el-button size="small" @click="previewSpeechRate">试听</el-button>
+      </div>
+    </div>
+
     <div class="divider">每日简报（独立于模式预设）</div>
     <div class="toggle-row">
       <div class="toggle-info">
@@ -164,8 +184,8 @@
 </template>
 
 <script setup>
-import { ref } from 'vue'
-import { useSettingsStore, SETTING_LABELS, TOGGLE_KEYS } from '@/stores/settings'
+import { ref, computed } from 'vue'
+import { useSettingsStore, SETTING_LABELS, TOGGLE_KEYS, SPEECH_RATE_OPTIONS, SPEECH_RATE_LABELS } from '@/stores/settings'
 import { useCue } from '@/composables/useCue'
 import { useSpeech } from '@/composables/useSpeech'
 import { getNewsHotspots } from '@/api'
@@ -185,6 +205,19 @@ function previewSpeechVolume(value) {
   if (!Number.isFinite(Number(value)) || Number(value) <= 0) return
   settings.setSpeechVolume(value)
   speak('这是朗读音量试听，您可以继续调整。')
+}
+// 朗读语速：滑块用档位索引，落库是 '+25%' 这类字符串（后端 TTS 直接吃）
+const rateIndex = computed(() => {
+  const i = SPEECH_RATE_OPTIONS.indexOf(settings.speechRate)
+  return i < 0 ? 1 : i
+})
+const rateLabel = computed(() => SPEECH_RATE_LABELS[settings.speechRate] || SPEECH_RATE_LABELS['+0%'])
+function changeSpeechRate(value) {
+  const i = Math.min(SPEECH_RATE_OPTIONS.length - 1, Math.max(0, Math.round(Number(value) || 0)))
+  settings.setSpeechRate(SPEECH_RATE_OPTIONS[i])
+}
+function previewSpeechRate() {
+  speak(`这是${(SPEECH_RATE_LABELS[settings.speechRate] || '正常速度').replace(/（.*?）/, '')}的试听，语速可以继续调整。`)
 }
 function onDialogVisibility(visible) {
   emit('update:modelValue', visible)

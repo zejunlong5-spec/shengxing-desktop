@@ -162,12 +162,20 @@ export const recognizeAsrPartial = (audioBlob) => {
  * 文本转语音（DashScope qwen3-tts，返回音频 Blob）。
  * voice 为空时使用后端默认音色（Cherry）。
  */
-export const synthesizeSpeech = (text, voice, config = {}) =>
-  http.post('/voice/synthesize', voice ? { text, voice } : { text }, {
+export const synthesizeSpeech = (text, voice, config = {}) => {
+  // 朗读语速：设置面板写入 localStorage.tts_rate（如 '+50%'），后端要 float 倍数（0.5–2.0）
+  const RATE_MAP = { '-25%': 0.75, '+0%': 1, '+25%': 1.25, '+50%': 1.5, '+75%': 1.75, '+100%': 2 }
+  let rate = 1
+  try {
+    rate = RATE_MAP[localStorage.getItem('tts_rate') || '+0%'] ?? 1
+  } catch { /* 非浏览器环境用默认速度 */ }
+  const body = voice ? { text, voice, rate } : { text, rate }
+  return http.post('/voice/synthesize', body, {
     responseType: 'blob',
     timeout: 45000,
     ...config,
   })
+}
 
 /**
  * 尝试让 NVDA 屏幕阅读器朗读（盲人用户优先用熟悉的 NVDA 语音）。
