@@ -2,19 +2,20 @@
   <div class="calendar">
     <!-- 顶部导航 -->
     <div class="calendar-header">
-      <el-button text @click="store.goToPrevMonth">
+      <el-button text aria-label="上个月" title="上个月" @click="store.goToPrevMonth">
         <el-icon><ArrowLeft /></el-icon>
       </el-button>
 
       <span
         class="calendar-title"
-        @click="store.goToToday"
+        role="button" tabindex="0" aria-label="回到今天"
+        @click="store.goToToday" @keyup.enter="store.goToToday" @keyup.space.prevent="store.goToToday"
         title="点击回到今天"
       >
         {{ store.viewYear }}年{{ store.viewMonth }}月
       </span>
 
-      <el-button text @click="store.goToNextMonth">
+      <el-button text aria-label="下个月" title="下个月" @click="store.goToNextMonth">
         <el-icon><ArrowRight /></el-icon>
       </el-button>
     </div>
@@ -48,7 +49,9 @@
             'is-holiday': cell.highlight && cell.isCurrentMonth,
             'is-term': cell.term && !cell.holiday && cell.isCurrentMonth,
           }"
-          @click="handleCellClick(cell)"
+          role="button" tabindex="0"
+          :aria-label="`${cell.date}${cell.isToday ? '，今天' : ''}${cell.eventCount ? `，${cell.eventCount} 条日程` : '，暂无日程'}`"
+          @click="handleCellClick(cell)" @keyup.enter="handleCellClick(cell)" @keyup.space.prevent="handleCellClick(cell)"
         >
           <span class="date-number">{{ cell.day }}</span>
 

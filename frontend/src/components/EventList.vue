@@ -42,7 +42,7 @@
           class="event-card"
           :class="{ 'is-past': isPast(event) }"
         >
-          <div class="event-main" @click="goToSearchResult(event)">
+          <div role="button" tabindex="0" @keydown.enter.prevent="$event.currentTarget.click()" @keydown.space.prevent="$event.currentTarget.click()" class="event-main" @click="goToSearchResult(event)">
             <span class="event-date-badge">{{ event.event_date }}</span>
             <span class="event-time">{{ event.event_time }}</span>
             <div class="event-info">
@@ -66,7 +66,7 @@
             @confirm="handleDelete(event.id)"
           >
             <template #reference>
-              <el-button text type="danger" size="small" :icon="Delete" />
+              <el-button text type="danger" size="small" :icon="Delete" :aria-label="`删除日程：${event.title}`" title="删除这条日程" />
             </template>
           </el-popconfirm>
         </div>
@@ -96,7 +96,8 @@
       </div>
 
       <div v-else-if="store.dayEvents.length === 0" class="list-empty">
-        <p>当天暂无事件</p>
+        <p v-if="backendChecked && !backendOnline">连不上本地服务，暂时读不到日程——这不代表当天没安排，正在重试…</p>
+        <p v-else>当天暂无事件</p>
       </div>
 
       <TransitionGroup v-else name="list" tag="div" class="event-cards">
@@ -106,7 +107,7 @@
           class="event-card"
           :class="{ 'is-past': isPast(event) }"
         >
-          <div class="event-main" @click="store.openEditForm(event)">
+          <div role="button" tabindex="0" @keydown.enter.prevent="$event.currentTarget.click()" @keydown.space.prevent="$event.currentTarget.click()" class="event-main" @click="store.openEditForm(event)">
             <span class="event-time">{{ event.event_time }}</span>
             <div class="event-info">
               <span class="event-title">{{ event.title }}</span>
@@ -129,7 +130,7 @@
             @confirm="handleDelete(event.id)"
           >
             <template #reference>
-              <el-button text type="danger" size="small" :icon="Delete" />
+              <el-button text type="danger" size="small" :icon="Delete" :aria-label="`删除日程：${event.title}`" title="删除这条日程" />
             </template>
           </el-popconfirm>
         </div>
@@ -145,9 +146,11 @@ import { ElMessage } from 'element-plus'
 import { useCalendarStore } from '@/stores/calendar'
 import SearchBox from '@/components/SearchBox.vue'
 import { catLabel } from '@/config/categories'
+import { useBackend } from '@/composables/useBackend'
 import dayjs from 'dayjs'
 
 const store = useCalendarStore()
+const { checked: backendChecked, online: backendOnline } = useBackend()
 
 const formattedDate = computed(() => {
   const d = dayjs(store.selectedDate)

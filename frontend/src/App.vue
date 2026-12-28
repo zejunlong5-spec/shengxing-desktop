@@ -62,18 +62,25 @@
       </div>
     </header>
 
+    <!-- 后端不可达：顶部可见横幅，与「当天暂无事件」明确区分 -->
+    <div v-if="backendBanner" class="backend-banner" role="alert">
+      <span class="backend-banner-icon" aria-hidden="true">⚠️</span>
+      <span v-if="backendRetrying">连不上本地服务，正在重试… 日程先显示本机保存的内容，查票、天气和语音识别可能暂时用不了。</span>
+      <span v-else>连不上本地服务。日程先显示本机保存的内容；请确认声行已完整启动，或重启声行后再试。</span>
+    </div>
+
     <!-- 安心模式：极简主页，只留两个大入口，不再重复显示下方完整日程列表 -->
     <main v-if="view === 'calendar' && settings.minimalHome" class="care-home">
       <div class="care-cards">
-        <div class="care-card talk" tabindex="0" role="button"
-             @click="openAgent" @keyup.enter="openAgent">
-          <div class="care-card-icon">💬</div>
+        <div class="care-card talk" tabindex="0" role="button" aria-label="和小伴说话：喊一声小伴，或点这里告诉我你想办什么"
+             @click="openAgent" @keyup.enter="openAgent" @keyup.space.prevent="openAgent">
+          <div class="care-card-icon" aria-hidden="true">💬</div>
           <div class="care-card-title">和小伴说话</div>
           <div class="care-card-sub">喊一声「小伴」，或点这里告诉我你想办什么</div>
         </div>
-        <div class="care-card agenda" tabindex="0" role="button"
-             @click="openCareAgenda" @keyup.enter="openCareAgenda">
-          <div class="care-card-icon">📅</div>
+        <div class="care-card agenda" tabindex="0" role="button" :aria-label="`我的日程：今天有 ${todayCount} 条安排，点进来看大字详情`"
+             @click="openCareAgenda" @keyup.enter="openCareAgenda" @keyup.space.prevent="openCareAgenda">
+          <div class="care-card-icon" aria-hidden="true">📅</div>
           <div class="care-card-title">我的日程</div>
           <div class="care-card-sub">今天有 {{ todayCount }} 条安排，点进来看大字详情</div>
         </div>
@@ -246,6 +253,7 @@ import { useCalendarDay } from '@/composables/useCalendarDay'
 import { useSpeech } from '@/composables/useSpeech'
 import { usePetWakeLock } from '@/composables/usePetWakeLock'
 import { useCue } from '@/composables/useCue'
+import { useBackend } from '@/composables/useBackend'
 import CalendarGrid from '@/components/CalendarGrid.vue'
 import EventList from '@/components/EventList.vue'
 import EventForm from '@/components/EventForm.vue'
@@ -267,6 +275,21 @@ const store = useCalendarStore()
 const convStore = useConversationsStore()   // 智能助手会话（桌宠/助手共用，跨窗口同步）
 const settings = useSettingsStore()        // 显示与无障碍（标准 / 安心模式 + 独立开关）
 const settingsOpen = ref(false)
+const backend = useBackend()
+const backendRetrying = backend.retrying || ref(true) // 兼容旧版 useBackend（无 retrying 时按正在重试提示）
+// 后端横幅：探活确认离线并持续 4 秒才显示，避免冷启动首帧闪烁；恢复即消失。
+const backendBanner = ref(false)
+let backendBannerTimer = null
+watch(() => [backend.checked?.value ?? true, backend.online.value], ([checked, online]) => {
+  if (checked && !online) {
+    if (!backendBannerTimer && !backendBanner.value) {
+      backendBannerTimer = setTimeout(() => { backendBanner.value = true; backendBannerTimer = null }, 4000)
+    }
+  } else {
+    if (backendBannerTimer) { clearTimeout(backendBannerTimer); backendBannerTimer = null }
+    backendBanner.value = false
+  }
+})
 const workflowOpen = ref(false)   // Phase 4: 工作流面板
 const signOpen = ref(false)       // Phase 6: 手语识别面板
 const faceOpen = ref(false)       // Phase 7: 表情识别面板
@@ -543,11 +566,16 @@ window.electron?.onChatSessionsChanged?.(() => convStore.onRemoteSessionsChanged
 // 后端冷启动需要 ~10s（Python FastAPI + 模型加载）。启动播报在后端 ready 前
 // 会 fallback 到浏览器 SAPI → 机器人声（Windows 默认中文语音），体验极差。
 // 这里等后端起来再播，确保走 edge-tts Xiaoxiao 高质量音色。
+// 与 api/index.js 相同的后端地址规则：打包版 file:// 下相对 /api/health 永远失败，
+// 会白等满 15 秒才播报（还可能降级机器人声），必须直连本地后端。
+const API_BASE = String(import.meta.env.VITE_API_BASE || '').replace(/\/+$/, '')
+  || (import.meta.env.DEV ? '/api' : (window.location.protocol === 'file:' ? 'http://127.0.0.1:8000/api' : '/api'))
+
 async function waitForBackend(maxWaitMs = 15000) {
   const start = Date.now()
   while (Date.now() - start < maxWaitMs) {
     try {
-      const r = await fetch('/api/health', { method: 'GET' })
+      const r = await fetch(`${API_BASE}/health`, { method: 'GET', signal: AbortSignal.timeout(800) })
       if (r.ok) return true
     } catch { /* 后端还没 listen，等下一轮 */ }
     await new Promise(res => setTimeout(res, 500))
@@ -645,6 +673,12 @@ useReminder()
 /* 全局样式 */
 :root {
   --app-max-width: 1760px;
+}
+.backend-banner {
+  display: flex; gap: 10px; align-items: flex-start;
+  margin: 0 0 14px; padding: 14px 18px; border-radius: 12px;
+  background: #fdf6ec; border: 2px solid #e6a23c; color: #7a4d0d;
+  font-size: 17px; line-height: 1.6; font-weight: 600;
 }
 
 body {
@@ -1327,4 +1361,29 @@ body { background: #f7f8fa; }
   font-size: 16px;
 }
 .el-button span { vertical-align: middle; }
+
+/* ────────── 无障碍：键盘焦点可见（2026-12-28 新增）──────────
+   视障/键盘用户必须能看见「我现在按在哪」。仅在键盘操作时出现轮廓，
+   不改变鼠标用户的任何视觉，也不改布局与配色。 */
+:focus-visible {
+  outline: 3px solid #1a73e8;
+  outline-offset: 2px;
+}
+/* 非原生按钮但声明为可交互的元素（role/tabindex）同样给轮廓 */
+[role="button"]:focus-visible,
+[role="link"]:focus-visible,
+[role="menuitem"]:focus-visible,
+[tabindex="0"]:focus-visible,
+[tabindex="-1"]:focus-visible {
+  outline: 3px solid #1a73e8;
+  outline-offset: 2px;
+  border-radius: 6px;
+}
+/* 安心模式（大字/高对比）下焦点更粗、用高亮琥珀色，弱视力用户也看得见 */
+body.mode-care :focus-visible,
+body.mode-care [role="button"]:focus-visible,
+body.mode-care [tabindex="0"]:focus-visible {
+  outline: 4px solid #ffab00;
+  outline-offset: 3px;
+}
 </style>

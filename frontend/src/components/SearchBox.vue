@@ -30,7 +30,7 @@
           v-if="query"
           class="clear-btn"
           @click="onClear"
-          title="清除搜索"
+          title="清除搜索" aria-label="清除搜索"
         >
           <svg
             viewBox="0 0 24 24"
@@ -52,7 +52,7 @@
       class="search-trigger"
       :class="{ 'is-active': isExpanded }"
       @click="toggle"
-      :title="isExpanded ? '关闭搜索' : '搜索事件'"
+      :title="isExpanded ? '关闭搜索' : '搜索事件'" :aria-label="isExpanded ? '关闭搜索' : '搜索事件'"
     >
       <svg
         viewBox="0 0 24 24"
@@ -74,8 +74,7 @@
         v-if="isExpanded && !store.isSearching && results.length > 0"
         class="search-results"
       >
-        <div
-          v-for="event in results"
+        <div role="button" tabindex="0" @keydown.enter.prevent="$event.currentTarget.click()" @keydown.space.prevent="$event.currentTarget.click()" v-for="event in results"
           :key="event.id"
           class="search-result-item"
           @click="goToEvent(event)"

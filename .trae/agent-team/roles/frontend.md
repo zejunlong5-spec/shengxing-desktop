@@ -68,3 +68,10 @@ vite build
 ## 实时运行（team_daemon 调度）
 
 - 每 30 分钟：`frontend_probe.py`（dist/main/pet bundle、app.asar、electron main/preload 语法）
+
+## 相关技能（2026-12-28 补齐绑定）
+
+- shengxing-pet-animation
+
+说明：上述技能此前未在角色文件中声明，导致绑定验证报未绑定；本次按职责归属补齐引用，仅声明关系，不改变任何调度与执行行为。
+

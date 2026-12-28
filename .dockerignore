@@ -1,15 +1,45 @@
-node_modules
-__pycache__
-*.pyc
-.venv
-venv
-.env
-*.db
-*.db.bak
-*.db-shm
-*.db-wal
+# Docker 构建上下文排除（体检 #9）：防止真实数据/密钥/旧件/大模型进镜像。
+# 没有本文件时 COPY calendar_backend/ . 会把 calendar.db 与 .env 一起打进镜像，
+# 与打包目录混入真实数据库是同一类事故。
+
+# 前端：旧 asar、依赖与构建产物（镜像内重新 npm ci + build）
+frontend/app.asar
+frontend/node_modules
+frontend/dist
+frontend/dist-electron
+
+# 后端：真实数据与密钥（绝不进镜像）
+calendar_backend/calendar.db
+calendar_backend/calendar.db.bak
+calendar_backend/*.db
+calendar_backend/*.db-*
+calendar_backend/*.sqlite*
+calendar_backend/.env
+calendar_backend/.env.*
+calendar_backend/saves
+calendar_backend/audio
+calendar_backend/captures
+
+# 后端：开发文件与缓存
+calendar_backend/tests
+calendar_backend/training
+calendar_backend/__pycache__
+calendar_backend/.pytest_cache
+calendar_backend/.venv
+calendar_backend/*.log
+calendar_backend/requirements-dev.txt
+calendar_backend/pytest.ini
+
+# 后端：大模型（云端精简集不含本地 ASR/视觉，模型不应进镜像）
+calendar_backend/models/faster-whisper-medium
+calendar_backend/models/faster-whisper-small
+calendar_backend/models/*.zip
+calendar_backend/funasr_runtime
+
+# 仓库杂项
 .git
-.vscode
 *.md
-dist
-logs
+docs
+tools
+agent-team
+_archive

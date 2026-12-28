@@ -1,25 +1,41 @@
-version: '3.8'
+# 声行 Docker Compose（本机自用 / 云端实验路线）
+# ⚠⚠ 安全红线（体检 #9）：后端 16 组路由无任何鉴权，/api/health 还回 db_path。
+#   - 本文件默认只绑 127.0.0.1，局域网/公网打不进来；改成 0.0.0.0 前必须先加
+#     鉴权（共享令牌中间件）或反向代理（HTTPS + Basic Auth/OAuth），禁止裸奔。
+#   - CORS_ORIGINS 禁止用 * 上云，改成你的真实域名。
+#   - 密钥只从宿主机环境/同目录 .env 注入，不要把真实值写进本文件或提交仓库。
+# 详见 docs/云端部署风险说明.md。
+# 注：旧版 version 字段已过时（Compose V2 会警告），已移除。
 
 services:
   app:
     build: .
     ports:
-      - "${PORT:-8000}:8000"
+      # 默认仅本机可达；确需局域网访问时改 "0.0.0.0:${PORT:-8000}:8000"，
+      # 并先完成上方鉴权/反向代理。
+      - "127.0.0.1:${PORT:-8000}:8000"
     volumes:
       # SQLite 数据持久化（重启不丢数据）
       - ./data:/app/data
     environment:
-      # 12306 查询：自动获取公开会话（零配置可用）
-      #   可选：设置 RAIL_COOKIE=你的Cookie 获取更完整数据
-      - RAIL_COOKIE=${RAIL_COOKIE:-}
-      # CORS（部署时改为你的域名）
-      - CORS_ORIGINS=${CORS_ORIGINS:-*}
       # 数据库路径
       - DB_PATH=/app/data/calendar.db
-      # LLM（可选，AI 分析功能需要）
-      - ANTHROPIC_API_KEY=${ANTHROPIC_API_KEY:-}
-      # 语音识别（可选，阿里云 NLS）
-      - ALI_NLS_APP_KEY=${ALI_NLS_APP_KEY:-}
-      - ALIBABA_ACCESS_KEY_ID=${ALIBABA_ACCESS_KEY_ID:-}
-      - ALIBABA_ACCESS_KEY_SECRET=${ALIBABA_ACCESS_KEY_SECRET:-}
+      # CORS（部署时改为你的域名，逗号分隔；禁止 *）
+      - CORS_ORIGINS=${CORS_ORIGINS:-http://127.0.0.1:8000,http://localhost:8000}
+      # LLM（现代码主路径：智谱/DeepSeek/千问，走 OpenAI 兼容协议）
+      - ZHIPU_API_KEY=${ZHIPU_API_KEY:-}
+      - DEEPSEEK_API_KEY=${DEEPSEEK_API_KEY:-}
+      - QWEN_API_KEY=${QWEN_API_KEY:-}
+      # 千问 TTS（config.py 的 DASHSCOPE_API_KEY）
+      - DASHSCOPE_API_KEY=${DASHSCOPE_API_KEY:-}
+      # 地图/出行（可选，不配自动降级）
+      - AMAP_KEY=${AMAP_KEY:-}
+      - JUHE_FLIGHT_KEY=${JUHE_FLIGHT_KEY:-}
+      - VARIFLIGHT_API_KEY=${VARIFLIGHT_API_KEY:-}
+      # 12306 查询：自动获取公开会话（零配置可用）；
+      # 可选 RAIL_COOKIE 获取更完整数据（敏感凭据，勿外传）
+      - RAIL_COOKIE=${RAIL_COOKIE:-}
+      # ASR：云端精简集无本地 whisper/vosk；走云 ASR 时按后端实际取值设置，
+      # 留空则沿用代码默认（whisper，精简集下会预热失败并降级报错）。
+      # - ASR_BACKEND=${ASR_BACKEND:-}
     restart: unless-stopped

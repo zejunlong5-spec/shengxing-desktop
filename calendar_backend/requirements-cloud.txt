@@ -1,0 +1,44 @@
+# 声行云端 / Docker 精简依赖（2026-12-28 体检 #9 新增）
+# 桌面版全量依赖见 requirements.txt；本文件只保留 API 服务必需项。
+# 去掉的桌面/视觉/本地重包（云端不需要或装不上）：
+#   pywinauto          Windows UI Automation，Linux 不可用
+#   opencv-contrib-python / mediapipe   手语/表情视觉（见下方启动阻塞说明）
+#   vosk / faster-whisper               本地 ASR + 大模型，云端走云 ASR
+#   pyttsx3                             桌面离线 TTS（云端用 edge-tts）
+#   pywebrtc-audio                      WebRTC 音频前端（桌面麦克风链路）
+#
+# ⚠ 启动阻塞：routes/sign.py 顶层导入 sign_hands，后者顶层 import cv2。
+#   用本精简集时整个 FastAPI 会在导入期失败，直到 sign/face 路由改为
+#   可选导入降级（推荐），或改装 opencv-python-headless + mediapipe。
+#   详见 docs/云端部署风险说明.md 第 2 节。不要在未验证时宣称云端一键可用。
+
+# Web 框架
+fastapi==0.115.14
+uvicorn[standard]==0.32.1
+pydantic==2.11.7
+pydantic_core==2.33.2   # 必须 pin！与 requirements.txt 同因（validate_core_schema）
+python-multipart==0.0.20
+sse-starlette==2.1.3
+
+# LLM / NLP
+anthropic==0.40.0
+openai==1.59.9                 # 智谱/DeepSeek/千问均走 OpenAI 兼容协议
+python-dotenv==1.0.1
+dateparser==1.2.0
+borax==4.1.3
+hassil==3.13.1
+
+# 音频基础（转码/归一化，不含本地识别模型）
+pydub==0.25.1
+imageio-ffmpeg==0.8.2
+zhconv==1.4.3
+
+# 出行/加密、站点解析、TTS、日志
+cryptography==51.0.1
+pypinyin==0.55.0
+edge-tts==7.4.2
+loguru==0.7.3
+
+# sign_hands 等模块直接 import numpy；原 requirements 靠 mediapipe/opencv
+# 传递依赖兜底，精简集显式写入，避免上游改依赖就断。
+numpy

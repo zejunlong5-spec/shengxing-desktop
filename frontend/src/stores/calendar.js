@@ -24,8 +24,27 @@ import {
 let _agendaReqSeq = 0
 let _dayReqSeq = 0          // 日日程查询序号：快速切日期时，旧查询不得覆盖最后选择
 let _agendaLastRange = ''   // 上次分析范围；范围变化时清掉旧简报，避免显示上一区间内容
-let _syncInFlight = false   // 启动/上线补同步防重入
-let _onlineUnsub = null     // 「后端上线后补同步」一次性订阅的取消函数
+let _syncActive = false     // syncDatabase 防重入（含探活触发的上线回调）
+let _onlineUnsub = null     // 「后端上线后补同步+回放队列」订阅的取消函数
+let _flushInFlight = false  // pendingSync 回放防重入
+let _enrichReqSeq = 0       // 富化数据请求序号：快速翻月时旧响应不得覆盖新月份
+let _trainReqSeq = 0        // 查车次序号：旧响应不得覆盖新查询
+let _flightReqSeq = 0       // 查航班序号
+let _flightStatusReqSeq = 0 // 航班状态序号
+
+// 后端离线/推送失败时积压的写操作必须持久化：只放内存的话重启即丢，
+// 且旧代码从不回放——离线增删改的日程永远到不了后端，智能助手查不到也删不掉。
+const PENDING_SYNC_KEY = 'shengxing.pendingSync.v1'
+function loadPendingSync() {
+  try {
+    const arr = JSON.parse(localStorage.getItem(PENDING_SYNC_KEY) || '[]')
+    if (!Array.isArray(arr)) return []
+    return arr.filter(i => i && ['create', 'update', 'delete'].includes(i.op) && i.payload)
+  } catch { return [] }
+}
+function savePendingSync(queue) {
+  try { localStorage.setItem(PENDING_SYNC_KEY, JSON.stringify(queue.slice(-100))) } catch { /* 隐私模式忽略 */ }
+}
 let _restoreAsking = false  // 恢复确认弹窗是否正在显示（防多次同步重复弹）
 let _restoreConfirmHandler = null  // 由 App.vue 注册：(count) => Promise<boolean>，true=恢复
 
@@ -79,7 +98,7 @@ export const useCalendarStore = defineStore('calendar', {
     // ---- 同步状态 ----
     synced: false,
     syncError: null,
-    pendingSync: [],   // 后端离线时积压的写操作 [{op, payload}]
+    pendingSync: loadPendingSync(),   // 后端离线时积压的写操作 [{op, payload}]，持久化待上线回放
 
     // ---- 搜索状态 ----
     isSearching: false,       // 是否处于搜索模式
@@ -108,6 +127,7 @@ export const useCalendarStore = defineStore('calendar', {
     homeCity: (typeof localStorage !== 'undefined' && localStorage.getItem('homeCity')) || '北京',
     agendaVisible: false,
     agendaLoading: false,      // 首屏（统计 + 订票计划）加载；本地计算，通常很快
+    agendaOffline: false,      // 上次行程分析因后端离线未执行（面板据此给失败提示而非「选择范围」）
     briefingLoading: false,    // 每日简报独立加载（LLM，可能数秒）
     agendaReport: null,
 
@@ -161,7 +181,7 @@ export const useCalendarStore = defineStore('calendar', {
     },
 
     /** 本地数据库事件总数 */
-    localEventCount() {
+    localEventCount(state) {
       return state.monthEvents.length // 当月事件数（近似）
     },
   },
@@ -173,33 +193,34 @@ export const useCalendarStore = defineStore('calendar', {
      *  Electron 现在让窗口先显示、后端后台慢启动，因此首次离线时注册一次性
      *  「上线后补同步」，避免后端就绪后仍停留在纯本地状态。 */
     async syncDatabase() {
-      this.synced = false
-      this.syncError = null
-      const backend = useBackend()
-      await backend.probe()                       // 探活
-      if (!backend.online.value) {
-        // 离线：直接加载本地，照常用；等后端后台启动完成后自动补一次同步
+      if (_syncActive) return { success: false, skipped: true }
+      _syncActive = true
+      try {
+        this.synced = false
+        this.syncError = null
+        const backend = useBackend()
+        // 常驻订阅（不只首次离线时）：运行中掉线再上线也要补同步+回放积压写操作。
+        // 本次探活自己触发的上线回调会看到 _syncActive 并跳过，由外层统一收尾。
         if (!_onlineUnsub) {
           _onlineUnsub = backend.onOnline(() => {
-            try { _onlineUnsub?.() } catch { /* ignore */ }
-            _onlineUnsub = null
-            if (!_syncInFlight) this.syncDatabase()
+            if (!_syncActive) this.syncDatabase()
           })
         }
-        await this.fetchDayEvents(this.selectedDate)
-        await this.fetchMonthEvents()
-        return { success: false, offline: true, count: await calendarDB.count() }
-      }
-      if (_syncInFlight) return { success: false, skipped: true }
-      _syncInFlight = true
-      try {
+        await backend.probe()                       // 探活
+        if (!backend.online.value) {
+          // 离线：直接加载本地，照常用；后端上线后由上面的订阅自动补一次
+          await this.fetchDayEvents(this.selectedDate)
+          await this.fetchMonthEvents()
+          return { success: false, offline: true, count: await calendarDB.count() }
+        }
         const result = await syncFromBackend()      // 在线：检查本地/后端状态
         if (result.success) {
-          this.synced = true
           if (result.mode === 'needs-restore-confirm' && Array.isArray(result.remote)) {
             await this._askRestore(result)
           }
-          // 三个并行请求（IndexedDB + enrichment HTTP 同时发，不让等完一个再一个）
+          // 回放离线期间积压的增删改（失败保留队列，等下次上线再试，不风暴重试）
+          await this.flushPendingSync()
+          this.synced = this.pendingSync.length === 0
           await Promise.all([
             this.fetchDayEvents(this.selectedDate),
             this.fetchMonthEvents(),
@@ -210,7 +231,7 @@ export const useCalendarStore = defineStore('calendar', {
         }
         return result
       } finally {
-        _syncInFlight = false
+        _syncActive = false
       }
     },
 
@@ -277,6 +298,7 @@ export const useCalendarStore = defineStore('calendar', {
     /** 获取当月日历富化数据（农历、节气、节假日）。
      *  策略：先读 localStorage 缓存（0ms 秒出），同时后台请求后端刷新。 */
     async fetchEnrichment() {
+      const seq = ++_enrichReqSeq
       const key = `${this.viewYear}-${this.viewMonth}`
       if (this.enrichmentKey === key && Object.keys(this.enrichment).length) return // 已缓存
 
@@ -284,8 +306,11 @@ export const useCalendarStore = defineStore('calendar', {
       try {
         const cached = localStorage.getItem(`enrichment:${key}`)
         if (cached) {
-          this.enrichment = JSON.parse(cached)
-          this.enrichmentKey = key
+          const parsed = JSON.parse(cached)
+          if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+            this.enrichment = parsed
+            this.enrichmentKey = key
+          }
         }
       } catch { /* 隐私模式忽略 */ }
 
@@ -294,7 +319,8 @@ export const useCalendarStore = defineStore('calendar', {
       if (!backend.online.value) return
       try {
         const res = await getCalendarEnrichment(this.viewYear, this.viewMonth)
-        const data = res.data || {}
+        if (seq !== _enrichReqSeq) return // 已翻到别的月份，旧响应不覆盖
+        const data = (res.data && typeof res.data === 'object' && !Array.isArray(res.data)) ? res.data : {}
         this.enrichment = data
         this.enrichmentKey = key
         try { localStorage.setItem(`enrichment:${key}`, JSON.stringify(data)) } catch {}
@@ -368,22 +394,25 @@ export const useCalendarStore = defineStore('calendar', {
     // ─── 事件变更（本地为真相，后端尽力同步）─────────────────
 
     /** 创建：先写本地（立即可见），再尽力推后端 */
-    async createEvent(data) {
+    async createEvent(data, opts = {}) {
       const event = makeLocalEvent(data)          // 前端生成 id + 三个口子
       await calendarDB.putEvent(event)            // ① 本地为真相
       this.fetchDayEvents(this.selectedDate)      // ② 立即刷新视图
       this.fetchMonthEvents()
 
-      // ③ 尽力推后端（在线才推；失败不影响本地，入待同步队列）
-      this._pushToBackend('create', event)
+      // ③ 尽力推后端（在线才推；失败不影响本地，入待同步队列上线回放）
+      // opts.force：用户已确认时段冲突，推后端时带 force，避免后端 409 后永远同步不上
+      this._pushToBackend('create', { ...event, _force: !!opts.force })
       return { data: event }                      // 保持原返回结构（res.data）
     },
 
     /** 更新：先改本地，再尽力推后端 */
-    async updateEvent(id, data) {
+    async updateEvent(id, data, opts = {}) {
       const cur = await calendarDB.getEventById(id)
       if (!cur) return { data: null }
-      const event = { ...cur, ...data, updated_at: nowISO() }  // 刷新 updated_at
+      // 调用方若误带 id/backend_id 不得覆盖本地主键与后端映射
+      const { id: _ignoreId, backend_id: _ignoreBid, ...fields } = data || {}
+      const event = { ...cur, ...fields, updated_at: nowISO() }  // 刷新 updated_at
       // 改了日期/时间 → 重置 reminded（与后端 Day1 行为一致）
       if (data.event_date !== undefined || data.event_time !== undefined) {
         event.reminded = false
@@ -391,7 +420,7 @@ export const useCalendarStore = defineStore('calendar', {
       await calendarDB.putEvent(event)
       this.fetchDayEvents(this.selectedDate)
       this.fetchMonthEvents()
-      this._pushToBackend('update', { ...event, _before: cur })
+      this._pushToBackend('update', { ...event, _before: cur, _force: !!opts.force })
       return { data: event }
     },
 
@@ -407,49 +436,114 @@ export const useCalendarStore = defineStore('calendar', {
       return { data: { id } }
     },
 
-    /** 内部：尽力把写操作推后端；后端离线则入待同步队列，吞掉错误 */
-    async _pushToBackend(op, payload) {
+    /** 入待同步队列并持久化；同事件同类操作只保留最新一条，避免队列膨胀与旧值覆盖新值。 */
+    _queuePending(op, payload) {
+      const id = payload?.id
+      if (op === 'delete' && payload?.backendId == null && id != null) {
+        // 从未同步到后端的事件被删：撤销其排队中的 create/update，无需再通知后端
+        const hadCreate = this.pendingSync.some(i => i.op === 'create' && i.payload?.id === id)
+        this.pendingSync = this.pendingSync.filter(
+          i => !(i.payload?.id === id && (i.op === 'create' || i.op === 'update')))
+        if (hadCreate) {
+          savePendingSync(this.pendingSync)
+          this.synced = this.pendingSync.length === 0
+          return
+        }
+      }
+      if (op !== 'delete' && id != null) {
+        this.pendingSync = this.pendingSync.filter(i => !(i.op === op && i.payload?.id === id))
+      }
+      this.pendingSync.push({ op, payload })
+      if (this.pendingSync.length > 100) this.pendingSync = this.pendingSync.slice(-100)
+      savePendingSync(this.pendingSync)
+      this.synced = false
+    },
+
+    /**
+     * 内部：尽力把写操作推后端。返回 true=后端已确认（或确证无需同步），
+     * false=失败已入队（fromQueue 回放时不重复入队，由 flush 保留队首待下次上线）。
+     */
+    async _pushToBackend(op, payload, opts = {}) {
       const backend = useBackend()
       if (!backend.online.value) {
-        this.pendingSync.push({ op, payload })
-        this.synced = false
-        return
+        if (!opts.fromQueue) this._queuePending(op, payload)
+        return false
       }
       try {
         // 本地为真相，后端只是尽力备份：同步失败静默，不弹「网络异常」打扰用户
-        if (op === 'create') {
-          const res = await apiCreateEvent(payload, false, true)
-          const bid = res?.data?.id
-          if (bid != null && payload.id != null) {
-            const cur = await calendarDB.getEventById(payload.id)
-            if (cur && cur.backend_id !== bid) {
-              await calendarDB.putEvent({ ...cur, backend_id: bid })
-            }
+        if (op === 'create' || op === 'update') {
+          // 以本地最新记录为准（排队期间可能又改过）；本地已删则无需同步
+          const cur = payload?.id != null ? await calendarDB.getEventById(payload.id) : null
+          if (!cur && opts.fromQueue) return true
+          const ev = cur || payload
+          const fields = {
+            title: ev.title,
+            description: ev.description,
+            event_date: ev.event_date,
+            event_time: ev.event_time,
+            category: ev.category,
+            reminder: ev.reminder,
           }
-        } else if (op === 'update') {
-          const bid = await this._resolveBackendId(payload._before || payload)
+          let bid = ev.backend_id ?? (/^\d+$/.test(String(ev.id ?? '')) ? Number(ev.id) : null)
+          if (op === 'update' && bid == null) bid = await this._resolveBackendId(payload._before || ev)
           if (bid != null) {
-            const fields = {
-              title: payload.title,
-              description: payload.description,
-              event_date: payload.event_date,
-              event_time: payload.event_time,
-              category: payload.category,
-              reminder: payload.reminder,
+            await apiUpdateEvent(bid, fields, !!payload._force, true)
+          } else {
+            // create，或 update 时后端尚无此记录（离线新建后又改）：按新建推。
+            // 回放时先按内容反查，防止上次推送成功但响应丢失造成后端重复记录。
+            if (opts.fromQueue) bid = await this._resolveBackendId(ev)
+            if (bid != null) {
+              if (cur && cur.backend_id !== bid) {
+                await calendarDB.putEvent({ ...cur, backend_id: bid })
+              }
+            } else {
+              const res = await apiCreateEvent(fields, !!payload._force, true)
+              const newBid = res?.data?.id
+              if (newBid != null && ev.id != null) {
+                const latest = await calendarDB.getEventById(ev.id)
+                if (latest && latest.backend_id !== newBid) {
+                  await calendarDB.putEvent({ ...latest, backend_id: newBid })
+                }
+              }
             }
-            await apiUpdateEvent(bid, fields, false, true)
           }
         } else if (op === 'delete') {
           const bid = payload.backendId ?? await this._resolveBackendId(payload.snapshot)
           if (bid != null) await apiDeleteEvent(bid, true)
         }
-        this.synced = true
+        this.synced = this.pendingSync.length === 0
+        return true
       } catch (err) {
         // 404：后端已无此记录（可能已被 agent/其他入口删掉），无需重试
-        if (err?.response?.status === 404) { this.synced = true; return }
-        this.pendingSync.push({ op, payload })   // 推失败也不影响本地
+        if (err?.response?.status === 404) return true
+        // 无响应=后端可能中途挂了：触发探活，让横幅/在线状态及时更新（而不是一直假装在线）
+        if (!err?.response) backend.probe()
+        if (!opts.fromQueue) this._queuePending(op, payload)
         this.synced = false
+        return false
       }
+    },
+
+    /** 后端上线后顺序回放积压写操作；任一条失败即停（保序），等下次上线再试。 */
+    async flushPendingSync() {
+      const backend = useBackend()
+      if (!backend.online.value || _flushInFlight || !this.pendingSync.length) return 0
+      _flushInFlight = true
+      let done = 0
+      try {
+        while (this.pendingSync.length && backend.online.value) {
+          const item = this.pendingSync[0]
+          const ok = await this._pushToBackend(item.op, item.payload, { fromQueue: true })
+          if (!ok) break
+          this.pendingSync.shift()
+          savePendingSync(this.pendingSync)
+          done += 1
+        }
+      } finally {
+        _flushInFlight = false
+        this.synced = this.pendingSync.length === 0
+      }
+      return done
     },
 
     /** 解析某条本地事件对应的后端整数 id；老记录无 backend_id 时按内容反查并回填。 */
@@ -692,7 +786,8 @@ export const useCalendarStore = defineStore('calendar', {
      *  简报失败不弹全局 toast（silent），保留上一次简报；序号防止旧响应覆盖新范围。 */
     async runAgenda({ start_date, end_date } = {}) {
       const backend = useBackend()
-      if (!backend.online.value) { this.agendaReport = null; return }
+      if (!backend.online.value) { this.agendaReport = null; this.agendaOffline = true; return }
+      this.agendaOffline = false
       const s = start_date || dayjs().format('YYYY-MM-DD')
       const e = end_date || s
       const seq = ++_agendaReqSeq
@@ -764,7 +859,7 @@ export const useCalendarStore = defineStore('calendar', {
       if (this.trainCountries.length && !force) return
       try {
         const res = await getCountries('train')
-        const list = res.data || []
+        const list = Array.isArray(res.data) ? res.data : []
         const before = this.trainCountries.map((c) => c.name).join(',')
         const after = list.map((c) => c.name).join(',')
         if (before !== after) {
@@ -782,7 +877,7 @@ export const useCalendarStore = defineStore('calendar', {
       if (this.trainCitiesByCountry[country]?.length) return
       try {
         const res = await getTrainCities(country)
-        this.trainCitiesByCountry = { ...this.trainCitiesByCountry, [country]: res.data || [] }
+        this.trainCitiesByCountry = { ...this.trainCitiesByCountry, [country]: Array.isArray(res.data) ? res.data : [] }
       } catch { /* 拦截器已 toast */ }
     },
 
@@ -795,7 +890,7 @@ export const useCalendarStore = defineStore('calendar', {
       if (this.trainStationsCache[key]) return this.trainStationsCache[key]
       try {
         const res = await getStationsByCity(city, country)
-        const stations = res.data || []
+        const stations = Array.isArray(res.data) ? res.data : []
         this.trainStationsCache[key] = stations
         return stations
       } catch {
@@ -811,7 +906,7 @@ export const useCalendarStore = defineStore('calendar', {
       if (this.airportCountries.length && !force) return
       try {
         const res = await getCountries('airport')
-        const list = res.data || []
+        const list = Array.isArray(res.data) ? res.data : []
         const before = this.airportCountries.map((c) => c.name).join(',')
         const after = list.map((c) => c.name).join(',')
         if (before !== after) {
@@ -829,7 +924,7 @@ export const useCalendarStore = defineStore('calendar', {
       if (this.airportCitiesByCountry[country]?.length) return
       try {
         const res = await getAirportCities(country)
-        this.airportCitiesByCountry = { ...this.airportCitiesByCountry, [country]: res.data || [] }
+        this.airportCitiesByCountry = { ...this.airportCitiesByCountry, [country]: Array.isArray(res.data) ? res.data : [] }
       } catch { /* 拦截器已 toast */ }
     },
 
@@ -842,7 +937,7 @@ export const useCalendarStore = defineStore('calendar', {
       if (this.airportStationsCache[key]) return this.airportStationsCache[key]
       try {
         const res = await getAirportsByCity(city, country)
-        const list = res.data || []
+        const list = Array.isArray(res.data) ? res.data : []
         this.airportStationsCache[key] = list
         return list
       } catch {
@@ -865,26 +960,50 @@ export const useCalendarStore = defineStore('calendar', {
     },
 
     async runTrainQuery({ from_station, to_station, start_date, end_date } = {}) {
+      if (!from_station || !to_station) return
       const backend = useBackend()
-      if (!backend.online.value || !from_station || !to_station) return
+      const seq = ++_trainReqSeq
+      if (!backend.online.value) {
+        // 离线点查询不能毫无反应，也不能留着上次结果冒充这次的
+        this.trainQueryResults = {
+          query_status: 'query_failed',
+          hint: '连不上本地服务，暂时查不了车次；请确认声行已完整启动后重试',
+          days: [],
+        }
+        return
+      }
       this.trainQueryLoading = true
       // from_station/to_station 是接口查询值（城市名或电报码），不一定是下拉框的
       // 车站选择值。不能在这里覆盖 trainFromStation，否则“全市各站”会被写成城市名，
       // 下次面板恢复时又可能静默落到某个具体车站。
       try {
         const res = await queryTrains({ from_station, to_station, start_date, end_date })
+        if (seq !== _trainReqSeq) return
         this.trainQueryResults = res.data
       } catch {
-        // 拦截器已 toast
+        if (seq !== _trainReqSeq) return
+        // 失败必须替换旧结果并明说未确认，不能让上次车次看起来像这次查到的
+        this.trainQueryResults = {
+          query_status: 'query_failed',
+          hint: '车次查询失败，未能确认是否有车次；请稍后重试',
+          days: [],
+        }
       } finally {
-        this.trainQueryLoading = false
+        if (seq === _trainReqSeq) this.trainQueryLoading = false
       }
     },
 
     /** 查询航班（第三方机票 API，按机场三字码 + 日期） */
     async searchFlights(fromCode, toCode, date) {
       const backend = useBackend()
-      if (!backend.online.value) return
+      const seq = ++_flightReqSeq
+      if (!backend.online.value) {
+        this.flightResults = []
+        this.flightWarning = ''
+        this.flightQueried = true
+        this.flightError = '连不上本地服务，暂时查不了航班；请确认声行已完整启动后重试'
+        return
+      }
       this.flightLoading = true
       this.flightError = ''
       this.flightWarning = ''
@@ -892,8 +1011,9 @@ export const useCalendarStore = defineStore('calendar', {
       this.flightQueried = true
       try {
         const res = await searchFlightsApi(fromCode, toCode, date)
+        if (seq !== _flightReqSeq) return
         const d = res.data || {}
-        this.flightResults = d.flights || []
+        this.flightResults = Array.isArray(d.flights) ? d.flights : []
         if (d.query_status === 'partial_failure') {
           this.flightWarning = d.hint || '部分机场航线查询失败，以下仅覆盖成功返回的组合'
           this.flightError = ''
@@ -907,22 +1027,29 @@ export const useCalendarStore = defineStore('calendar', {
           this.flightWarning = ''
         }
       } catch {
-        this.flightError = '机票查询失败，请稍后重试'
+        if (seq === _flightReqSeq) this.flightError = '机票查询失败，未能确认是否有航班；请稍后重试'
       } finally {
-        this.flightLoading = false
+        if (seq === _flightReqSeq) this.flightLoading = false
       }
     },
 
     /** 查询航班实时状态（航班号含航司二字码 + 日期，飞常准） */
     async queryFlightStatus(flightNo, date) {
       const backend = useBackend()
-      if (!backend.online.value) return
+      const seq = ++_flightStatusReqSeq
+      if (!backend.online.value) {
+        this.flightStatus = null
+        this.flightStatusQueried = true
+        this.flightStatusError = '连不上本地服务，暂时查不了航班状态；请确认声行已完整启动后重试'
+        return
+      }
       this.flightStatusLoading = true
       this.flightStatusError = ''
       this.flightStatus = null
       this.flightStatusQueried = true
       try {
         const res = await queryFlightStatusApi(flightNo, date)
+        if (seq !== _flightStatusReqSeq) return
         const d = res.data || {}
         if (d.error) {
           this.flightStatusError = d.error
@@ -933,9 +1060,9 @@ export const useCalendarStore = defineStore('calendar', {
           this.flightStatus = d
         }
       } catch {
-        this.flightStatusError = '航班状态查询失败，请稍后重试'
+        if (seq === _flightStatusReqSeq) this.flightStatusError = '航班状态查询失败，未能确认航班动态；请稍后重试'
       } finally {
-        this.flightStatusLoading = false
+        if (seq === _flightStatusReqSeq) this.flightStatusLoading = false
       }
     },
   },

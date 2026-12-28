@@ -114,12 +114,9 @@ python "E:\OneDrive\文档\Trae-CN\default\.trae\skills\shengxing-memory-trainer
 - [ ] 文档夸大用语 18 处命中多为旧稿/改稿输入；项目 README 命中是免责声明（"不是完整无障碍读屏器"），属误报
 
 <!-- ROLE_GUARDIAN:BEGIN -->
-## 角色守护快照（2026-12-22 00:56:46）
+## 角色守护快照（2026-12-29 01:43:24）
 
-- 角色数: 18，Skill 数: 31
-- 发现问题: 4 项
+- 角色数: 18，Skill 数: 42
+- 发现问题: 1 项
   - 角色 computer-function-check.md 缺少 frontmatter
-  - Skill shengxing-architect-pipeline 未绑定任何角色
-  - Skill shengxing-computer-automation 未绑定任何角色
-  - Skill shengxing-computer-function-check 未绑定任何角色
 <!-- ROLE_GUARDIAN:END -->

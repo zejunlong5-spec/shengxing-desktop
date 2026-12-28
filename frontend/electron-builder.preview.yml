@@ -10,6 +10,8 @@ files:
   - electron/**/*
   - "!**/node_modules/*/{test,__tests__,tests,powered-test,example,examples}/**"
   - "!electron/**/*.test.cjs"
+  - "!electron/**/*.test.js"
+  - "!electron/**/*.test.mjs"
   - "!**/*.{iml,o,hprof,orig,pyc,pyo,rbc,swp,csproj,sln,xproj}"
 extraMetadata:
   main: electron/main.cjs
@@ -36,6 +38,8 @@ extraResources:
       - "!**/pip-*.dist-info/**"
       - "!**/setuptools/**"
       - "!**/setuptools-*.dist-info/**"
+      - "!**/*.db"
+      - "!**/.env*"
       - "!**/tests/**"
       - "!**/test/**"
       - "!**/__pycache__/**"
@@ -65,6 +69,8 @@ extraResources:
       - "!**/models/faster-whisper-medium/**"
       - "!**/models/**/*.zip"
       - "!**/net_test.txt"
+      - "!**/requirements-dev.txt"
+      - "!**/pytest.ini"
 win:
   target:
     - target: dir

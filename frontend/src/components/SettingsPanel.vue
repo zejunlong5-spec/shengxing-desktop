@@ -11,7 +11,8 @@
       <div
         class="mode-card"
         :class="{ active: settings.mode === 'standard' }"
-        @click="chooseMode('standard')"
+        role="button" tabindex="0" :aria-pressed="settings.mode === 'standard'" aria-label="标准模式：完整月历和全部功能"
+        @click="chooseMode('standard')" @keyup.enter="chooseMode('standard')" @keyup.space.prevent="chooseMode('standard')"
       >
         <div class="mode-name">标准模式</div>
         <div class="mode-desc">普通用户默认，界面与功能完整呈现。</div>
@@ -19,7 +20,8 @@
       <div
         class="mode-card care"
         :class="{ active: settings.mode === 'care' }"
-        @click="chooseMode('care')"
+        role="button" tabindex="0" :aria-pressed="settings.mode === 'care'" aria-label="安心模式：大字、极简、全程语音反馈"
+        @click="chooseMode('care')" @keyup.enter="chooseMode('care')" @keyup.space.prevent="chooseMode('care')"
       >
         <div class="mode-name">安心模式</div>
         <div class="mode-desc">适合老人与视障朋友：大字、极简、全程语音反馈。</div>
@@ -194,6 +196,7 @@ function closePanel() {
 function chooseMode(mode) {
   if (settings.mode === mode) return
   settings.setMode(mode)
+  if (mode === 'care' && settings.speechVolume === 0) settings.setSpeechVolume(80)
   if (settings.auditoryFeedback) {
     cue.success()
   }

@@ -100,7 +100,7 @@
 import { ref, computed } from 'vue'
 import { ElMessage } from 'element-plus'
 import { useCalendarStore } from '@/stores/calendar'
-import { updateEvent } from '@/api'
+import { calendarDB } from '@/db'
 
 const store = useCalendarStore()
 const processing = ref(false)
@@ -144,6 +144,33 @@ const summaryText = computed(() => {
   return `已删除 ${deleted} 个事件，跳过 ${skipped} 个`
 })
 
+// 批量修改走本地优先：候选 id 可能是后端整数 id，本地记录可能是 UUID+backend_id，
+// 先定位本地记录再走 store.updateEvent（本地立即生效、后端尽力同步）。
+// 旧实现直连后端 API：改完本地 IndexedDB 仍是旧值，日历显示不更新，离线则直接失败。
+async function resolveLocal(ev) {
+  const all = await calendarDB.getAllEvents()
+  return all.find(e => String(e.id) === String(ev.id))
+    || all.find(e => e.backend_id != null && String(e.backend_id) === String(ev.id))
+    || null
+}
+
+async function applyBatchDelete(ev) {
+  const local = await resolveLocal(ev)
+  await store.deleteEvent(local ? local.id : ev.id)
+}
+
+async function applyBatchUpdate(ev) {
+  const payload = {
+    event_date: ev.new_date || ev.event_date,
+    event_time: ev.new_time || ev.event_time,
+    title: ev.title,
+  }
+  const local = await resolveLocal(ev)
+  if (!local) throw new Error('local event not found')
+  const res = await store.updateEvent(local.id, payload, { force: true })
+  if (!res?.data) throw new Error('local event not found')
+}
+
 // ── 操作方法 ──────────────────────────────────────────────────────
 
 /** 确认当前事件 */
@@ -154,16 +181,10 @@ async function handleConfirm() {
   processing.value = true
   try {
     if (isUpdate.value) {
-      // 修改：调用 update API
-      const payload = {
-        event_date: ev.new_date || ev.event_date,
-        event_time: ev.new_time || ev.event_time,
-        title: ev.title,
-      }
-      await updateEvent(ev.id, payload)
+      await applyBatchUpdate(ev)
     } else {
       // 删除
-      await store.deleteEvent(ev.id)
+      await applyBatchDelete(ev)
     }
     store.advanceBatch('deleted')
   } catch (err) {
@@ -189,14 +210,9 @@ async function handleDeleteAllRemaining() {
   for (const ev of remaining) {
     try {
       if (isUpdate.value) {
-        const payload = {
-          event_date: ev.new_date || ev.event_date,
-          event_time: ev.new_time || ev.event_time,
-          title: ev.title,
-        }
-        await updateEvent(ev.id, payload)
+        await applyBatchUpdate(ev)
       } else {
-        await store.deleteEvent(ev.id)
+        await applyBatchDelete(ev)
       }
       store.advanceBatch('deleted')
     } catch (err) {

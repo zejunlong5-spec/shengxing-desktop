@@ -13,7 +13,7 @@
   <div class="sign-panel">
     <header class="sp-header">
       <div class="sp-header-right">
-        <span class="sp-status" :class="statusOk ? 'ok' : 'bad'">
+        <span class="sp-status" :class="statusOk ? 'ok' : 'bad'" role="status">
           {{ statusOk ? '引擎就绪' : (status.error || '引擎未就绪') }}
         </span>
         <span v-if="isStreaming" class="sp-fps" :title="'目标 ' + targetFPS + ' fps'">
@@ -145,7 +145,7 @@
           </div>
         </div>
 
-        <div class="sp-status-bar" :class="{ warn: status.error }">
+        <div class="sp-status-bar" :class="{ warn: status.error }" role="status">
           <template v-if="status.error">
             ⚠️ 引擎异常：{{ status.error }}
           </template>
@@ -162,7 +162,7 @@
 </template>
 
 <script setup>
-import { ref, reactive, onMounted, onBeforeUnmount } from 'vue'
+import { ref, reactive, computed, onMounted, onBeforeUnmount } from 'vue'
 import { ElMessage } from 'element-plus'
 import { getSignStatus, detectSignFrame } from '@/api'
 
@@ -193,7 +193,8 @@ const canvasEl   = ref(null)
 const cameraWrap = ref(null)
 
 const status   = reactive({ available: false, error: null, mediapipe_version: null, task_size_bytes: 0 })
-const statusOk = () => status.available && !status.error
+// 必须是 computed：写成普通函数时模板里 statusOk 永远为真，会出现「引擎就绪」与「引擎异常」同屏。
+const statusOk = computed(() => !!status.available && !status.error)
 
 const isStreaming = ref(false)
 const starting    = ref(false)
@@ -241,8 +242,7 @@ onMounted(async () => {
   } catch (e) {
     status.error = e?.message || '探测失败'
   }
-  // 打开面板就扫描摄像头（需要用户先点一次才授权）
-  scanDevices()
+  // 不在打开面板时自动枚举摄像头（会弹警告 toast 吓人）；点「开摄像头/扫描」时再枚举。
 })
 
 onBeforeUnmount(() => {
@@ -257,7 +257,7 @@ onBeforeUnmount(() => {
  * 每步失败都会收集错误原因，最后一起显示给用户
  */
 async function startCamera() {
-  if (!statusOk()) {
+  if (!statusOk.value) {
     ElMessage.warning('手语引擎不可用，请先启动后端或检查 MediaPipe 依赖')
     return
   }

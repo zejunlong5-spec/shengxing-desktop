@@ -5,6 +5,13 @@
 #   .\test-regression.ps1
 #   .\test-regression.ps1 -BackendOnly
 #   .\test-regression.ps1 -FrontendOnly
+#
+# Suites: backend pytest + frontend Vitest (src) + pet Vitest (electron/pet)
+#         + Electron main-process node:test.
+# Known failures (2026-12-28 audit #15, see docs (test matrix doc)):
+#   Electron 38 cases, 2 platform-coupled failures on Linux
+#   (computerControl path joining; screenRecorder top-level require electron).
+#   Do not mask them by weakening assertions.
 param(
   [switch]$BackendOnly,
   [switch]$FrontendOnly
@@ -59,6 +66,9 @@ if (-not $BackendOnly) {
     Push-Location $frontend
     try {
       Invoke-NativeRegressionCommand { & npm.cmd test }
+      if ($LASTEXITCODE -ne 0) { $failed = $true }
+      Write-Host "`n=== Electron pet Vitest (electron/pet) ===" -ForegroundColor Cyan
+      Invoke-NativeRegressionCommand { & npm.cmd run test:pet }
       if ($LASTEXITCODE -ne 0) { $failed = $true }
       Write-Host "`n=== Electron main-process node:test ===" -ForegroundColor Cyan
       Invoke-NativeRegressionCommand { & npm.cmd run test:electron }

@@ -80,6 +80,7 @@ _PYTHON_PATH_WHITELIST = (
     'shengxing', 'timeplay', 'calendar_backend', 'agent-team',
     'python-runtime', '.venv', 'llama', 'llama.cpp', 'llama-cpp',
     'ollama', 'llama_factory', 'llama-factory', 'funasr',
+    'uv\\python', 'cpython-3',  # uv 管理的解释器（声行 .venv 底层就是它，必须放过）
 )
 _CONSOLE_KILL_TARGETS = {
     'conhost.exe', 'cmd.exe', 'powershell.exe', 'pwsh.exe',

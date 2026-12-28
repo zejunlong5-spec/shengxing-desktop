@@ -38,6 +38,11 @@ PY = _silent_python()
 CREATE_NO_WINDOW = 0x08000000
 
 ROUND_INTERVAL = 60
+
+# 冻结期安全开关（2026-12-28 接手 AI 加）：默认禁止自动 git push、改文档、
+# 重打 asar，避免提交前被自动覆盖口径或推走未定稿改动。只读巡检照常跑。
+# 恢复完整自动化：设 SHENGXING_TEAM_ALLOW_WRITE=1 后重启守护。
+ALLOW_WRITE = os.environ.get("SHENGXING_TEAM_ALLOW_WRITE", "0") == "1"
 DEEP_ROLES = [
     ("语音体验官", os.path.join(SKILLS, "shengxing-voice-check", "scripts", "voice_check.py")),
     ("安全审计师", os.path.join(SKILLS, "shengxing-security-audit", "scripts", "security_audit.py")),
@@ -227,7 +232,7 @@ def round_once(state):
         for l in bad[:5]:
             emit_event("后端工程师", "WARN", l)
         # 弹窗盯哨：同样每 5 轮
-        code_pw, out_pw = run_py(os.path.join(SKILLS, "shengxing-watchdog", "scripts", "popup_watcher.py"), timeout=15)
+        code_pw, out_pw = run_py(os.path.join(SKILLS, "shengxing-watchdog", "scripts", "popup_watcher.py"), ["--no-kill"], timeout=15)
         pw_lines = [l.strip() for l in out_pw.splitlines() if l.startswith("[WARN]")]
         roles["弹窗盯哨"] = {"ts": now(), "status": "WARN" if pw_lines else "OK",
                               "detail": f"异常弹窗 {len(pw_lines)} 个" if pw_lines else "无异常弹窗"}
@@ -253,10 +258,14 @@ def round_once(state):
     # 差 > 60s 才打，否则跳过（零开销）
     # 打了只覆盖 asar，不 kill 声行 — 用户下次启动就是新版
     if rnd % 5 == 0:
-        code_bp, out_bp = run_py(BUILD_AND_PACK, timeout=180, label='版本自动更新')
-        roles["版本更新"] = {"ts": now(), "status": "OK" if code_bp == 0 else "WARN",
-                             "detail": (out_bp.strip().splitlines() or [""])[-1][:100]
-                                       if out_bp.strip() else ("OK" if code_bp == 0 else "FAIL")}
+        if ALLOW_WRITE:
+            code_bp, out_bp = run_py(BUILD_AND_PACK, timeout=180, label='版本自动更新')
+            roles["版本更新"] = {"ts": now(), "status": "OK" if code_bp == 0 else "WARN",
+                                 "detail": (out_bp.strip().splitlines() or [""])[-1][:100]
+                                           if out_bp.strip() else ("OK" if code_bp == 0 else "FAIL")}
+        else:
+            roles["版本更新"] = {"ts": now(), "status": "SKIP",
+                                 "detail": "冻结期：自动重打已禁用（SHENGXING_TEAM_ALLOW_WRITE=1 可开）"}
 
     # 前端静态探测 + QA 实时回归（每 30 轮）
     if rnd == 6 or rnd % 30 == 0:
@@ -321,13 +330,17 @@ def round_once(state):
         code, out = run_py(cleaner, ["--clean"])
         roles["清理师"] = {"ts": now(), "status": "OK" if code == 0 else "WARN", "detail": "安全清理白名单缓存"}
     if rnd == 5 or rnd % 30 == 0:
-        run_py(cleaner, ["--organize", "--apply"])
-        code_doc, out_doc = run_py(cleaner, ["--doc-sync"], timeout=60)
-        roles["文档同步"] = {"ts": now(), "status": "OK" if code_doc == 0 else "WARN",
-                             "detail": (out_doc.strip().splitlines() or [""])[-1][:80]}
-        code, out = run_py(cleaner, ["--push"], timeout=120)
-        roles["清理师·整理推送"] = {"ts": now(), "status": "OK" if code == 0 else "WARN",
-                                    "detail": "整理目录 + 文档同步 + git push" if code == 0 else out.strip()[-80:]}
+        if ALLOW_WRITE:
+            run_py(cleaner, ["--organize", "--apply"])
+            code_doc, out_doc = run_py(cleaner, ["--doc-sync"], timeout=60)
+            roles["文档同步"] = {"ts": now(), "status": "OK" if code_doc == 0 else "WARN",
+                                 "detail": (out_doc.strip().splitlines() or [""])[-1][:80]}
+            code, out = run_py(cleaner, ["--push"], timeout=120)
+            roles["清理师·整理推送"] = {"ts": now(), "status": "OK" if code == 0 else "WARN",
+                                        "detail": "整理目录 + 文档同步 + git push" if code == 0 else out.strip()[-80:]}
+        else:
+            roles["文档同步"] = {"ts": now(), "status": "SKIP",
+                                 "detail": "冻结期：整理目录/文档同步/git push 已禁用"}
         # 版本守护：每 30 轮，对比本地 HEAD vs 远端 origin/main
         code_vs, out_vs = run_py(os.path.join(SKILLS, "shengxing-release-manager", "scripts", "version_sync.py"), timeout=20)
         # 关键字判断：明确匹配"落后"二字，避免把 API 403 警告误判成版本落后

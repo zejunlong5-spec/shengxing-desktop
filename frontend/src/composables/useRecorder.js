@@ -148,6 +148,11 @@ export function useRecorder(options = {}) {
             }
             case 'error': {
               console.warn('[ws-stream] error:', msg.msg)
+              // 失败必须有用户可见反馈，不能只打控制台：说明已降级、给出下一步。
+              ElMessage({
+                type: 'warning', duration: 6000, showClose: true,
+                message: '实时语音识别暂时不可用，已改用录完后识别。如果一直没反应，请检查麦克风权限和本地服务，或先打字输入。',
+              })
               _wsFallback = true
               if (_onWsFinal) { const cb = _onWsFinal; _onWsFinal = null; cb(null) }
               break
@@ -349,7 +354,12 @@ export function useRecorder(options = {}) {
         })
       } catch (err) {
         if (generation === _generation) {
-          ElMessage.warning(err?.name === 'NotAllowedError' ? '请允许麦克风权限后重试' : '无法访问麦克风')
+          const message = err?.name === 'NotAllowedError'
+            ? '麦克风权限未开启：请在 Windows 设置 → 隐私和安全性 → 麦克风里允许桌面应用访问，再点一次麦克风；也可以先打字输入。'
+            : err?.name === 'NotFoundError'
+              ? '没有找到麦克风：请插好耳机或麦克风，确认 Windows 声音设置里能看到它，再点一次；也可以先打字输入。'
+              : '麦克风暂时用不了：可能被其他程序占用，请关掉占用麦克风的程序后重试；也可以先打字输入。'
+          ElMessage({ type: 'warning', duration: 7000, showClose: true, message })
           store.setVoiceState('idle')
         }
         return null
@@ -367,7 +377,7 @@ export function useRecorder(options = {}) {
 
       let recorder
       try { recorder = new MediaRecorder(stream, { mimeType: _mime() }) }
-      catch { ElMessage.error('录音器启动失败'); _cleanupOnFail(); return null }
+      catch { ElMessage({ type: 'error', duration: 6000, showClose: true, message: '录音没能启动：请检查麦克风是否被占用或权限是否开启，再试一次；也可以先打字输入。' }); _cleanupOnFail(); return null }
       mediaRecorder = recorder
       recorder.ondataavailable = (e) => { if (generation === _generation && e.data.size > 0) chunks.push(e.data) }
       recorder.onerror = () => { }
@@ -465,7 +475,7 @@ export function useRecorder(options = {}) {
       }
 
       try { recorder.start() }
-      catch { ElMessage.error('录音器启动失败'); _cleanupOnFail(); return null }
+      catch { ElMessage({ type: 'error', duration: 6000, showClose: true, message: '录音没能启动：请检查麦克风是否被占用或权限是否开启，再试一次；也可以先打字输入。' }); _cleanupOnFail(); return null }
 
       maxDurationTimer = setTimeout(() => {
         if (generation === _generation && store.voiceState === 'recording') {
@@ -484,7 +494,7 @@ export function useRecorder(options = {}) {
   function _cleanupOnFail() {
     _stopVolumeMonitor(); releaseStream()
     _resolveCompletion?.(null); _completion = null; _resolveCompletion = null; _stopping = false
-    mediaRecorder = null; if (mediaRecorder) try { mediaRecorder.stop() } catch {}
+    if (mediaRecorder) { const r = mediaRecorder; mediaRecorder = null; try { if (r.state === 'recording') r.stop() } catch {} }
     store.setVoiceState('idle')
   }
 

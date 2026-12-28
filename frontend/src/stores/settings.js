@@ -30,7 +30,8 @@ const DEFAULTS = {
   contextVoice: false,       // 「我在哪」上下文语音
   confirmGate: true,         // 危险操作确认闸门（全局默认开）
   auditoryFeedback: true,    // 操作听觉反馈（全局默认开）
-  speechVolume: 0,           // 默认静音，用户可在设置面板手动开启
+  speechVolume: 80,          // 默认可听见（80%）；老存档已保存的音量不受影响
+  onboarded: false,          // 是否完成首启模式选择+三步引导（老存档视为已完成，见 load）
   minimalHome: false,        // 极简主页（两大入口）
   quickActions: false,       // 常用需求大按钮
   errorSuggestions: false,   // 出错给可点的下一步
@@ -79,6 +80,9 @@ function load() {
     return {
       ...DEFAULTS,
       ...parsed,
+      // 老存档没有 onboarded 字段：已经在用的人不该被首启引导打扰，视为已完成。
+      // 只有全新安装（无存档）或明确存了 onboarded:false 时才弹首启选择。
+      onboarded: parsed.onboarded === undefined ? true : parsed.onboarded === true,
       speechVolume: normalizeSpeechVolume(parsed.speechVolume),
       newsEnabled: parsed.newsEnabled === true,
       newsTimes: normalizeNewsTimes(parsed.newsTimes),
@@ -120,6 +124,7 @@ export const useSettingsStore = defineStore('settings', {
           confirmGate: this.confirmGate,
           auditoryFeedback: this.auditoryFeedback,
           speechVolume: this.speechVolume,
+          onboarded: this.onboarded,
           minimalHome: this.minimalHome,
           quickActions: this.quickActions,
           errorSuggestions: this.errorSuggestions,
@@ -152,6 +157,19 @@ export const useSettingsStore = defineStore('settings', {
       this.mode = mode
       const preset = mode === 'care' ? CARE_PRESET : STANDARD_PRESET
       for (const k of TOGGLE_KEYS) this[k] = preset[k]
+      // 切到安心模式却听不见是最卡人的一处：音量为 0 时恢复到正常值 80%。
+      // 标准模式不擅自改用户主动调的音量。
+      if (mode === 'care' && this.speechVolume === 0) {
+        this.speechVolume = 80
+        this._notifySpeechVolume()
+      }
+      this._persist()
+      this._broadcast()
+    },
+    /** 首启选择完成（选模式或跳过都只出现一次）；mode 为空表示跳过、保持当前模式。 */
+    completeOnboarding(mode) {
+      if (['standard', 'care'].includes(mode)) this.setMode(mode)
+      this.onboarded = true
       this._persist()
       this._broadcast()
     },
@@ -204,6 +222,7 @@ export const useSettingsStore = defineStore('settings', {
       for (const k of TOGGLE_KEYS) {
         if (typeof payload[k] === 'boolean') this[k] = payload[k]
       }
+      if (typeof payload.onboarded === 'boolean') this.onboarded = payload.onboarded
       const nextVolume = normalizeSpeechVolume(payload.speechVolume, this.speechVolume)
       const volumeChanged = nextVolume !== this.speechVolume
       this.speechVolume = nextVolume

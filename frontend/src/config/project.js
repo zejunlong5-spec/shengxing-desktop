@@ -14,12 +14,13 @@ export const projectInfo = {
   name: '声行：面向视障者与老年人的语音日程与出行辅助系统',
   shortName: '声行',
   slogan: '一句话查询与确认，日程出行少切换',
+  scene: '出门前规划 · 在家日程',
 
   // 申报信息
   school: '武汉工程大学邮电与信息工程学院',
   team: '龙泽俊（队长）、尚子浩、李瀚林、蔡亭、江和桂',
   advisors: '朱思斯',
-  contact: '龙泽俊 17798372787',
+  // 联系方式走申报表渠道，不写进前端（避免打包/投屏时泄露手机号）
 }
 
 export default projectInfo

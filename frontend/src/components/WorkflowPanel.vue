@@ -108,7 +108,7 @@
 </template>
 
 <script setup>
-import { ref, watch, onMounted } from 'vue'
+import { ref, watch, onMounted, onBeforeUnmount } from 'vue'
 import { ElMessage } from 'element-plus'
 import {
   workflowStart, workflowStop, workflowStatus, workflowList,
@@ -120,7 +120,16 @@ const emit = defineEmits(['update:modelValue'])
 
 const visible = ref(false)
 watch(visible, (v) => emit('update:modelValue', v))
-watch(() => props.modelValue, (v) => { visible.value = v; if (v) refreshList() })
+watch(() => props.modelValue, (v) => {
+  visible.value = v
+  if (v) {
+    refreshList()
+    // 录制中关掉再打开：状态已过期且轮询已停，必须重新拉状态并恢复轮询
+    refreshStatus().then(() => {
+      if (recording.value && !statusTimer) statusTimer = setInterval(refreshStatus, 1000)
+    })
+  }
+})
 
 const newName = ref('')
 const loading = ref(false)
@@ -140,6 +149,7 @@ const playing = ref(false)
 const playResult = ref(null)
 
 let statusTimer = null
+let statusInFlight = false
 
 function formatMs(ms) {
   ms = ms || 0
@@ -149,21 +159,35 @@ function formatMs(ms) {
   return `${Math.floor(s / 60)}m ${s % 60}s`
 }
 
+// 返回形态兼容：数组 / {workflows|items|list|data:[...]} 都能显示，其它形态当空列表，
+// 绝不把对象塞给 el-table（曾导致 Ut is not iterable 报错、列表空白）。
+function normalizeWorkflowList(data) {
+  if (Array.isArray(data)) return data
+  if (data && typeof data === 'object') {
+    for (const key of ['workflows', 'items', 'list', 'data']) {
+      if (Array.isArray(data[key])) return data[key]
+    }
+  }
+  return []
+}
+
 async function refreshList() {
   loadingList.value = true
   try {
     const r = await workflowList()
-    workflows.value = r.data || []
-  } catch { /* api 层已 toast */ }
+    workflows.value = normalizeWorkflowList(r?.data)
+  } catch { /* api 层已 toast；保留旧列表，不把刷新失败伪装成「暂无工作流」 */ }
   loadingList.value = false
 }
 
 async function refreshStatus() {
+  if (statusInFlight) return // 1 秒轮询 + 后端卡住时不叠请求（axios 超时 10 秒，最多能叠 10 个）
+  statusInFlight = true
   try {
     const r = await workflowStatus()
     recording.value = !!r.data?.recording
     if (recording.value) recordStatus.value = r.data
-  } catch { /* ignore */ }
+  } catch { /* ignore */ } finally { statusInFlight = false }
 }
 
 async function startRecording() {
@@ -177,6 +201,7 @@ async function startRecording() {
     if (r.data?.ok) {
       recording.value = true
       ElMessage.success('开始录制——执行完操作后点「停止录制」')
+      if (statusTimer) clearInterval(statusTimer)
       statusTimer = setInterval(refreshStatus, 1000)
       refreshList()
     } else {
@@ -197,6 +222,8 @@ async function stopRecording() {
       ElMessage.success(`录制完成: ${r.data.steps} 步 / ${formatMs(r.data.duration_ms)}`)
       newName.value = ''
       refreshList()
+    } else {
+      ElMessage.error(r.data?.error || '停止录制失败，请重试')
     }
   } catch { /* toast */ }
   loading.value = false
@@ -204,15 +231,18 @@ async function stopRecording() {
 
 function showDetail(row) {
   workflowGet(row.id).then(r => {
-    detailWf.value = r.data?.workflow
+    const wf = r.data?.workflow || r.data || null
+    // steps 非数组时不渲染时间线，避免详情页再崩一次
+    detailWf.value = wf ? { ...wf, steps: Array.isArray(wf.steps) ? wf.steps : [] } : null
+    if (!detailWf.value) { ElMessage.error('没读到这个工作流的详情'); return }
     detailVisible.value = true
-  }).catch(() => {})
+  }).catch(() => { /* api 层已 toast */ })
 }
 
 function exportWf(row) {
   workflowExport(row.id).then(r => {
     const text = r.data?.json
-    if (!text) return
+    if (!text) { ElMessage.error('导出失败：后端没有返回工作流内容'); return }
     const blob = new Blob([text], { type: 'application/json' })
     const url = URL.createObjectURL(blob)
     const a = document.createElement('a')
@@ -221,7 +251,7 @@ function exportWf(row) {
     a.click()
     URL.revokeObjectURL(url)
     ElMessage.success('已导出')
-  }).catch(() => {})
+  }).catch(() => { /* api 层已 toast */ })
 }
 
 function deleteWf(row) {
@@ -229,8 +259,10 @@ function deleteWf(row) {
     if (r.data?.ok) {
       ElMessage.success('已删除')
       refreshList()
+    } else {
+      ElMessage.error(r.data?.error || '删除失败，请重试')
     }
-  }).catch(() => {})
+  }).catch(() => { /* api 层已 toast */ })
 }
 
 function playWorkflow(row) {
@@ -249,6 +281,10 @@ async function confirmPlay() {
   playResult.value = null
   try {
     const r = await workflowPlay(id, playSpeed.value, playStopOnError.value)
+    if (!r.data || typeof r.data.total !== 'number') {
+      ElMessage.error('回放没有返回结果，请确认后端正常后重试')
+      return
+    }
     playResult.value = r.data
     ElMessage.success(`回放完成: ${r.data.succeeded}/${r.data.total} 成功`)
   } catch { /* toast */ }
@@ -256,10 +292,12 @@ async function confirmPlay() {
 }
 
 function handleClose() {
-  if (statusTimer) clearInterval(statusTimer)
+  if (statusTimer) { clearInterval(statusTimer); statusTimer = null }
 }
 
-onMounted(() => { refreshList() })
+onBeforeUnmount(handleClose) // 组件被销毁（切页/关窗）时别让 1 秒轮询永生
+
+// 不在挂载时请求列表：面板默认关闭，后端离线时白白报错；打开时 watch 会刷新
 </script>
 
 <style scoped>

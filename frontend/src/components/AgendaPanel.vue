@@ -26,13 +26,13 @@
     <!-- ===== 顶部：日期区间（触发报告刷新） ===== -->
     <div class="agenda-toolbar">
       <div class="date-strip">
-        <span v-for="chip in dateChipsRow1" :key="chip.date" class="date-chip"
+        <span role="button" tabindex="0" @keydown.enter.prevent="$event.currentTarget.click()" @keydown.space.prevent="$event.currentTarget.click()" v-for="chip in dateChipsRow1" :key="chip.date" class="date-chip"
               :class="{ 'is-today':chip.isToday, 'is-start':chip.date===selStart,
                         'is-end':chip.date===selEnd, 'is-range':chip.inRange }"
               @click="onChipClick(chip.date)">{{ chip.label }}</span>
       </div>
       <div class="date-strip">
-        <span v-for="chip in dateChipsRow2" :key="chip.date" class="date-chip"
+        <span role="button" tabindex="0" @keydown.enter.prevent="$event.currentTarget.click()" @keydown.space.prevent="$event.currentTarget.click()" v-for="chip in dateChipsRow2" :key="chip.date" class="date-chip"
               :class="{ 'is-today':chip.isToday, 'is-start':chip.date===selStart,
                         'is-end':chip.date===selEnd, 'is-range':chip.inRange }"
               @click="onChipClick(chip.date)">{{ chip.label }}</span>
@@ -115,10 +115,14 @@
           </div>
           <p v-for="(h, i) in weatherHints" :key="i" class="w-hint">💡 {{ h }}</p>
         </section>
+        <section v-else-if="weatherUnavailable" class="agenda-section">
+          <h3> 出发地天气</h3>
+          <p class="w-hint">天气服务暂时连不上，这次没能查到天气；不影响日程和车次查询，稍后点刷新可重试。</p>
+        </section>
  
       </template>
  
-      <el-empty v-else-if="!store.agendaLoading" description="选择范围后开始分析" />
+      <el-empty v-else-if="!store.agendaLoading" :description="store.agendaOffline ? '连不上本地服务，暂时做不了行程分析；日程本身仍可在首页查看，服务恢复后点刷新重试' : '选择范围后开始分析'" />
 
       <!-- ⑤ 独立火车/机票查询（入口 + 结果，与订票计划分离） -->
       <section class="agenda-section">
@@ -1452,6 +1456,7 @@ const weatherDays = computed(() => {
   return []
 })
 const weatherHints = computed(() => weatherRaw.value?.hints || [])
+const weatherUnavailable = computed(() => weatherRaw.value?.method === 'unavailable')
  
 /* ---------- 分类柱状 ---------- */
 const catEntries = computed(() => Object.entries(a.value.by_category || {}))

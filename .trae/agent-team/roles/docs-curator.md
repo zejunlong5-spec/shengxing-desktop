@@ -29,3 +29,10 @@ description: 声行文档与知识库管理员角色。负责 README、作品介
 
 - 共享 `team_knowledge_base.md`
 - 报告：`%APPDATA%\声行\docs_report.md`
+
+## 相关技能（2026-12-28 补齐绑定）
+
+- shengxing-wording-sync
+
+说明：上述技能此前未在角色文件中声明，导致绑定验证报未绑定；本次按职责归属补齐引用，仅声明关系，不改变任何调度与执行行为。
+

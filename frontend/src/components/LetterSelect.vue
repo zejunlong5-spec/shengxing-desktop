@@ -29,8 +29,7 @@
       </div>
       <div class="ls-body">
         <div v-if="groups.length" class="ls-index">
-          <span
-            v-for="g in groups"
+          <span role="button" tabindex="0" @keydown.enter.prevent="$event.currentTarget.click()" @keydown.space.prevent="$event.currentTarget.click()" v-for="g in groups"
             :key="'i-' + g.letter"
             class="ls-index-item"
             @click.stop="jump(g.letter)"
@@ -45,8 +44,7 @@
               class="ls-group"
             >
               <div class="ls-group-title">{{ g.letter }}</div>
-              <div
-                v-for="opt in g.items"
+              <div role="button" tabindex="0" @keydown.enter.prevent="$event.currentTarget.click()" @keydown.space.prevent="$event.currentTarget.click()" v-for="opt in g.items"
                 :key="opt.value"
                 class="ls-option"
                 :class="{ 'is-selected': opt.value === modelValue }"

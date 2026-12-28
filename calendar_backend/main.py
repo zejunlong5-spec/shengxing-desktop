@@ -71,6 +71,16 @@ def _refresh_stations_safe():
         time.sleep(_REFRESH_INTERVAL_HOURS * 3600)
 
 
+def _warmup_news_safe():
+    """后台预取今日新闻热点，避免用户第一次说「念新闻」时等 10 秒以上的联网 + 摘要。"""
+    try:
+        from agent.tools import _query_news
+        _query_news({})
+        logger.info("新闻热点预热完成")
+    except Exception as e:
+        logger.debug(f"新闻预热未成功（不影响使用）: {e}")
+
+
 def _warmup_asr_safe():
     """后台预加载 ASR 模型，避免用户第一句话承担冷启动。"""
     from config import ASR_BACKEND
@@ -104,6 +114,8 @@ async def lifespan(app: FastAPI):
     start_reminder_loop(interval=REMINDER_SCAN_INTERVAL)   # Day3：select_due 版提醒轮询
     from agenda.train_query import warmup_rail_cookie
     warmup_rail_cookie()                        # 预热 12306 Cookie，避免首次查询降级
+    # 新闻预热放最后且延迟 8 秒：不跟 ASR/车站抢启动带宽
+    threading.Timer(8.0, _warmup_news_safe).start()
     logger.info("声行服务启动")
     yield
     # ── 关闭 ────────────────────────────────────────────────────

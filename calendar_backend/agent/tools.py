@@ -615,7 +615,7 @@ def _query_weather(args: Dict, session_id: str = "") -> str:
         return _err(f"没查到「{city}」的位置，请确认城市名")
     url = (f"https://api.open-meteo.com/v1/forecast?latitude={lat}&longitude={lon}"
            "&current=temperature_2m,relative_humidity_2m,apparent_temperature,weather_code,wind_speed_10m"
-           "&daily=weather_code,temperature_2m_max,temperature_2m_min,precipitation_probability_max"
+           "&daily=weather_code,temperature_2m_max,temperature_2m_min,precipitation_probability_max,sunrise,sunset,uv_index_max"
            f"&timezone=Asia%2FShanghai&forecast_days={min(16, day_offset + 1)}")
     try:
         req = urllib.request.Request(url, headers={"User-Agent": "voice-calendar/1.0"})
@@ -661,6 +661,22 @@ def _query_weather(args: Dict, session_id: str = "") -> str:
         # 用户可边听小伴念、边看官网页面（未命中城市编码时回退官网首页）。
         "page_url": _weather_cn_page_url(city, target_date),
     }
+    data["sunrise"] = daily_value("sunrise")
+    data["sunset"] = daily_value("sunset")
+    data["uv_index_max"] = daily_value("uv_index_max")
+
+    # 用户只问「今天穿什么」时不该念半分钟天气：直接给一句穿衣指令。
+    focus = (args.get("focus") or "").strip().lower()
+    if focus == "clothing":
+        try:
+            from agenda.weather import clothing_hint
+            hint = clothing_hint(low, precip)
+        except Exception:
+            hint = ""
+        if hint:
+            return _ok({"city": city, "clothing": hint, "low": low, "precip_prob": precip}, hint)
+        return _err(f"暂时没拿到 {city} 的温度，过一会儿再问我穿什么")
+
     if day_offset == 0:
         data.update({
             "temperature": cur.get("temperature_2m"),
@@ -670,9 +686,724 @@ def _query_weather(args: Dict, session_id: str = "") -> str:
             "wind_speed": cur.get("wind_speed_10m"),
         })
         msg = f"{city}今天实时天气：{data['condition']}，{data['temperature']}度，体感{data['feels_like']}度"
+        # 天黑提醒：视障与老年用户最怕天色暗下来后路况看不清，日落时间由 Open-Meteo 每日更新。
+        try:
+            from agenda.weather import dark_hint
+            hint = dark_hint(data.get("sunset") or "")
+            if hint:
+                msg += "；" + hint
+        except Exception:
+            logger.debug("日落提醒生成失败", exc_info=True)
+
+        # 未来 3 小时降水：比"全天降水概率"更贴近"我现在出门要不要带伞"。
+        try:
+            hurl = (f"https://api.open-meteo.com/v1/forecast?latitude={lat}&longitude={lon}"
+                    "&hourly=precipitation_probability&forecast_hours=4&timezone=Asia%2FShanghai")
+            hreq = urllib.request.Request(hurl, headers={"User-Agent": "voice-calendar/1.0"})
+            with urllib.request.urlopen(hreq, timeout=8) as hr:
+                hd = json.loads(hr.read().decode("utf-8-sig"))
+            probs = [p for p in (((hd.get("hourly") or {}).get("precipitation_probability")) or [])
+                     if isinstance(p, (int, float))]
+            if probs:
+                # 第 0 个是当前整点，出门看的是接下来几小时
+                window = probs[1:4] or probs
+                peak = int(max(window))
+                data["precip_next_3h"] = peak
+                if peak >= 50:
+                    msg += f"；未来3小时降水概率最高 {peak}%，出门记得带伞"
+                elif peak >= 30:
+                    msg += f"；未来3小时可能有雨（{peak}%），带把伞更稳妥"
+        except Exception:
+            logger.debug("未来3小时降水获取失败", exc_info=True)
+
+        # 紫外线：老人皮肤敏感、视障用户不方便自己看天色，晒伤/中暑要提前提醒。
+        uv = data.get("uv_index_max")
+        if isinstance(uv, (int, float)) and uv >= 6:
+            data["uv_index_max"] = uv
+            msg += f"；紫外线较强（指数 {round(uv)}），注意防晒"
+        # 空气质量（实时，免 key）：只对"今天/现在"有意义，历史或未来日期不查。
+        try:
+            from agenda.weather import fetch_air_quality
+            air = fetch_air_quality(lat, lon, timeout=6)
+        except Exception:
+            air = None
+        if air:
+            data["air_quality"] = air
+            msg += f"；空气质量{air['category']}"
+            if air.get("pm2_5") is not None:
+                msg += f"（PM2.5 {air['pm2_5']}）"
+            if air.get("hint"):
+                msg += f"，{air['hint']}"
     else:
         msg = f"{city}{target_date}天气预报：{day_cond}，{low}到{high}度，降水概率{precip}%"
     return _ok(data, msg)
+
+
+# ── 公交换乘规划：说人话的「怎么坐公交/地铁去某地」 ────────────────────
+_NEWS_CACHE: Dict[str, Any] = {"at": 0.0, "data": None}
+_NEWS_TTL_S = 600.0   # 新闻热点 10 分钟内复用：首次联网 10~24s，之后秒回
+
+
+def _news_cached(now: float = None) -> Any:
+    """返回仍在有效期内的新闻缓存（text/items/source_count/generated_at/method），无则 None。"""
+    import time as _time
+    now = now if now is not None else _time.time()
+    data = _NEWS_CACHE.get("data")
+    if data and (now - float(_NEWS_CACHE.get("at") or 0.0)) < _NEWS_TTL_S:
+        return data
+    return None
+
+
+def _clipboard_text() -> str:
+    """用 Windows 原生剪贴板 API 读文本，零第三方依赖（不装 pyperclip）。
+
+    64 位下必须显式声明 restype/argtypes：GetClipboardData 返回值默认按 c_int
+    截断，直接 wstring_at 会 access violation。
+    """
+    import ctypes
+    from ctypes import wintypes
+
+    CF_UNICODETEXT = 13
+    user32 = ctypes.WinDLL("user32", use_last_error=True)
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+
+    user32.OpenClipboard.argtypes = [wintypes.HWND]
+    user32.OpenClipboard.restype = wintypes.BOOL
+    user32.IsClipboardFormatAvailable.argtypes = [wintypes.UINT]
+    user32.IsClipboardFormatAvailable.restype = wintypes.BOOL
+    user32.GetClipboardData.argtypes = [wintypes.UINT]
+    user32.GetClipboardData.restype = wintypes.HANDLE
+    user32.CloseClipboard.argtypes = []
+    user32.CloseClipboard.restype = wintypes.BOOL
+    kernel32.GlobalLock.argtypes = [wintypes.HGLOBAL]
+    kernel32.GlobalLock.restype = ctypes.c_void_p
+    kernel32.GlobalUnlock.argtypes = [wintypes.HGLOBAL]
+    kernel32.GlobalUnlock.restype = wintypes.BOOL
+
+    if not user32.OpenClipboard(None):
+        return ""
+    try:
+        if not user32.IsClipboardFormatAvailable(CF_UNICODETEXT):
+            return ""
+        handle = user32.GetClipboardData(CF_UNICODETEXT)
+        if not handle:
+            return ""
+        ptr = kernel32.GlobalLock(handle)
+        if not ptr:
+            return ""
+        try:
+            return ctypes.wstring_at(ptr)
+        finally:
+            kernel32.GlobalUnlock(handle)
+    finally:
+        user32.CloseClipboard()
+
+
+def _read_clipboard(args: Dict, session_id: str = "") -> str:
+    """朗读剪贴板里的文字。
+
+    视障用户复制一段文字后没法"看"，只能把它念出来；有些程序还不支持朗读，
+    这是最直接的出口。
+    """
+    try:
+        text = (_clipboard_text() or "").strip()
+    except Exception as e:
+        logger.warning("读剪贴板失败: %s", e)
+        return _err(f"读剪贴板失败：{e}")
+
+    if not text:
+        return _err("剪贴板里现在没有文字。先复制一段文字再问我")
+
+    total = len(text)
+    if total > 800:
+        text = text[:800] + "……后面还有很长，先说前面这些"
+    return _ok({"chars": total}, "你刚才复制的是：" + text)
+
+
+def _query_system_health(args: Dict, session_id: str = "") -> str:
+    """自检电脑状态：内存/CPU/电量/磁盘。
+
+    老人和视障用户遇到"电脑变卡了"根本不知道是内存满了、CPU 在忙、还是快没电了，
+    只会反复问我"怎么这么慢"。这里直接用 psutil 读，给一句能照做的结论。
+    """
+    try:
+        import psutil
+    except Exception as e:
+        return _err(f"系统信息读取不可用：{e}")
+
+    try:
+        mem = psutil.virtual_memory()
+        cpu = psutil.cpu_percent(interval=0.4)
+        parts = []
+
+        if mem.percent >= 88:
+            parts.append(f"内存快满了（{mem.percent:.0f}%），关掉几个不用的程序、尤其是浏览器标签，会明显变快")
+        elif mem.percent >= 75:
+            parts.append(f"内存用得比较多（{mem.percent:.0f}%），卡的话可以先关几个程序")
+
+        if cpu >= 85:
+            parts.append(f"CPU 正在忙（{cpu:.0f}%），可能是后台在跑任务，等一会儿再看")
+
+        battery = None
+        try:
+            battery = psutil.sensors_battery()
+        except Exception:
+            battery = None
+        if battery is not None and not battery.power_plugged:
+            pct = int(round(battery.percent))
+            if pct <= 15:
+                parts.append(f"电量只剩 {pct}%，现在就要充电，不然会突然关机")
+            elif pct <= 35:
+                parts.append(f"电量 {pct}%，记得带充电器")
+
+        disk_note = ""
+        try:
+            du = psutil.disk_usage("C:\\")
+            if du.percent >= 92:
+                disk_note = f"C 盘只剩 {du.free / (1024**3):.1f}G，快满了，要清理一下"
+        except Exception:
+            pass
+        if disk_note:
+            parts.append(disk_note)
+
+        if not parts:
+            parts.append(f"电脑状态挺好：内存 {mem.percent:.0f}%，CPU {cpu:.0f}%，没有拖慢的地方")
+
+        return _ok({"memory_percent": round(mem.percent, 1), "cpu_percent": round(cpu, 1),
+                    "battery_percent": (int(round(battery.percent)) if battery else None),
+                    "hints": parts},
+                   "；".join(parts))
+    except Exception as e:
+        logger.warning("系统自检失败: %s", e)
+        return _err(f"系统自检失败：{e}")
+
+
+def _find_on_screen(args: Dict, session_id: str = "") -> str:
+    """在当前屏幕上找包含指定文字的块，并说出它在屏幕什么位置。
+
+    视障用户听整屏朗读后仍不知道「确定」按钮在哪——他们需要的是方位。
+    直接自己截屏（PIL ImageGrab）+ 本地 OCR（RapidOCR，免 key），不依赖前端传图。
+    """
+    keyword = (args.get("keyword") or "").strip()
+    if not keyword:
+        return _err("告诉我要在屏幕上找什么字，比如「确定」「提交」「登录」")
+
+    try:
+        from PIL import ImageGrab
+        import numpy as np
+    except Exception as e:
+        return _err(f"屏幕截图不可用：{e}")
+
+    try:
+        img = ImageGrab.grab()
+        width, height = img.size
+        arr = np.array(img)
+    except Exception as e:
+        logger.warning("截屏失败: %s", e)
+        return _err("没能截到屏幕（可能被系统阻止），稍后再试")
+
+    try:
+        from routes.vision import _get_ocr
+        ocr = _get_ocr()
+        if ocr is None:
+            return _err("屏幕文字识别暂时不可用")
+        result, _ = ocr(arr)
+    except Exception as e:
+        logger.warning("找字 OCR 失败: %s", e)
+        return _err("屏幕文字识别出错了，稍后再试")
+
+    if not result:
+        return _err("屏幕上没识别到任何文字")
+
+    needle = keyword.replace(" ", "").lower()
+    hits = []
+    for item in result:
+        try:
+            box, text = item[0], str(item[1])
+        except (IndexError, TypeError):
+            continue
+        if needle not in text.replace(" ", "").lower():
+            continue
+        try:
+            xs = [float(p[0]) for p in box]
+            ys = [float(p[1]) for p in box]
+            hits.append((sum(ys) / len(ys), sum(xs) / len(xs), text))
+        except Exception:
+            continue
+
+    if not hits:
+        return _err(f"屏幕上没找到「{keyword}」。可能字不一样，或者还没显示出来")
+
+    # 上→下、左→右，最多说 3 处
+    hits.sort(key=lambda h: (h[0], h[1]))
+    parts = []
+    for cy, cx, text in hits[:3]:
+        ry, rx = cy / height, cx / width
+        v = "上方" if ry < 0.34 else ("中间" if ry < 0.67 else "下方")
+        hz = "偏左" if rx < 0.34 else ("居中" if rx < 0.67 else "偏右")
+        where = v if hz == "居中" else (hz if v == "中间" else v + hz)
+        parts.append(f"「{text}」在屏幕{where}")
+    more = f"，另外还有 {len(hits) - 3} 处" if len(hits) > 3 else ""
+    return _ok({"keyword": keyword, "matches": len(hits), "positions": parts},
+               "；".join(parts) + more)
+
+
+def _run_async(coro, timeout: float = 90.0):
+    """在同步工具 handler 里跑 async 协程。已在事件循环里时放到新线程，
+    否则 asyncio.run 会报 "loop already running"。"""
+    import asyncio
+    import concurrent.futures
+    try:
+        asyncio.get_running_loop()
+    except RuntimeError:
+        return asyncio.run(coro)
+    with concurrent.futures.ThreadPoolExecutor(max_workers=1) as ex:
+        return ex.submit(asyncio.run, coro).result(timeout=timeout)
+
+
+def _describe_screen(args: Dict, session_id: str = "") -> str:
+    """截当前屏幕，用视觉模型用几句话描述界面。
+
+    和 find_on_screen 互补：find_on_screen 找某个字并给方位；describe_screen 说清
+    「这是什么软件/页面、最关键的信息是什么、现在能做什么」——读屏念完一堆文字后，
+    视障用户往往还是不知道这界面在干嘛。截图与编码在后端完成，不依赖前端传图。
+    """
+    try:
+        import io
+        import base64
+        from PIL import Image, ImageGrab
+    except Exception as e:
+        return _err(f"屏幕截图不可用：{e}")
+
+    try:
+        img = ImageGrab.grab()
+        if img.width > 1280:
+            ratio = 1280.0 / img.width
+            img = img.resize((1280, int(img.height * ratio)), Image.LANCZOS)
+        buf = io.BytesIO()
+        img.convert("RGB").save(buf, format="JPEG", quality=82)
+        b64 = base64.b64encode(buf.getvalue()).decode("ascii")
+    except Exception as e:
+        logger.warning(f"屏幕描述截屏失败: {e}")
+        return _err("没能截到屏幕（可能被系统阻止），稍后再试")
+
+    question = (args.get("question") or "").strip()
+    prompt = (
+        "你是视障用户的屏幕解说员。用 2 到 4 句中文口语说清三件事："
+        "①这是哪个软件或什么页面；②最关键的一条信息是什么；③用户现在可以做什么操作。"
+        "不要逐条念菜单文字，不要用 Markdown 和编号列表，不要编造屏幕上没有的内容；看不清就直说看不清。"
+        + (f"用户特别想知道的是：{question}" if question else "")
+    )
+    try:
+        from agent.llm import chat_with_image
+        text = _run_async(chat_with_image(b64, prompt, max_tokens=320, temperature=0.2))
+    except Exception as e:
+        logger.warning(f"屏幕描述失败: {e}")
+        return _err("屏幕描述暂时用不了（需要视觉模型密钥且能联网）。可以先让我帮你在屏幕上找某个字")
+    text = (text or "").strip()
+    if not text:
+        return _err("没能描述出屏幕内容，稍后再试")
+    return _ok({"question": question, "desc": text}, text)
+
+
+def _departure_brief(args: Dict, session_id: str = "") -> str:
+    """出门前一句话说清：天气、穿什么、带不带伞、空气、天黑、今日日程。
+
+    视障用户出门前最烦的是连问五遍；这里一次串起来，只播报一段。
+    """
+    from datetime import date as _date
+
+    city = (args.get("city") or "").strip()
+    if not city and session_id:
+        try:
+            from agent.session_store import get_session_location
+            loc = get_session_location(session_id) or {}
+            city = loc.get("city") or ""
+        except Exception:
+            city = ""
+    if not city:
+        return _err("告诉我你在哪个城市（比如「我在武汉」），我再给你出门简报")
+
+    try:
+        from agenda.weather import (fetch_departure_weather, clothing_hint,
+                                    fetch_air_quality, aqi_category, dark_hint)
+    except Exception as e:
+        return _err(f"天气模块不可用：{e}")
+
+    w = fetch_departure_weather(city)
+    if not w:
+        return _err(f"暂时拿不到{city}的天气，过一会儿再问我")
+
+    low, high, p = w.get("low"), w.get("high"), w.get("precip_prob")
+    parts = []
+
+    temp_txt = ""
+    try:
+        if low is not None and high is not None:
+            temp_txt = f"{int(round(float(low)))} 到 {int(round(float(high)))} 度"
+    except Exception:
+        temp_txt = ""
+    head = f"{city}今天"
+    if temp_txt:
+        head += "，" + temp_txt
+    cond = w.get("condition")
+    if cond and cond != "未知":
+        head += "，" + str(cond)
+    parts.append(head + "。")
+
+    cl = clothing_hint(low, p)
+    if cl:
+        parts.append(f"建议{cl}。")
+
+    try:
+        pv = float(p) if p is not None else 0.0
+    except (TypeError, ValueError):
+        pv = 0.0
+    if pv >= 40:
+        parts.append(f"降水概率 {int(pv)}%，记得带伞。")
+    else:
+        parts.append(f"降水概率 {int(pv)}%，不用带伞。")
+
+    try:
+        uv = float(w.get("uv_index_max"))
+        if uv >= 6:
+            parts.append("紫外线强，戴帽子。")
+    except (TypeError, ValueError):
+        pass
+
+    aq = fetch_air_quality(w.get("lat"), w.get("lon"))
+    if aq and aq.get("aqi") is not None:
+        name, hint = aqi_category(aq.get("aqi"))
+        line = f"空气{name}"
+        if hint:
+            line += f"，{hint}"
+        parts.append(line + "。")
+
+    dh = dark_hint(w.get("sunset") or "")
+    if dh:
+        parts.append(dh)
+
+    try:
+        from crud import get_events_by_date
+        rows = get_events_by_date(_date.today().isoformat()) or []
+        if rows:
+            briefs = []
+            for r in rows[:3]:
+                t = (r.get("event_time") or "")[:5]
+                title = r.get("title")
+                briefs.append(f"{t} {title}" if t else str(title))
+            tail = "等" if len(rows) > 3 else ""
+            parts.append(f"今天有 {len(rows)} 个日程：" + "；".join(briefs) + tail + "。")
+        else:
+            parts.append("今天没有日程。")
+    except Exception:
+        pass
+
+    text = "".join(parts)
+    return _ok({"city": city, "date": w.get("date"), "text": text}, text)
+
+
+def _next_up(args: Dict, session_id: str = "") -> str:
+    """我现在该干嘛：报下一件日程 + 还剩多久；今天完了就看明天第一件。
+
+    老人和视障最常问的不是「今天有什么」，而是「我下一步干什么」。
+    日程表没有地点字段，所以不假装算通勤时间，只说时刻与剩余时间。
+    """
+    from datetime import datetime as _dt, date as _date, timedelta as _td
+
+    try:
+        from crud import get_events_by_date
+    except Exception as e:
+        return _err(f"日程库不可用：{e}")
+
+    now = _dt.now()
+    now_txt = now.strftime("%H:%M")
+    today = _date.today().isoformat()
+
+    try:
+        rows = get_events_by_date(today) or []
+    except Exception as e:
+        return _err(f"读日程失败：{e}")
+
+    upcoming = []
+    for r in rows:
+        t = (r.get("event_time") or "")[:5]
+        try:
+            dt = _dt.strptime(f"{today} {t}", "%Y-%m-%d %H:%M")
+        except Exception:
+            continue
+        if dt >= now:
+            upcoming.append((dt, r))
+    upcoming.sort(key=lambda x: x[0])
+
+    if upcoming:
+        dt, r = upcoming[0]
+        mins = int((dt - now).total_seconds() // 60)
+        left = (f"{mins // 60} 小时 {mins % 60} 分钟" if mins >= 60 else f"{mins} 分钟")
+        text = f"现在是 {now_txt}。下一件事是 {dt.strftime('%H:%M')} 的「{r.get('title')}」，还有 {left}。"
+        rest = len(upcoming) - 1
+        if rest > 0:
+            text += f" 今天后面还有 {rest} 件。"
+        if mins <= 30:
+            text += " 快开始了，先准备一下。"
+        return _ok({"now": now_txt, "next_time": dt.strftime("%H:%M"),
+                    "next_title": r.get("title"), "minutes_left": mins}, text)
+
+    tomorrow = (_date.today() + _td(days=1)).isoformat()
+    try:
+        trows = [r for r in (get_events_by_date(tomorrow) or []) if r.get("event_time")]
+    except Exception:
+        trows = []
+    if trows:
+        trows.sort(key=lambda r: (r.get("event_time") or ""))
+        first = trows[0]
+        text = (f"现在是 {now_txt}。今天的安排已经过完了。"
+                f"明天第一件是 {(first.get('event_time') or '')[:5]} 的「{first.get('title')}」。")
+        return _ok({"now": now_txt, "tomorrow_first": first.get("title")}, text)
+
+    return _ok({"now": now_txt, "text": "今天和明天都没有日程，可以安心休息。"},
+               f"现在是 {now_txt}。今天和明天都没有日程，可以安心休息。")
+
+
+def _read_file(args: Dict, session_id: str = "") -> str:
+    """念一个本地文件里的文字（视障收到通知、文档要听）。
+
+    零新依赖：文本类直接读（自动试 utf-8/gbk），HTML 去标签，图片走已有本地 OCR。
+    PDF/Word 需要 PyMuPDF/python-docx，包内未装，明确说明读不了而不是假装成功。
+    """
+    import os
+
+    path = (args.get("path") or "").strip().strip('"').strip("'")
+    if not path:
+        clip = _clipboard_text()
+        cand = (clip or "").strip().strip('"')
+        if cand and os.path.exists(cand):
+            path = cand
+        else:
+            return _err("告诉我文件路径，或者先把文件路径复制到剪贴板，再说「念念这个文件」")
+    if not os.path.exists(path):
+        return _err(f"没找到这个文件：{path}")
+
+    ext = os.path.splitext(path)[1].lower()
+    limit = 1500
+
+    if ext in (".txt", ".md", ".csv", ".json", ".log", ".ini", ".yaml", ".yml",
+               ".html", ".htm", ".xml", ".py", ".js", ".css", ".bat", ".ps1"):
+        text = ""
+        for enc in ("utf-8-sig", "utf-8", "gbk", "gb18030"):
+            try:
+                with open(path, encoding=enc) as f:
+                    text = f.read()
+                break
+            except UnicodeDecodeError:
+                continue
+            except Exception as e:
+                return _err(f"读文件失败：{e}")
+        if not text:
+            return _err("这个文件的编码认不出来，或者内容是空的")
+        if ext in (".html", ".htm", ".xml"):
+            text = re.sub(r"<script[\s\S]*?</script>|<style[\s\S]*?</style>|<[^>]+>", " ", text)
+            text = re.sub(r"[ \t]+", " ", text)
+            text = re.sub(r"\n{2,}", "\n", text)
+    elif ext in (".png", ".jpg", ".jpeg", ".bmp", ".webp", ".tif", ".tiff"):
+        try:
+            from PIL import Image
+            import numpy as np
+            from routes.vision import _get_ocr
+            ocr = _get_ocr()
+            if ocr is None:
+                return _err("图片文字识别暂时不可用")
+            arr = np.array(Image.open(path).convert("RGB"))
+            result, _ = ocr(arr)
+            text = "".join(str(it[1]) for it in (result or []) if len(it) > 1)
+        except Exception as e:
+            logger.warning(f"读图片失败: {e}")
+            return _err("识别这张图片失败了")
+        if not text.strip():
+            return _err("这张图片里没认出文字")
+    elif ext in (".pdf", ".docx", ".doc"):
+        return _err("PDF 和 Word 暂时读不了（需要额外的解析组件）。可以先另存成 txt，或者把内容复制到剪贴板让我念")
+    else:
+        return _err(f"不认识这种文件类型（{ext}）")
+
+    text = (text or "").strip()
+    total = len(text)
+    if total > limit:
+        spoken = text[:limit]
+        tail = f"文件一共 {total} 字，先念前 {limit} 字。后面还有，需要的话让我接着念。"
+    else:
+        spoken = text
+        tail = ""
+    name = os.path.basename(path)
+    msg = f"这个文件叫「{name}」，内容是：{spoken}" + (f"（{tail}）" if tail else "")
+    return _ok({"path": path, "chars": total, "spoken_chars": len(spoken),
+                "truncated": total > limit, "text": spoken}, msg)
+
+
+def _find_file(args: Dict, session_id: str = "") -> str:
+    """在常用目录里找文件（视障用户「我文件放哪了」）。
+
+    只扫桌面/文档/下载（可指定 root），限时 6 秒、跳过隐藏与依赖目录，
+    避免全盘 rglob 卡住电脑。返回前 5 个命中，并说明找到几个。
+    """
+    import os
+    import time
+
+    name = (args.get("name") or "").strip().strip('"').strip("'")
+    if not name:
+        return _err("告诉我要找的文件名或其中几个字，比如「会议纪要」")
+    needle = name.lower()
+
+    home = os.path.expanduser("~")
+    root_arg = (args.get("root") or "").strip().strip('"')
+    if root_arg:
+        bases = [root_arg]
+    else:
+        bases = [os.path.join(home, "Desktop"), os.path.join(home, "Documents"),
+                 os.path.join(home, "Downloads")]
+        try:
+            from db import DB_PATH
+            bases.append(os.path.dirname(str(DB_PATH)))
+        except Exception:
+            pass
+    bases = [b for b in bases if os.path.isdir(b)]
+
+    skip_dirs = {"node_modules", ".venv", "venv", "__pycache__", ".git", "AppData",
+                 "dist", "dist-electron", ".cache", "site-packages"}
+    deadline = time.time() + 6.0
+    hits = []
+    truncated = False
+
+    for base in bases:
+        if len(hits) >= 5 or time.time() > deadline:
+            break
+        for dirpath, dirnames, filenames in os.walk(base):
+            if len(hits) >= 5 or time.time() > deadline:
+                truncated = True
+                break
+            dirnames[:] = [d for d in dirnames
+                           if not d.startswith(".") and d not in skip_dirs]
+            for f in filenames:
+                if needle in f.lower():
+                    full = os.path.join(dirpath, f)
+                    try:
+                        size = os.path.getsize(full)
+                    except Exception:
+                        size = 0
+                    # relpath 在跨盘符时抛 ValueError（path is on mount 'D:'）
+                    try:
+                        rel = os.path.relpath(full, home)
+                    except ValueError:
+                        rel = full
+                    hits.append((f, rel, size))
+                    if len(hits) >= 5:
+                        break
+
+    if not hits:
+        where = "、".join(os.path.basename(b) or b for b in (bases or ["常用目录"]))
+        return _err(f"在{where}里没找到名字含「{name}」的文件。可以把要找的位置告诉我，或者只说几个字试试")
+
+    parts = []
+    for f, rel, size in hits[:5]:
+        kb = size / 1024.0
+        size_txt = f"{kb / 1024:.1f} MB" if kb > 1024 else f"{int(kb)} KB"
+        parts.append(f"「{f}」（{size_txt}，在 {rel}）")
+    more = "，可能还有更多" if truncated else ""
+    msg = f"找到 {len(hits)} 个：" + "；".join(parts) + more + "。要念哪个就把路径告诉我。"
+    return _ok({"keyword": name, "count": len(hits),
+                "files": [{"name": f, "rel_path": r, "bytes": s} for f, r, s in hits]}, msg)
+
+
+def _query_news(args: Dict, session_id: str = "") -> str:
+    """朗读今日时事热点。底层 news_service 已做来源约束 + RSS 兜底，这里只做工具层封装 + 缓存。"""
+    import time as _time
+
+    cached = _news_cached()
+    if cached:
+        return _ok({"source_count": cached.get("source_count"),
+                    "generated_at": cached.get("generated_at")}, cached.get("text") or "")
+
+    try:
+        from news_service import get_hotspots
+    except Exception as e:
+        logger.warning("新闻模块不可用: %s", e)
+        return _err("新闻服务暂时不可用")
+    try:
+        data = get_hotspots() or {}
+        text = (data.get("text") or "").strip()
+        if not text:
+            return _err("今天暂时没取到可核实的新闻，过一会儿再问我")
+        payload = {k: data.get(k) for k in
+                   ("text", "items", "source_count", "generated_at", "method")}
+        _NEWS_CACHE.update({"at": _time.time(), "data": payload})
+        return _ok({"source_count": payload.get("source_count"),
+                    "generated_at": payload.get("generated_at")}, text)
+    except Exception as e:
+        logger.warning("新闻获取失败: %s", e)
+        stale = _NEWS_CACHE.get("data") or {}
+        if stale.get("text"):                # 联网失败但有旧内容，宁可念旧的
+            return _ok({"source_count": stale.get("source_count"),
+                        "generated_at": stale.get("generated_at"), "stale": True},
+                       stale.get("text") or "")
+        raw = str(e)
+        # 评委机常常没配 key：绝不能把「ZHIPU_API_KEY」这种内部配置项念给用户听
+        if any(k in raw for k in ("API Key", "API_KEY", "api key", "未授权", "授权", "额度")):
+            return _err("现在拿不到新闻（网络或服务暂时不可用），过一会儿再问我")
+        return _err(f"新闻暂时取不到：{e}")
+
+
+def _query_bus_route(args: Dict, session_id: str = "") -> str:
+    from agent.map_tools import geocode, get_city, transit_route, describe_transit
+    from agent.session_store import get_session_location
+
+    dest = (args.get("destination") or "").strip()
+    origin = (args.get("origin") or "").strip()
+    if not dest:
+        return _err("请告诉我目的地，例如「从这去黄鹤楼怎么坐公交」")
+
+    # 城市消歧：全国同名地名很多（"黄鹤楼"不指定城市会落到成都），必须先锚定城市。
+    city = ""
+    if session_id:
+        try:
+            loc0 = get_session_location(session_id) or {}
+            city = (loc0.get("city") or "").strip()
+        except Exception:
+            logger.debug("获取定位城市失败", exc_info=True)
+
+    # 起点：说了就用用户说的，没说用当前定位
+    if origin:
+        g0 = geocode(origin, city)
+        if not g0:
+            return _err(f"没查到起点「{origin}」的位置，换个说法试试")
+        from_lat, from_lon = g0["lat"], g0["lon"]
+    else:
+        loc = get_session_location(session_id) if session_id else None
+        if not loc:
+            return _err("还不知道你在哪。请允许定位，或说「从武汉站出发」")
+        from_lat, from_lon = loc["lat"], loc["lon"]
+
+    # 起点坐标拿不到城市时，反查一次，保证终点消歧有依据
+    if not city:
+        try:
+            city = get_city(from_lat, from_lon) or ""
+        except Exception:
+            logger.debug("换乘规划取城市失败", exc_info=True)
+
+    g1 = geocode(dest, city)
+    if not g1:
+        return _err(f"没查到「{dest}」的位置")
+
+    r = transit_route(from_lat, from_lon, g1["lat"], g1["lon"], city, city)
+    if not r:
+        return _err(f"没查到去「{dest}」的公交方案，可以说「导航去{dest}」改用驾车或打车")
+    return _ok({
+        **r,
+        "from": origin or "当前位置",
+        "to": dest,
+        "city": city,
+        "dest_lat": g1["lat"],
+        "dest_lon": g1["lon"],
+    }, describe_transit(r))
 
 
 # ── 定位：读前端传来的用户当前位置 ──────────────────────────────────
@@ -720,6 +1451,8 @@ def _search_poi(args: Dict, session_id: str = "") -> str:
         "name": p.get("name"),
         "address": (p.get("address") or "")[:60],
         "distance": p.get("distance"),
+        "distance_text": p.get("distance_text") or "",
+        "bearing": p.get("bearing") or "",
         "lat": p.get("lat"), "lon": p.get("lon"),
         "nav_url": p.get("nav_url"),
     } for p in pois]
@@ -1139,6 +1872,7 @@ _SCHEMAS: List[Dict] = [
                 "properties": {
                     "city": {"type": "string", "description": "城市名，如「北京」「上海」。用户明确说了城市时填写；未说时省略，使用当前定位城市。"},
                     "date": {"type": "string", "description": "目标日期：今天/明天/后天/大后天，或 YYYY-MM-DD。省略表示今天；说明明天时必须传明天或具体日期，不得仍按今天查询。"},
+                    "focus": {"type": "string", "description": "可选。用户只想知道「今天穿什么、穿多少、要不要加衣」时填 clothing：工具只返回一句穿衣指令（含带伞/防滑提示），不再念温度、空气质量、日落等完整播报。其余情况省略。"},
                 },
                 "required": [],
             },
@@ -1181,6 +1915,124 @@ _SCHEMAS: List[Dict] = [
                 },
                 "required": ["destination"],
             },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "query_bus_route",
+            "description": "查询两地之间的公交/地铁换乘方案（坐几路车、在哪上车下车、几站、多久、票价）。只播报方案、不打开地图。用户说「怎么坐公交去XX」「坐地铁去XX怎么走」「从XX到YY坐几路车」时调用；要走导航/打开地图用 navigate_to。",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "destination": {"type": "string", "description": "目的地，地名或车站名，如「黄鹤楼」「武昌火车站」。必填。"},
+                    "origin": {"type": "string", "description": "起点。用户说「从XX出发」「从XX去YY」时填XX；没说就省略，用当前定位。"},
+                },
+                "required": ["destination"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "query_news",
+            "description": "朗读今天的重要时事热点（国内、国际、社会民生、科技，自动去重、最多 5 条、口语化播报）。用户说「念念今天的新闻」「今天有什么新闻」「最近有什么大事」时调用。",
+            "parameters": {"type": "object", "properties": {}, "required": []},
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "find_on_screen",
+            "description": "在当前电脑屏幕上找包含某个字的文字，并说出它在屏幕的大致方位（上方/中间/下方、偏左/居中/偏右）。视障用户听完整屏朗读后仍不知道「确定」「提交」「登录」这类按钮在哪时调用。用户说「帮我找屏幕上的XX」「XX按钮在哪」「确定在哪」时调用。",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "keyword": {"type": "string", "description": "要找的文字，如「确定」「提交」「登录」「下一步」。必填。"},
+                },
+                "required": ["keyword"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "describe_screen",
+            "description": "截当前屏幕并用视觉模型说清「这是什么软件或页面、最关键的信息、现在能做什么」。用户说「我屏幕上是什么」「这界面是干嘛的」「帮我看看屏幕」「现在这个页面什么意思」时调用。和 find_on_screen 的区别：这个解释界面在干什么，那个找某个字的位置。",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "question": {"type": "string", "description": "用户特别想知道的具体点，可省略，如「这个按钮是干嘛的」。"},
+                },
+                "required": [],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "departure_brief",
+            "description": "出门前一站式简报：一次说清今天温度、穿什么、带不带伞、空气质量、几点天黑、今天有几个日程。用户说「出门前帮我理一下」「今天出门要注意什么」「我该准备点什么」「今天怎么样」时调用。比分别问天气/空气/日程更省事。",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "city": {"type": "string", "description": "城市名，可省略（省略时用会话定位城市）。"},
+                },
+                "required": [],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "next_up",
+            "description": "报下一件日程是几点、还有多久；今天过完就看明天第一件。用户说「我下一步该干嘛」「接下来有什么事」「还有多久」「下一件事是什么」「现在几点了要做什么」时调用。",
+            "parameters": {"type": "object", "properties": {}, "required": []},
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "read_file",
+            "description": "念一个本地文件里的文字：支持 txt/md/csv/json/html 等文本文件和图片（图片走本地 OCR）。用户说「念念这个文件」「帮我读一下这个文档」「这个文件写了什么」时调用。PDF 和 Word 暂不支持，要如实说明。",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "path": {"type": "string", "description": "文件完整路径。省略时尝试用剪贴板里的路径。"},
+                },
+                "required": [],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "find_file",
+            "description": "在桌面、文档、下载（或指定目录）里找文件名包含某几个字的文件，返回位置和大小。用户说「帮我找电脑里的XX文件」「我的XX放哪了」「找一下XX文档」时调用。只有 6 秒预算，找不到就如实说找不到。",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "name": {"type": "string", "description": "文件名或其中几个字，如「会议纪要」。必填。"},
+                    "root": {"type": "string", "description": "指定从哪个目录找，可省略。"},
+                },
+                "required": ["name"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "query_system_health",
+            "description": "自检这台电脑的状态：内存占用、CPU 占用、电量、C 盘空间，并给出能照做的建议。用户说「电脑怎么这么卡」「电脑好慢」「是不是要没电了」「内存满了吗」「帮我看看电脑状态」时调用。",
+            "parameters": {"type": "object", "properties": {}, "required": []},
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "read_clipboard",
+            "description": "朗读剪贴板里刚复制的文字。用户说「念念我刚复制的」「我刚才复制了什么」「把剪贴板念一下」时调用。",
+            "parameters": {"type": "object", "properties": {}, "required": []},
         },
     },
     {
@@ -1362,6 +2214,16 @@ _HANDLERS: Dict[str, Callable] = {
     "get_location": _get_location,
     "search_poi": _search_poi,
     "navigate_to": _navigate_to,
+    "query_bus_route": _query_bus_route,
+    "query_news": _query_news,
+    "find_on_screen": _find_on_screen,
+    "describe_screen": _describe_screen,
+    "departure_brief": _departure_brief,
+    "next_up": _next_up,
+    "read_file": _read_file,
+    "find_file": _find_file,
+    "query_system_health": _query_system_health,
+    "read_clipboard": _read_clipboard,
     "set_location": _set_location,
     "remember": _remember,
     "recall": _recall,
@@ -1394,6 +2256,16 @@ TOOL_LABELS: Dict[str, str] = {
     "get_location": "查看我的位置",
     "search_poi": "搜索周边地点",
     "navigate_to": "开始导航",
+    "query_bus_route": "查询公交路线",
+    "query_news": "朗读今日新闻",
+    "find_on_screen": "在屏幕上找字",
+    "describe_screen": "描述屏幕内容",
+    "departure_brief": "出门前简报",
+    "next_up": "下一件事提醒",
+    "read_file": "念本地文件",
+    "find_file": "找电脑里的文件",
+    "query_system_health": "检查电脑状态",
+    "read_clipboard": "朗读剪贴板",
     "set_location": "校正我的位置",
     "remember": "记住这条信息",
     "recall": "查找已记住的信息",

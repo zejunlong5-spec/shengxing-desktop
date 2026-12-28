@@ -1,0 +1,9 @@
+《声行》校赛冲刺 E 功能优化增补（2026-12-28）
+与原「声行功能修复8文件.zip」的关系：
+- src/api/index.js、src/composables/useBackend.js：新版，替换原 zip 里同名文件（原 zip 那两份不要再用）。
+- src/stores/calendar.js、src/stores/calendar.test.js：新增文件，原 zip 没有，一并复制。
+复制目标：D:\timeplay\TimePlay\frontend\ 同相对路径（先备份旧文件）。
+另外 4 个 .vue（EventForm/BatchConfirmDialog/WorkflowPanel/AgendaPanel）不在本 zip，
+由 Muse 直接写回（等汇总决定），与本 zip 先后顺序不互相卡：.vue 先落地也能用，
+.js 落地后离线队列回放/冲突 force 同步才完整。
+复制后：npm test（应 15 条全过）→ npm run build → 重新打包。

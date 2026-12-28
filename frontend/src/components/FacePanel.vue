@@ -43,6 +43,11 @@
 import { ref, onMounted, onBeforeUnmount } from 'vue'
 import { ElMessage } from 'element-plus'
 
+// 与 api/index.js 相同的后端地址规则：打包版 file:// 下相对 /api 永远失败且被 catch 吞掉，表情识别会静默全灭。
+const API_BASE = String(import.meta.env.VITE_API_BASE || '').replace(/\/+$/, '')
+  || (import.meta.env.DEV ? '/api' : (window.location.protocol === 'file:' ? 'http://127.0.0.1:8000/api' : '/api'))
+
+
 const videoRef    = ref(null)
 const overlayRef  = ref(null)
 const mirror      = ref(true)
@@ -118,6 +123,7 @@ async function scanDevicesAndPick() {
 }
 
 async function startCamera() {
+  if (streaming.value || detectTimer) return // 防连点开出两条流/两个轮询
   try {
     const constraints = selectedDeviceId.value
       ? { video: { deviceId: { exact: selectedDeviceId.value }, width: { ideal: 640 }, height: { ideal: 480 } }, audio: false }
@@ -126,7 +132,7 @@ async function startCamera() {
     videoRef.value.srcObject = stream
     isStreaming.value = true; streaming.value = true
     // 预加载 /api/face/status
-    try { await fetch('/api/face/status') } catch {}
+    try { await fetch(`${API_BASE}/face/status`, { signal: AbortSignal.timeout(3000) }) } catch {}
     detectTimer = setInterval(captureAndDetectFace, DETECT_INTERVAL)
   } catch (e) {
     ElMessage.error(`开摄像头失败: ${e.message}`)
@@ -161,13 +167,15 @@ async function captureAndDetectFace() {
     c2.drawImage(v, 0, 0, canvas.width, canvas.height)
     const b64 = canvas.toDataURL('image/jpeg', 0.75)
 
-    const resp = await fetch('/api/face/detect', {
+    // 必须带超时：请求挂死时 sending 永远 true，识别静默停摆到重启摄像头为止
+    const resp = await fetch(`${API_BASE}/face/detect`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ image: b64 })
+      body: JSON.stringify({ image: b64 }),
+      signal: AbortSignal.timeout(5000)
     })
     const data = await resp.json()
-    lastFaces.value = data.faces || []
+    lastFaces.value = Array.isArray(data?.faces) ? data.faces : []
 
     // 画骨骼 + 表情文本
     ctx.clearRect(0, 0, c.width, c.height)
@@ -175,12 +183,15 @@ async function captureAndDetectFace() {
     for (const face of lastFaces.value) {
       // 画 landmarks（稀疏一点，每 5 个点画一个，避免卡顿）
       ctx.fillStyle = '#42a5f5'; ctx.beginPath()
-      for (let i = 0; i < face.landmarks.length; i += 5) {
-        const p = face.landmarks[i]
+      const landmarks = Array.isArray(face.landmarks) ? face.landmarks : []
+      for (let i = 0; i < landmarks.length; i += 5) {
+        if (!Array.isArray(landmarks[i])) continue
+        const p = landmarks[i]
         ctx.moveTo(p[0], p[1]); ctx.arc(p[0], p[1], 1.5, 0, Math.PI*2)
       }
       ctx.fill()
       // 画 bbox + 表情
+      if (!Array.isArray(face.bbox) || face.bbox.length < 4) continue
       const [bx, by, bw, bh] = face.bbox
       ctx.strokeStyle = '#42a5f5'; ctx.lineWidth = 2
       ctx.strokeRect(bx, by, bw, bh)

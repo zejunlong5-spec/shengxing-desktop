@@ -11,7 +11,7 @@
         <el-option label="人物" value="person" />
         <el-option label="其他" value="other" />
       </el-select>
-      <el-button size="small" type="primary" @click="addMemory">➕</el-button>
+      <el-button size="small" type="primary" aria-label="添加记忆" title="添加记忆" @click="addMemory">➕</el-button>
     </div>
 
     <!-- Tab 切换 -->
@@ -52,6 +52,9 @@
     <div class="mp-empty" v-else-if="tab === 'search' && searched">
       <span>没找到 😅 试试换个说法</span>
     </div>
+    <div class="mp-empty" v-else-if="tab === 'search' && !searched && loadError">
+      <span>连不上本地服务，暂时读不到记忆（不代表没有记忆）。请确认声行已完整启动后再打开这里。</span>
+    </div>
 
     <!-- 全部记忆面板 -->
     <div class="mp-list" v-if="tab === 'list'">
@@ -62,11 +65,14 @@
         <span class="mp-value">{{ m.value }}</span>
         <el-button link size="small" type="danger" @click="forget(m.category, m.key)">删</el-button>
       </div>
-      <div class="mp-empty" v-if="!allMemories.length"><span>还没有记忆，说一句「我家在长沙」让小伴记住</span></div>
+      <div class="mp-empty" v-if="!allMemories.length">
+        <span v-if="loadError">连不上本地服务，暂时读不到记忆（不代表没有记忆）。</span>
+        <span v-else>还没有记忆，说一句「我家在长沙」让小伴记住</span>
+      </div>
     </div>
 
     <!-- 状态 -->
-    <div class="mp-status" v-if="status">
+    <div class="mp-status" v-if="status && status.total != null">
       <el-tag size="small" :type="status.vector_count === status.total ? 'success' : 'warning'">
         {{ status.backend || 'sqlite-vec' }}
       </el-tag>
@@ -81,6 +87,9 @@
 <script setup>
 import { ref, onMounted, watch } from 'vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
+// 与 api/index.js 相同的后端地址规则（Electron file:// 直连本地后端），避免相对路径在打包版失效
+const API_BASE = String(import.meta.env.VITE_API_BASE || '').replace(/\/+$/, '')
+  || (import.meta.env.DEV ? '/api' : (window.location.protocol === 'file:' ? 'http://127.0.0.1:8000/api' : '/api'))
 
 const newMemory = ref('')
 const newCategory = ref('preference')
@@ -91,6 +100,7 @@ const searched = ref(false)
 const status = ref(null)
 const tab = ref('search')
 const allMemories = ref([])
+const loadError = ref(false)
 
 const catMap = { preference: '偏好', location: '地点', route: '路线', person: '人物', other: '其他' }
 const catLabel = c => catMap[c] || c
@@ -99,15 +109,21 @@ const shortPath = p => p ? p.split(/[\\/]/).slice(-2).join('/') : ''
 
 async function refreshStatus() {
   try {
-    status.value = await fetch('/api/memory/status').then(r => r.json())
-  } catch {}
+    const r = await fetch(`${API_BASE}/memory/status`, { signal: AbortSignal.timeout(8000) })
+    if (!r.ok) throw new Error('memory status failed')
+    status.value = await r.json()
+    loadError.value = false
+  } catch { loadError.value = true }
 }
 
 async function refreshList() {
   try {
-    const d = await fetch('/api/memory/list').then(r => r.json())
-    allMemories.value = d.items || []
-  } catch {}
+    const r = await fetch(`${API_BASE}/memory/list`, { signal: AbortSignal.timeout(8000) })
+    if (!r.ok) throw new Error('memory list failed')
+    const d = await r.json()
+    allMemories.value = Array.isArray(d.items) ? d.items : (Array.isArray(d) ? d : [])
+    loadError.value = false
+  } catch { loadError.value = true }
 }
 
 onMounted(async () => {
@@ -120,10 +136,12 @@ watch(tab, v => { if (v === 'list') refreshList() })
 async function addMemory() {
   if (!newMemory.value.trim()) return
   try {
-    const r = await fetch('/api/memory/add', {
+    const r = await fetch(`${API_BASE}/memory/add`, {
       method: 'POST', headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ text: newMemory.value.trim(), category: newCategory.value })
+      body: JSON.stringify({ text: newMemory.value.trim(), category: newCategory.value }),
+      signal: AbortSignal.timeout(8000)
     })
+    if (!r.ok) throw new Error('memory add failed') // 否则后端报错也弹「已记住」假成功
     const data = await r.json()
     ElMessage.success(`✅ 已记住 (id=${data.id})`)
     newMemory.value = ''
@@ -139,12 +157,14 @@ async function doSearch() {
   if (!query.value.trim()) return
   searched.value = true
   try {
-    const r = await fetch('/api/memory/search', {
+    const r = await fetch(`${API_BASE}/memory/search`, {
       method: 'POST', headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ query: query.value.trim(), top_k: topK.value })
+      body: JSON.stringify({ query: query.value.trim(), top_k: topK.value }),
+      signal: AbortSignal.timeout(8000)
     })
+    if (!r.ok) throw new Error('memory search failed')
     const data = await r.json()
-    results.value = data.results || []
+    results.value = Array.isArray(data.results) ? data.results : []
   } catch (e) {
     ElMessage.error('搜索失败')
   }
@@ -153,7 +173,7 @@ async function doSearch() {
 async function forget(category, key) {
   try {
     await ElMessageBox.confirm(`删除记忆 [${category}] ${key}?`, '确认', { type: 'warning' })
-    const r = await fetch(`/api/memory/forget/${category}/${encodeURIComponent(key)}`, { method: 'DELETE' })
+    const r = await fetch(`${API_BASE}/memory/forget/${category}/${encodeURIComponent(key)}`, { method: 'DELETE', signal: AbortSignal.timeout(8000) })
     if (r.ok) {
       ElMessage.success('已删除')
       await refreshStatus()

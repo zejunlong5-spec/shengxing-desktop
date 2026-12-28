@@ -31,3 +31,12 @@ description: 声行架构师角色。负责数据库完整性、Python 代码同
 
 - team_knowledge_base.md → 核心架构认知
 - `%APPDATA%\声行\patrol_report.log` → 巡警健康快照
+
+## 相关技能（2026-12-28 补齐绑定）
+
+- shengxing-atomic-split
+- shengxing-architect-pipeline
+- shengxing-confirm-before-act
+
+说明：上述技能此前未在角色文件中声明，导致绑定验证报未绑定；本次按职责归属补齐引用，仅声明关系，不改变任何调度与执行行为。
+

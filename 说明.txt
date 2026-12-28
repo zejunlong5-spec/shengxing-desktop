@@ -1,0 +1,102 @@
+《声行》功能修复 8 文件 —— 手动覆盖说明
+========================================
+日期：2026-12-28
+背景：校赛作品截止 2026-12-30 11:00。申报书含界面截图，前端布局已冻结，
+本包只含 8 个 .js 功能修复，不改任何界面布局/文案/颜色。
+
+【第一步：先备份旧文件（覆盖前必做）】
+把电脑上现有的 5 个旧文件复制到
+  D:\timeplay\_backup_20261228\js-manual\
+保持原来的目录结构，即备份后应为：
+  D:\timeplay\_backup_20261228\js-manual\frontend\src\stores\settings.js
+  D:\timeplay\_backup_20261228\js-manual\frontend\src\config\project.js
+  D:\timeplay\_backup_20261228\js-manual\frontend\src\api\index.js
+  D:\timeplay\_backup_20261228\js-manual\frontend\src\composables\useBackend.js
+  D:\timeplay\_backup_20261228\js-manual\frontend\src\composables\useRecorder.js
+（另外 3 个是新增文件，电脑上原本没有，不用备份。）
+备份文件夹不存在就自己新建；js-manual 文件夹也要新建。
+
+【第二步：解压覆盖】
+本 zip 内的结构是 frontend\...，正好对应项目目录。
+方法 A（直接覆盖）：右键 zip → 全部解压缩 → 解压位置填
+  D:\timeplay\TimePlay\
+  提示同名文件时选「替换目标中的文件」。解压后 D:\timeplay\TimePlay\
+  下会多一个本说明.txt，不影响程序，留着或删掉都行。
+方法 B（稳妥）：先解压到桌面任意空文件夹，按下面大小对照表核对 8 个
+  文件大小无误后，再把解压出的 frontend 文件夹复制到
+  D:\timeplay\TimePlay\ ，提示时选替换。
+两种方法效果一样。不要把文件解压到 frontend\src 等更深一层，
+否则会多套一层 frontend\frontend，等于没覆盖。
+
+【逐文件对照表】源（zip 内）→ 目标（电脑上），5 个覆盖、3 个新增
+1. frontend\src\stores\settings.js
+   → D:\timeplay\TimePlay\frontend\src\stores\settings.js【覆盖】
+   功能：默认朗读音量 0 改为 80，切到安心模式时音量为 0 自动恢复 80，
+         并记录是否完成过首启引导（不可见，不改界面）。
+2. frontend\src\stores\settings.test.js
+   → D:\timeplay\TimePlay\frontend\src\stores\settings.test.js【新增】
+   功能：上面音量逻辑的 4 条自动测试，只在跑 npm test 时用，不进界面。
+3. frontend\src\config\project.js
+   → D:\timeplay\TimePlay\frontend\src\config\project.js【覆盖】
+   功能：删掉写死在代码里的联系电话（已移除，见下面验证方法），
+         新增一个 scene 字段；界面已回退原版，该字段不显示。
+4. frontend\src\api\index.js
+   → D:\timeplay\TimePlay\frontend\src\api\index.js【覆盖】
+   功能：把后端地址 API_BASE 导出供其他模块共用，避免各写一份（不可见）。
+5. frontend\src\composables\useBackend.js
+   → D:\timeplay\TimePlay\frontend\src\composables\useBackend.js【覆盖】
+   功能：后端探活失败时重试间隔逐步拉长（2.5 秒→最长 30 秒），
+         不再高频重试耗电/刷日志（不可见）。
+6. frontend\src\composables\useRecorder.js
+   → D:\timeplay\TimePlay\frontend\src\composables\useRecorder.js【覆盖】
+   功能：麦克风/语音识别失败时提示更清楚并给出下一步怎么做；
+         只在失败时出现，正常界面不变。
+7. frontend\src\utils\workflowList.js
+   → D:\timeplay\TimePlay\frontend\src\utils\workflowList.js【新增】
+   功能：工作流列表数据形态兼容工具（防后端返回格式变化时页面崩）。
+8. frontend\src\utils\workflowList.test.js
+   → D:\timeplay\TimePlay\frontend\src\utils\workflowList.test.js【新增】
+   功能：上面工具的 3 条自动测试，只在跑 npm test 时用。
+
+【第三步：复制后验证】
+1. 文件大小对照（资源管理器里右键→属性看「大小」，要一字不差）：
+   frontend\src\stores\settings.js            11220 字节
+   frontend\src\stores\settings.test.js        1596 字节
+   frontend\src\config\project.js               944 字节
+   frontend\src\api\index.js                  19347 字节
+   frontend\src\composables\useBackend.js      3524 字节
+   frontend\src\composables\useRecorder.js     23436 字节
+   frontend\src\utils\workflowList.js           500 字节
+   frontend\src\utils\workflowList.test.js      876 字节
+   对不上说明没覆盖成功（多半是解压多套了一层目录），重新按第二步来。
+2. 跑测试：在 D:\timeplay\TimePlay\frontend 文件夹里打开终端
+   （地址栏输入 cmd 回车，或右键→在终端中打开），依次运行：
+     npm run build
+     npm test
+   build 成功说明代码能编译；test 应全部通过（新增 7 条用例在内）。
+   若有失败，先截图发 Muse，不要继续打包。
+3. 默认音量验证：重新构建打包后打开新版声行，切到安心模式，
+   看设置里的朗读音量滑杆应为 80（旧版默认是 0、没声音）。
+   注意：滑杆只在安心模式下显示，这是原版设计，没改。
+4. 联系电话已去除验证（不用把号码打出来）：
+   用记事本打开 D:\timeplay\TimePlay\frontend\src\config\project.js，
+   按 Ctrl+F 搜 contact，应提示找不到；文件大小为 944 字节。
+   两项都对，就说明写死的联系电话已经不在代码里了。
+
+【第四步：2 个 .ps1.txt 改名（可选，不改名也能走正式打包）】
+D:\timeplay\TimePlay\ 下有两个新版脚本以 .txt 结尾存放：
+  release.ps1.txt          → 改名为 release.ps1（覆盖同名旧版）
+  test-regression.ps1.txt  → 改名为 test-regression.ps1（覆盖同名旧版）
+改名前建议把旧的两个 .ps1 先改名留底（如 release-old.ps1），
+方便回滚。注意：
+  - 新版 release.ps1 只是本机快速同步验证用的，手打包的 app.asar
+    不含 node_modules，【不能】拿它同步出的包交作品/外发。
+  - 正式交作品的包必须用 electron-builder 打：
+      cd D:\timeplay\TimePlay\frontend
+      npm run dist:win
+  - 如果决定只走 dist:win，这两个 .txt 不改名也完全不影响。
+
+【提醒】
+- 覆盖源码后必须重新构建打包，旧的 D:\timeplay\ShengXing 包和旧
+  安装程序里还是旧代码，不能直接拿去交。
+- 打包与自查的完整命令顺序见《sprint-A-zip与打包.md》。

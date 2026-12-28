@@ -7,9 +7,12 @@
 
     <!-- 按钮主体 -->
     <button
+      type="button"
       class="voice-btn"
       :class="[`state-${store.voiceState}`]"
       :disabled="store.voiceState === 'processing' || store.voiceState === 'speaking'"
+      :aria-label="store.voiceState === 'recording' ? '停止录音' : '语音输入：点一下开始说话'"
+      :title="store.voiceState === 'recording' ? '停止录音' : '点一下说话'"
       @click.prevent="onClick"
     >
       <!-- idle 状态：麦克风图标 -->

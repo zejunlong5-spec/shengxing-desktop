@@ -166,6 +166,10 @@ def scan_once():
             # IDE shell integration → 放过
             if is_ide:
                 continue
+            # 2026-12-28：宿主 AI 工具（豆包/Muse/WorkBuddy）自己拉起的 shell 一律放过。
+            # 它们不是声行的弹窗缺陷，报出来只刷噪音，被误杀后宿主还会重拉造成反复闪窗。
+            if is_doubao:
+                continue
             # 如果是我们自己允许的忽略
             if not is_allowed({"Name": name, "CommandLine": ""}):
                 anomalies.append({
@@ -174,13 +178,9 @@ def scan_once():
                 })
         # node.exe 如果 parent 是豆包也弹
         elif name == "node.exe":
-            if is_ide:
+            # 2026-12-28：IDE / 宿主 AI 拉起的 node 一律放过（同上）
+            if is_ide or is_doubao:
                 continue
-            if is_doubao:
-                anomalies.append({
-                    "name": name, "pid": pid, "parent": parent,
-                    "cmdline": "[node.exe] (Doubao MCP)",
-                })
     return anomalies
 
 def write_report(anomalies):
@@ -264,17 +264,17 @@ def kill_mcp_cmds():
         pid = p["ProcessId"]
         parent = p.get("ParentProcessId", 0)
 
-        # 1) parent 链有豆包 → 杀
+        # 1) parent 链有豆包 → 只记录，不杀（2026-12-28）
+        #    杀掉会被宿主自动重拉，反而造成黑窗反复闪现。
         if _is_doubao_parent(pid, by_pid):
-            kills.append(pid)
+            log("observe doubao-hosted %s pid=%s (skip kill)" % (name, pid))
             continue
 
         # 2) parent 已死（不是 0 且 procs 表里找不到）→ 杀
         #    python.exe（CONSOLE 宿主）也杀，但要先确认不是守护自己
-        if parent != 0 and parent not in by_pid:
-            # 白名单：Trae shell integration powershell（name=powershell + parent 已死）
-            # 我们靠 pid 范围粗略过滤——Trae 的 powershell 通常 parent 是 Trae CN.exe 常驻
-            kills.append(pid)
+        # 2) 原「parent 已死就杀」已移除（2026-12-28）：
+        #    短命脚本退出后其控制台可能仍在跑用户的任务（如构建、上传），
+        #    盲杀风险大于收益，改为只由显式 --kill-mcp-cmd 触发。
 
     # 去重
     kills = list(set(kills))
@@ -296,7 +296,7 @@ def kill_mcp_cmds():
 
 def main():
     args = sys.argv[1:]
-    do_kill_mcp = "--kill-mcp-cmd" in args or "--silent-fix" in args or "--once" in args
+    do_kill_mcp = "--kill-mcp-cmd" in args or "--silent-fix" in args
     # 默认也杀（安全目标，豆包会自动重拉），除非 --no-kill
     if "--no-kill" in args:
         do_kill_mcp = False

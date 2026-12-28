@@ -70,6 +70,26 @@ def _dev_root():
 
 def main():
     dev_root = _dev_root()
+
+    # 加载用户 .env：没有 AMAP_KEY 时 geocode 会回落到 OSM（nominatim），
+    # 地理编码/附近搜索必然失败——那是验证脚本自身缺陷，不是产品 bug，会误派单给后端。
+    try:
+        _env = os.path.join(APPDATA, ".env")
+        if os.path.isfile(_env):
+            with open(_env, encoding="utf-8-sig") as _f:
+                for _line in _f:
+                    _line = _line.strip()
+                    if not _line or _line.startswith("#") or "=" not in _line:
+                        continue
+                    _k, _v = _line.split("=", 1)
+                    os.environ.setdefault(_k.strip(), _v.strip().strip('"').strip("'"))
+    except Exception:
+        pass
+
+    # 同一类隐患：db.py 默认库是源码目录 calendar.db（空库），真实库在 %APPDATA%\声行。
+    # 不设 DB_PATH 时「出门前简报」的日程段会读空库（no such table: events），误判为失败。
+    os.environ.setdefault("DB_PATH", os.path.join(APPDATA, "calendar.db"))
+
     backend = os.path.join(dev_root, "calendar_backend")
     agent_dir = os.path.join(backend, "agent")
     for p in (agent_dir, backend):
@@ -127,6 +147,120 @@ def main():
               critical=False)
     except Exception as e:
         check("天气", "天气查询（北京）", False, str(e))
+
+    # ── 今晚（12-29）新增能力：空气 / 穿衣 / 公交 / 新闻缓存 ──────────
+    # 只验证"是否还能用"，不追求覆盖率；每 30 轮跑一次，耗时可接受。
+    try:
+        from agenda.weather import clothing_hint, fetch_air_quality
+        h = clothing_hint(-5)
+        check("新能力", "穿衣建议（-5℃）", "羽绒服" in h and "帽子" in h, h[:60])
+        a = fetch_air_quality(30.59, 114.30, timeout=10)
+        check("新能力", "空气质量（武汉，免key）",
+              bool(a and a.get("aqi") is not None),
+              f"aqi={a.get('aqi') if a else None} 等级={a.get('category') if a else '-'}")
+    except Exception as e:
+        check("新能力", "空气/穿衣模块", False, str(e))
+
+    try:
+        import tools as _at
+        d = json.loads(_at._query_weather({"city": "武汉", "focus": "clothing"}))
+        check("新能力", "穿衣播报（武汉）",
+              bool(d.get("ok")) and "穿" in (d.get("msg") or ""), (d.get("msg") or "")[:60])
+    except Exception as e:
+        check("新能力", "穿衣播报（武汉）", False, str(e))
+
+    # 公交要联网 + 高德 key：没配 key 时不验证，避免把"没配 key"误报成产品故障
+    if os.environ.get("AMAP_KEY"):
+        try:
+            import tools as _at
+            d = json.loads(_at._query_bus_route(
+                {"origin": "武汉站", "destination": "黄鹤楼"}, ""))
+            check("新能力", "公交换乘（武汉站→黄鹤楼）", bool(d.get("ok")),
+                  (d.get("msg") or "")[:70])
+        except Exception as e:
+            check("新能力", "公交换乘", False, str(e))
+
+    # 新闻只看预热缓存（不触发 20 秒联网，不耗搜索额度），未预热不算失败
+    try:
+        import tools as _at
+        cached = _at._news_cached()
+        if cached:
+            check("新能力", "新闻缓存已就绪", bool(cached.get("text")),
+                  f"{len(cached.get('text') or '')} 字")
+        else:
+            check("新能力", "新闻缓存已就绪", True, "未预热（不算失败）")
+    except Exception as e:
+        check("新能力", "新闻缓存", False, str(e))
+
+    # 系统自检（纯本地 psutil，稳定可验证）
+    try:
+        import tools as _at
+        d = json.loads(_at._query_system_health({}))
+        check("新能力", "电脑状态自检", bool(d.get("ok")), (d.get("msg") or "")[:70])
+    except Exception as e:
+        check("新能力", "电脑状态自检", False, str(e))
+
+    # 屏幕找字：屏幕内容不可控，"找不到"是正常结果，只验证不崩、给出可懂的话
+    try:
+        import tools as _at
+        d = json.loads(_at._find_on_screen({"keyword": "文件"}))
+        detail = ("找到：" + (d.get("msg") or "")[:60]) if d.get("ok") else ("未找到（正常）：" + (d.get("msg") or "")[:45])
+        check("新能力", "屏幕找字（不崩即可）", True, detail)
+    except Exception as e:
+        check("新能力", "屏幕找字", False, str(e))
+
+    # 屏幕描述：不实调视觉模型（每轮巡检会烧额度），只验证工具已注册 + 截屏链路可用
+    try:
+        import tools as _at
+        names = [t["function"]["name"] for t in _at.get_tools()]
+        ok_reg = "describe_screen" in names
+        from PIL import ImageGrab
+        img = ImageGrab.grab()
+        check("新能力", "屏幕描述（注册+截屏）", ok_reg and img.width > 0,
+              f"注册={ok_reg} 截图={img.width}x{img.height}")
+    except Exception as e:
+        check("新能力", "屏幕描述", False, str(e))
+
+    # 出门前简报：实时天气/空气 + 本地日程，一次组装
+    try:
+        import tools as _at
+        d = json.loads(_at._departure_brief({"city": "武汉"}))
+        txt = ((d.get("data") or {}).get("text") or d.get("msg") or "")
+        ok = bool(d.get("ok")) and ("穿" in txt or "带伞" in txt)
+        check("新能力", "出门前简报（武汉）", ok, txt[:90])
+    except Exception as e:
+        check("新能力", "出门前简报", False, str(e))
+
+    # 下一件事：只验证不崩且能给出可用的一句话（真实日程读不到也应回「都没有日程」）
+    try:
+        import tools as _at
+        d = json.loads(_at._next_up({}))
+        ok = bool(d.get("ok")) and ("现在" in (d.get("msg") or ""))
+        check("新能力", "下一件事提醒", ok, (d.get("msg") or "")[:70])
+    except Exception as e:
+        check("新能力", "下一件事提醒", False, str(e))
+
+    # 念文件：用仓库内真实 md 验证读取链路（不碰用户数据）
+    try:
+        import tools as _at
+        target = os.path.join(dev_root, "README.md")
+        if os.path.isfile(target):
+            d = json.loads(_at._read_file({"path": target}))
+            check("新能力", "念本地文件（README）", bool(d.get("ok")),
+                  (d.get("msg") or "")[:60])
+        else:
+            check("新能力", "念本地文件（README）", True, "README 不存在，跳过")
+    except Exception as e:
+        check("新能力", "念本地文件", False, str(e))
+
+    # 找文件：用一个必然存在的名字，验证 6 秒内能返回（找到或没找到都算正常）
+    try:
+        import tools as _at
+        d = json.loads(_at._find_file({"name": "README", "root": os.path.join(dev_root, "docs")}))
+        check("新能力", "找电脑里的文件（不崩即可）", True,
+              (d.get("msg") or "")[:70])
+    except Exception as e:
+        check("新能力", "找电脑里的文件", False, str(e))
 
     # ── 记忆（只读检查 user_memory 表）──────────────────────────────
     db_path = os.path.join(APPDATA, "calendar.db")

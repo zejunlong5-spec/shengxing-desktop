@@ -4,7 +4,7 @@ import { ElMessage } from 'element-plus'
 // dev 走 vite 代理（/api → 127.0.0.1:8000）
 // Electron（file://）直连本地后端；浏览器/手机/平板访问时走同源 /api，由部署端反向代理到后端
 const IS_FILE = typeof window !== 'undefined' && window.location.protocol === 'file:'
-const API_BASE = String(import.meta.env.VITE_API_BASE || '').replace(/\/+$/, '')
+export const API_BASE = String(import.meta.env.VITE_API_BASE || '').replace(/\/+$/, '')
   || (import.meta.env.DEV ? '/api' : (IS_FILE ? 'http://127.0.0.1:8000/api' : '/api'))
 
 const http = axios.create({
@@ -26,7 +26,7 @@ const APP_STARTED_AT = Date.now()
 http.interceptors.response.use(
   (res) => {
     // 后端统一返回 { status, message, data }
-    if (res.data.status === 'error') {
+    if (res.data?.status === 'error') { // 空/非对象响应别在拦截器里抛 TypeError 把成功变失败
       if (!res.config?.silent) ElMessage.error(res.data.message || '操作失败')
       return Promise.reject(res.data)
     }
@@ -40,8 +40,10 @@ http.interceptors.response.use(
     if (err.config?.silent) return Promise.reject(err)
 
     // 网络错误 / 后端 4xx 5xx（HTTPException detail）
+    const detail = err.response?.data?.detail
     const msg =
-      err.response?.data?.detail?.message ||
+      (typeof detail === 'string' && detail) ||
+      detail?.message ||
       err.response?.data?.message ||
       '网络异常，请稍后重试'
     const genericNetworkFailure = !err.response && msg === '网络异常，请稍后重试'
@@ -254,13 +256,16 @@ export const refreshStationData = () => http.post('/stations/refresh', null, { t
 /** 机票数据源是否已配置 */
 export const getFlightConfig = () => http.get('/flights/config')
 
-/** 查询航班（出发/到达机场三字码 + 日期） */
+/** 查询航班（出发/到达机场三字码 + 日期）。
+ *  后端上游单次调用超时 15s、多机场组合更久；前端默认 10s 会先于后端放弃，
+ *  把「还在查」误报成查询失败，故与查车次一样放宽到 60s。 */
 export const searchFlightsApi = (from, to, date) =>
-  http.get('/flights/search', { params: { from, to, date } })
+  http.get('/flights/search', { params: { from, to, date }, timeout: 60000 })
 
-/** 查询航班实时状态（航班号含航司二字码 + 日期，数据源飞常准） */
+/** 查询航班实时状态（航班号含航司二字码 + 日期，数据源飞常准）。
+ *  后端上游超时 25s，前端须等得比它久，否则必然假失败。 */
 export const queryFlightStatusApi = (flightNo, date) =>
-  http.get('/flights/status', { params: { flightNo, date } })
+  http.get('/flights/status', { params: { flightNo, date }, timeout: 35000 })
 
 // ---- 参赛成果统计 ----
 
@@ -400,8 +405,8 @@ export const workflowStart = (name, description = '') =>
 /** 停止录制 */
 export const workflowStop = () => http.post('/workflow/stop')
 
-/** 录制状态 */
-export const workflowStatus = () => http.get('/workflow/status')
+/** 录制状态（1 秒轮询，失败静默：否则后端中途挂掉会每两秒弹一次错误 toast 刷屏） */
+export const workflowStatus = () => http.get('/workflow/status', { silent: true })
 
 /** 列出所有工作流 */
 export const workflowList = (limit = 50) => http.get('/workflow/list', { params: { limit } })

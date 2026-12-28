@@ -10,7 +10,9 @@
     "preview": "vite preview",
     "electron": "electron .",
     "test": "vitest run src",
+    "test:pet": "vitest run electron/pet",
     "test:electron": "node --test electron/*.test.cjs",
+    "test:all": "vitest run src electron/pet && node --test electron/*.test.cjs",
     "test:watch": "vitest",
     "dist:win": "vite build && electron-builder --win --x64"
   },

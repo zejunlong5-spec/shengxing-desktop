@@ -82,8 +82,10 @@ DB_TIMEOUT = float(os.getenv("DB_TIMEOUT", "5.0"))
 
 # ── 机票查询（聚合数据 航班订票查询）─────────────────────────────
 JUHE_FLIGHT_KEY = os.getenv("JUHE_FLIGHT_KEY", "")
-# 机票查询结果缓存时长（秒），同航线同日期内复用，减少聚合 API 调用次数；默认 12 小时，可在 .env 用 FLIGHT_CACHE_TTL 覆盖
-FLIGHT_CACHE_TTL = int(os.getenv("FLIGHT_CACHE_TTL", "43200"))
+# 机票查询结果缓存时长（秒），同航线同日期内复用，减少聚合 API 调用次数。
+# 默认 10 分钟：票价和余票是会变的，评委现场查不能看到半天前的数据；
+# 需要省钱可在 .env 用 FLIGHT_CACHE_TTL 调大。
+FLIGHT_CACHE_TTL = int(os.getenv("FLIGHT_CACHE_TTL", "600"))
 
 # ── 实时航班状态（飞常准 Aviation MCP）─────────────────────────────
 # 申请：https://ai.variflight.com 注册（新用户送 50 元体验额度，5000 积分）→ 控制台「API Keys」创建密钥

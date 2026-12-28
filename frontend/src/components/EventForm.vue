@@ -110,7 +110,6 @@
 import { ref, computed, watch, nextTick } from 'vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { useCalendarStore } from '@/stores/calendar'
-import { createEvent, updateEvent } from '@/api'
 import { calendarDB } from '@/db'
 
 const store = useCalendarStore()
@@ -175,30 +174,26 @@ const rules = {
 }
 
 /**
- * 包一层冲突处理：先正常提交，命中 409 则弹确认，确认后带 force 重试。
- * fn 形如 (force) => createEvent(payload, force)
- * 返回 { data } 或 null（用户取消/失败）
+ * 本地优先保存：先写 IndexedDB（离线也能增/改，本地 UUID 日程也能编辑），
+ * 后端同步由 store 尽力推送、失败入队上线回放。
+ * 旧实现直连后端 API：后端一离线表单就存不了；本地新建的 UUID 日程编辑时
+ * 把 UUID 当后端整数 id 发过去必然 422；后端返回的整数 id 还被裸写进
+ * IndexedDB，与已有的字符串 id 记录重复成两条。
+ * 冲突判定与后端一致：同日另一事件与目标时间相差 <30 分钟。
  */
-async function submitWithConflict(fn) {
-  try {
-    const res = await fn(false)
-    return res   // { status, message, data }
-  } catch (e) {
-    if (e?.response?.status === 409) {
-      try {
-        await ElMessageBox.confirm(
-          `${e.response.data.detail.message}。仍要保存吗？`,
-          '时段冲突',
-          { confirmButtonText: '仍然保存', cancelButtonText: '取消', type: 'warning' }
-        )
-        const res = await fn(true)          // 用户确认 → 强制写入
-        return res
-      } catch {
-        return null            // 用户取消
-      }
-    }
-    return null                // 非冲突错误（拦截器已 toast）
+async function findLocalConflicts(fields) {
+  const sameDay = await calendarDB.getEventsByDate(fields.event_date).catch(() => [])
+  const toMin = (t) => {
+    const [h, m] = String(t || '').slice(0, 5).split(':').map(Number)
+    return Number.isFinite(h) && Number.isFinite(m) ? h * 60 + m : null
   }
+  const target = toMin(fields.event_time)
+  if (target == null) return []
+  return sameDay.filter((ev) => {
+    if (isEdit.value && String(ev.id) === String(store.editingEvent.id)) return false
+    const other = toMin(ev.event_time)
+    return other != null && Math.abs(target - other) < 30
+  })
 }
 
 async function handleSubmit() {
@@ -206,23 +201,48 @@ async function handleSubmit() {
   const valid = await formRef.value?.validate().catch(() => false)
   if (!valid) return
 
+  const fields = {
+    title: form.value.title,
+    event_date: form.value.event_date,
+    event_time: String(form.value.event_time || '').slice(0, 5),
+    description: form.value.description || '',
+    category: form.value.category || 'default',
+    reminder: !!form.value.reminder,
+  }
+
   submitting.value = true
   try {
-    const res = isEdit.value
-      ? await submitWithConflict((force) => updateEvent(store.editingEvent.id, form.value, force))
-      : await submitWithConflict((force) => createEvent(form.value, force))
-    if (!res) return
-
-    // 写入本地 IndexedDB，确保 fetchDayEvents 能立即读到
-    const ev = res.data
-    if (ev) {
-      await calendarDB.putEvent(ev)
+    let force = false
+    const conflicts = await findLocalConflicts(fields)
+    if (conflicts.length) {
+      const desc = '该时段已有安排：' + conflicts.map(c => `${String(c.event_time).slice(0, 5)} ${c.title}`).join('，')
+      try {
+        await ElMessageBox.confirm(
+          `${desc}。仍要保存吗？`,
+          '时段冲突',
+          { confirmButtonText: '仍然保存', cancelButtonText: '取消', type: 'warning' }
+        )
+        force = true
+      } catch {
+        return // 用户取消，不保存
+      }
     }
-
+    if (isEdit.value) {
+      const res = await store.updateEvent(store.editingEvent.id, fields, { force })
+      if (!res?.data) {
+        ElMessage.error('这条日程已不存在，可能已被删除')
+        store.closeForm()
+        return
+      }
+    } else {
+      await store.createEvent(fields, { force })
+    }
     ElMessage.success(isEdit.value ? '已更新' : '已添加')
     store.closeForm()
-    store.fetchDayEvents(form.value.event_date)
+    store.fetchDayEvents(fields.event_date)
     store.fetchMonthEvents()
+  } catch {
+    ElMessage.error('保存失败：本机存储暂时不可用，请稍后重试')
   } finally {
     submitting.value = false
   }
@@ -235,7 +255,7 @@ async function handleDelete() {
     ElMessage.success('已删除')
     store.closeForm()
   } catch {
-    // 错误在拦截器中已处理
+    ElMessage.error('删除失败，请稍后重试')
   } finally {
     submitting.value = false
   }

@@ -10,6 +10,8 @@ files:
   - electron/**/*
   - "!**/node_modules/*/{test,__tests__,tests,powered-test,example,examples}/**"
   - "!electron/**/*.test.cjs"
+  - "!electron/**/*.test.js"
+  - "!electron/**/*.test.mjs"
   - "!**/*.{iml,o,hprof,orig,pyc,pyo,rbc,swp,csproj,sln,xproj}"
 extraMetadata:
   main: electron/main.cjs
@@ -56,6 +58,8 @@ extraResources:
       - "!**/models/faster-whisper-medium/**"
       - "!**/models/**/*.zip"
       - "!**/net_test.txt"
+      - "!**/requirements-dev.txt"
+      - "!**/pytest.ini"
   # Local Python 3.12 runtime and installed wheels. The source .env is never
   # packaged; Electron loads optional userData/.env instead.
   - from: D:/timeplay/build/package-python-runtime
@@ -68,6 +72,8 @@ extraResources:
       - "!**/pip-*.dist-info/**"
       - "!**/setuptools/**"
       - "!**/setuptools-*.dist-info/**"
+      - "!**/*.db"
+      - "!**/.env*"
       - "!**/tests/**"
       - "!**/test/**"
       - "!**/__pycache__/**"

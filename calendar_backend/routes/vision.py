@@ -100,6 +100,27 @@ def _clean_tech_words(text: str) -> str:
     text = re.sub(r"\s+", " ", text).strip()
     return text
 
+def _compact_ocr_text(ocr_text: str, limit: int = 300) -> str:
+    """把 OCR 原文压成一段可直接朗读的文字（润色超时时的降级用）。
+
+    丢掉单字符图标（"→"、"α"、"8" 这类）和纯符号碎片——它们在屏幕上是有意义的
+    控件符号，念出来只是噪音；保留有实际内容的行，用逗号连成一段。
+    """
+    parts: list[str] = []
+    for line in (ocr_text or "").splitlines():
+        s = line.strip()
+        if len(s) < 2:
+            continue
+        if not re.search(r"[\w\u4e00-\u9fff]", s):
+            continue
+        parts.append(s)
+    return "，".join(parts)[:limit]
+
+
+# LLM 润色的等待上限。实测该 provider 单次调用可达 16s，而读屏是"用户按一下就等"
+# 的交互，等太久体验崩坏。超时就直接播报 OCR 原文（已按阅读顺序重排、已过滤图标）。
+_POLISH_TIMEOUT_S = 6.0
+
 # 图片体积上限（base64 后约 8MB，对应 JPEG 约 6MB，足够一张 1080p 截图）
 _MAX_IMAGE_B64 = 8 * 1024 * 1024
 
@@ -117,6 +138,123 @@ def _get_ocr():
         except Exception as e:  # noqa: BLE001
             logger.warning(f"RapidOCR 加载失败: {e}")
     return _ocr_instance
+
+
+def _rows_of(blocks: list[dict]) -> list[dict]:
+    """把一组块排成阅读顺序：先按 y 聚行，行内按 x 从左到右。"""
+    if not blocks:
+        return []
+    avg_h = sum(b["h"] for b in blocks) / len(blocks)
+    tol = max(avg_h * 0.6, 4.0)  # 中心点相距不足 0.6 行高 → 视为同一行
+    blocks = sorted(blocks, key=lambda b: (b["cy"], b["cx"]))
+    rows: list[list] = []
+    for b in blocks:
+        if rows and abs(b["cy"] - rows[-1][0]) <= tol:
+            rows[-1][1].append(b)
+        else:
+            rows.append([b["cy"], [b]])
+    out: list[dict] = []
+    for _, row in rows:
+        row.sort(key=lambda b: b["cx"])
+        out.extend(row)
+    return out
+
+
+def _sort_ocr_by_reading_order(result, image_width: float | None = None) -> list[str]:
+    """把 RapidOCR 的检测结果按人眼阅读顺序重排。
+
+    RapidOCR 输出的顺序取决于检测框生成顺序，不是阅读顺序。直接拼接会让朗读
+    内容在屏幕上乱跳。更麻烦的是电脑屏幕普遍是多栏布局（左侧导航 + 主内容 +
+    右侧栏），只按"从上到下"排会把三栏文字串着念。
+
+    这里用三层启发式，零额外依赖：
+    1. 全宽块（顶部标题栏、通栏横幅）单独提前念；
+    2. 其余窄块按垂直空白带切列，块最多的列（主内容）先念，其余按左→右；
+    3. 每列内部按 y 聚行、行内按 x 排。
+
+    切不出列（单栏文档、聊天窗口）时自动退回纯 y 主序，与旧行为一致。
+    拿不到坐标的条目不会丢，追加在最后。
+    """
+    blocks: list[dict] = []
+    unknown: list[str] = []
+    for item in result or []:
+        if len(item) < 2:
+            continue
+        text = str(item[1]).strip()
+        if not text:
+            continue
+        try:
+            xs = [float(p[0]) for p in item[0]]
+            ys = [float(p[1]) for p in item[0]]
+            if not xs or not ys:
+                raise ValueError
+        except (TypeError, ValueError, IndexError, KeyError):
+            unknown.append(text)  # 无坐标 → 末尾追加，不丢字
+            continue
+        blocks.append(
+            {
+                "text": text,
+                "x0": min(xs),
+                "x3": max(xs),
+                "cy": sum(ys) / len(ys),
+                "cx": sum(xs) / len(xs),
+                "h": max(ys) - min(ys),
+            }
+        )
+
+    if not blocks:
+        return unknown
+    if len(blocks) == 1:
+        return [blocks[0]["text"]] + unknown
+
+    total_w = float(image_width or 0) or max(b["x3"] for b in blocks)
+    if total_w <= 0:
+        total_w = 1.0
+
+    # ── 1) 全宽块单独前置（标题栏、搜索框、通栏横幅） ──
+    wide = [b for b in blocks if b["x3"] - b["x0"] >= total_w * 0.5]
+    narrow = [b for b in blocks if b["x3"] - b["x0"] < total_w * 0.5]
+
+    # ── 2) 窄块按垂直空白带切列 ──
+    columns: list[list[dict]] = [narrow] if narrow else []
+    if len(narrow) >= 4:
+        spans = sorted((b["x0"], b["x3"]) for b in narrow)
+        cuts: list[float] = []
+        reach = spans[0][1]
+        for x0, x3 in spans[1:]:
+            if x0 - reach > total_w * 0.06:  # 超过 6% 屏宽的空隙 → 视为栏边界
+                cuts.append((reach + x0) / 2)
+            reach = max(reach, x3)
+        if cuts:
+            buckets: list[list[dict]] = [[] for _ in range(len(cuts) + 1)]
+            for b in narrow:
+                idx = 0
+                while idx < len(cuts) and b["cx"] > cuts[idx]:
+                    idx += 1
+                buckets[idx].append(b)
+            buckets = [bk for bk in buckets if bk]
+            if len(buckets) > 1:
+                # 主列＝"跨度最宽且块最多"的那列（主内容区通常又宽又密；
+                # 只按块数会把密集的左导航误当成主内容，先念一串菜单）
+                def _weight(bk: list[dict]) -> float:
+                    span = max(b["x3"] for b in bk) - min(b["x0"] for b in bk)
+                    return span * len(bk)
+
+                main = max(buckets, key=_weight)
+                rest = sorted(
+                    [bk for bk in buckets if bk is not main],
+                    key=lambda bk: min(b["cx"] for b in bk),
+                )
+                columns = [main] + rest
+
+    # ── 3) 逐段复位 ──
+    ordered: list[dict] = []
+    if wide:
+        ordered.extend(_rows_of(wide))
+    for col in columns:
+        ordered.extend(_rows_of(col))
+
+    return [b["text"] for b in ordered] + unknown
 
 
 async def _try_ocr_local(image_bytes: bytes) -> str | None:
@@ -137,13 +275,10 @@ async def _try_ocr_local(image_bytes: bytes) -> str | None:
         result, _ = await asyncio.to_thread(ocr, arr)
         if not result:
             return None
-        lines = []
-        for item in result:
-            # item: [box, text, confidence]
-            if len(item) >= 2:
-                lines.append(str(item[1]))
+        # 按坐标重排成阅读顺序，再拼接（否则多栏界面会串着念）
+        lines = _sort_ocr_by_reading_order(result, image_width=arr.shape[1])
         text = "\n".join(lines).strip()
-        logger.info(f"RapidOCR: {len(lines)} 行, {len(text)} chars")
+        logger.info(f"RapidOCR: {len(lines)} 行, {len(text)} chars（已按阅读顺序重排）")
         return text if text else None
     except Exception as e:  # noqa: BLE001
         logger.warning(f"RapidOCR 执行异常: {e}")
@@ -204,11 +339,19 @@ async def read_screen(req: ReadScreenReq):
         # OCR 识别出足够文字 → 用 LLM 轻量润色（glm-5.3-flash token 极少）
         logger.info(f"屏幕读取: RapidOCR 命中 ({len(ocr_text)} chars) → LLM 润色")
         try:
-            polished = await _ocr_polish(ocr_text, prompt)
-            text = polished or ocr_text[:300]
+            polished = await asyncio.wait_for(
+                _ocr_polish(ocr_text, prompt), timeout=_POLISH_TIMEOUT_S
+            )
+            text = polished or _compact_ocr_text(ocr_text)
+        except asyncio.TimeoutError:
+            # 润色太慢不等了：读屏是交互动作，宁可播报毛坯也不能让人干等
+            logger.warning(
+                f"屏幕读取: LLM 润色超过 {_POLISH_TIMEOUT_S}s，降级播报 OCR 原文"
+            )
+            text = _compact_ocr_text(ocr_text)
         except Exception as _pe:  # noqa: BLE001
             logger.warning(f"OCR 润色失败，用原文: {_pe}")
-            text = ocr_text[:300]
+            text = _compact_ocr_text(ocr_text)
         text = _clean_tech_words(text)
         return {"status": "ok", "data": {"text": text, "source": "ocr_local"}}
 

@@ -53,3 +53,12 @@ D:\timeplay\TimePlay\calendar_backend\
 - 每 10 分钟：`backend_probe.py`（health / 工具注册 / 车站 / LLM / DB 完整性，不调 LLM）
 - 每 12 小时：`train_test.py`、`flight_test.py`、`memory_test_safe.py` 端到端回归（记忆测试自动快照恢复）
 - 声行未运行时自动跳过并标记 IDLE
+
+## 相关技能（2026-12-28 补齐绑定）
+
+- shengxing-dev-backend-manager
+- shengxing-dev-restart
+- shengxing-live-runtime-sync
+
+说明：上述技能此前未在角色文件中声明，导致绑定验证报未绑定；本次按职责归属补齐引用，仅声明关系，不改变任何调度与执行行为。
+
