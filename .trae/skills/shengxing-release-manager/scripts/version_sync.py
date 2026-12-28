@@ -79,6 +79,18 @@ def main():
                                 creationflags=CF, env=ENV)
             remote_head = r2.stdout.split()[0] if r2.stdout.strip() else ""
             behind = remote_head and local_head and remote_head != local_head
+            # 2026-12-29 修正：remote != local 不等于"落后"。若 origin/main 是 HEAD 的祖先，
+            # 说明远端只追到我们某个旧提交，本地是领先（ahead，还没推）——不能报落后刷假警报。
+            if behind:
+                try:
+                    r3 = subprocess.run(
+                        ["git", "-C", DEV_ROOT, "merge-base", "--is-ancestor", remote_head, local_head],
+                        capture_output=True, text=True, timeout=10,
+                        encoding="utf-8", creationflags=CF, env=ENV)
+                    if r3.returncode == 0:
+                        behind = False   # 本地包含远端全部提交 → 本地领先，不算落后
+                except Exception:
+                    pass
             remote_ver = remote_head[:8] if remote_head else "unknown"
             local_ver = local_head[:8] if local_head else "unknown"
         except Exception: pass
