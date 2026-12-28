@@ -34,6 +34,22 @@ def dispatch(target, severity, msg, payload=None):
 
 SUSPICIOUS = ["本地微调", "国内首创", "完整无障碍", "完全自主", "全球领先"]
 DOC_EXTS = (".md", ".docx", ".txt")
+# 2026-12-29：两类不再报——
+# 1) docs/参赛/ 下的申报材料：用户明确"不管申报表"，措辞本人定稿，不自动派单
+# 2) docs-curator 的 SKILL.md：它本身是"反面例子清单"，举例不该算违规
+SKIP_PATH_PARTS = ("参赛", "docs-curator")
+# 否定式克制表述（"不是完整无障碍读屏器"/"没有本地微调模型"）本身就是正确写法
+NEGATIONS = ("不是", "没有", "并非", "不宣称", "不做", "未做", "不含")
+
+
+def _is_negated(text, w):
+    """关键词前面 15 字内含否定词 → 属于克制表述，不算问题。"""
+    idx = text.find(w)
+    while idx >= 0:
+        if any(n in text[max(0, idx - 15):idx] for n in NEGATIONS):
+            return True
+        idx = text.find(w, idx + len(w))
+    return False
 
 def list_docs(root):
     docs = []
@@ -68,7 +84,7 @@ def main():
     print("声行文档审计")
     print("=" * 50)
     docs = []
-    for root in (WORKSPACE, PROJECT):
+    for root in (PROJECT,):
         if os.path.isdir(root):
             docs.extend(list_docs(root))
     print(f"\n文档数量: {len(docs)}")
@@ -76,6 +92,8 @@ def main():
     hits = []
     for p in docs[:80]:
         if not p.lower().endswith((".md", ".txt")):
+            continue
+        if any(part in p for part in SKIP_PATH_PARTS):
             continue
         try:
             if os.path.getsize(p) > 2 * 1024 * 1024:
@@ -87,6 +105,8 @@ def main():
         for w in SUSPICIOUS:
             if w not in text:
                 continue
+            if _is_negated(text, w):
+                continue   # 克制表述，不报
             # 判断该关键词是出现在标记块内还是标记块外
             # 策略：统计关键词所有出现位置，只要有至少一个落在标记块内，就给清理师也派一条
             keyword_in_block = False
