@@ -55,7 +55,7 @@ vi.mock('@/api', () => ({
   queryFlightStatusApi: vi.fn(async () => ({ data: {} })),
 }))
 
-import { useCalendarStore } from './calendar'
+import { useCalendarStore, migrateLegacyCitySelection } from './calendar'
 
 function mockStorage() {
   const data = {}
@@ -180,5 +180,70 @@ describe('calendar 查票离线反馈与 getter', () => {
     const store = useCalendarStore()
     store.monthEvents = [{ id: 1 }, { id: 2 }]
     expect(store.localEventCount).toBe(2)
+  })
+})
+
+describe('「我的城市」= 默认出发地（车次 / 机票一起同步）', () => {
+  beforeEach(() => {
+    dbMap.clear()
+    mockStorage()
+    setActivePinia(createPinia())
+  })
+
+  it('setHomeCity 同时写 trainFromCity 与 airportFromCity，并落 localStorage', () => {
+    const store = useCalendarStore()
+    store.trainFromCity = '北京'
+    store.airportFromCity = '北京'
+    store.setHomeCity('武汉')
+    expect(store.homeCity).toBe('武汉')
+    expect(store.trainFromCity).toBe('武汉')
+    expect(store.airportFromCity).toBe('武汉')
+    expect(globalThis.localStorage.getItem('homeCity')).toBe('武汉')
+    expect(globalThis.localStorage.getItem('trainFromCity')).toBe('武汉')
+    expect(globalThis.localStorage.getItem('airportFromCity')).toBe('武汉')
+  })
+
+  it('空字符串回落北京（原有语义不变）', () => {
+    const store = useCalendarStore()
+    store.setHomeCity('   ')
+    expect(store.homeCity).toBe('北京')
+    expect(store.trainFromCity).toBe('北京')
+  })
+
+  it('setAirportFromCity 单独改机票出发城市，不影响我的城市', () => {
+    const store = useCalendarStore()
+    store.setHomeCity('武汉')
+    store.setAirportFromCity('上海')
+    expect(store.airportFromCity).toBe('上海')
+    expect(store.homeCity).toBe('武汉')
+    expect(globalThis.localStorage.getItem('airportFromCity')).toBe('上海')
+  })
+})
+
+describe('旧版「我的城市」残留数据一次性迁移（修"改了还是北京"）', () => {
+  it('有 homeCity 且无迁移标记：trainFromCity / airportFromCity 被 homeCity 覆盖，并打标记', () => {
+    const data = mockStorage()
+    data.homeCity = '武汉'
+    data.trainFromCity = '北京'   // 旧版只写 homeCity 留下的历史值
+    expect(migrateLegacyCitySelection()).toBe(true)
+    expect(data.trainFromCity).toBe('武汉')
+    expect(data.airportFromCity).toBe('武汉')
+    expect(data.sxCityMigrated).toBe('1')
+  })
+
+  it('已打过标记（新版里手动选过出发城市）不再覆盖', () => {
+    const data = mockStorage()
+    data.homeCity = '武汉'; data.trainFromCity = '北京'; data.sxCityMigrated = '1'
+    expect(migrateLegacyCitySelection()).toBe(false)
+    expect(data.trainFromCity).toBe('北京')
+    expect(data.airportFromCity).toBeUndefined()
+  })
+
+  it('没设置过我的城市（无 homeCity）：不覆盖已选的出发城市，只打标记', () => {
+    const data = mockStorage()
+    data.trainFromCity = '上海'
+    expect(migrateLegacyCitySelection()).toBe(true)
+    expect(data.trainFromCity).toBe('上海')
+    expect(data.sxCityMigrated).toBe('1')
   })
 })

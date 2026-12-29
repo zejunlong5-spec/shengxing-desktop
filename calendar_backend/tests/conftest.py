@@ -27,6 +27,11 @@ os.environ["DB_PATH"] = os.path.join(
 # 后续 load_dotenv() 默认 override=False，不会覆盖这里已存在的 0。
 os.environ["SHENGXING_LOCAL_ROUTER_ENABLED"] = "0"
 
+# 测试环境禁用在线 ASR 优先通道：否则开发机 .env / 系统环境里配了 ASR_CLOUD=qwen
+# 会让 asr_service 单测真实请求云端（慢且可能因网络失败）。需要云通道路由的用例
+# 自行 monkeypatch asr_service._CLOUD / _CLOUD_NAME。
+os.environ["ASR_CLOUD"] = ""
+
 import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
@@ -36,6 +41,7 @@ import db as _db
 # 测试涉及的表（每个用例前清空，保证隔离）
 _TABLES_TO_CLEAN = (
     "chat_messages", "chat_sessions", "user_memory",
+    "chat_message_vec_local",
     "events", "voice_metrics",
 )
 

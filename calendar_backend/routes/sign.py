@@ -16,6 +16,8 @@ import base64
 import time
 from typing import Optional, List, Dict, Any
 
+import numpy as np
+
 from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel, Field
 
@@ -99,14 +101,16 @@ async def sign_detect(req: DetectReq):
             result["gesture_error"] = str(e)
 
     # ── 累计到连续手语序列缓冲区 ──────────────────────────────
+    # 只推主手（hands[0]）：序列模型用单手数据训练（30 帧×63 维），
+    # 两只手的帧交替 push 会把左右手关键点混进同一段序列，推理必乱。
+    # 双手的静态手势仍全部返回给前端显示，不受影响。
     if req.accumulate_sequence and result.get("num_hands", 0) > 0:
         try:
             seq = get_sequence_buffer()
-            for h_idx, h in enumerate(result["hands"]):
-                g = gestures[h_idx] if h_idx < len(gestures) else {}
-                lm_list = h["landmarks"]
-                lm_arr = landmarks_to_vector(lm_list)
-                seq.push(lm_arr, g, ts_ms=int(time.time() * 1000))
+            h = result["hands"][0]
+            g = gestures[0] if gestures else {}
+            lm_arr = landmarks_to_vector(h["landmarks"])
+            seq.push(lm_arr, g, ts_ms=int(time.time() * 1000))
         except Exception as e:  # noqa: BLE001
             result["sequence_error"] = str(e)
 
@@ -120,6 +124,9 @@ async def sign_detect(req: DetectReq):
 def sign_sequence():
     """获取最新完成的手语 sign + 当前拼接的句子。"""
     seq = get_sequence_buffer()
+    # 关键：/sequence 是"读"接口，但手离开摄像头后前端不会再送帧，
+    # 缓冲要靠这一下空帧才知道"这一段结束了"，否则永远不结算。
+    seq.push(np.zeros(63, dtype=np.float32), False)
     new_signs = seq.consume_new_signs()
     state = seq.get_state()
     return _ok({
@@ -127,6 +134,7 @@ def sign_sequence():
         "sentence": state["sentence"],
         "current_sign": state["current_sign"],
         "total_completed": state["completed_count"],
+        "active": state["active"],
     })
 
 

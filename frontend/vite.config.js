@@ -16,10 +16,12 @@ export default defineConfig({
   },
   build: {
     rollupOptions: {
-      // 多入口：主应用 index.html + 桌宠 pet.html（透明置顶小窗口）
+      // 多入口：主应用 index.html + 桌宠 pet.html（透明置顶小窗口）+ 视觉识别独立窗口 vision.html（手语/表情）+ 听障实时字幕 captions.html
       input: {
         main: resolve(__dirname, 'index.html'),
         pet: resolve(__dirname, 'pet.html'),
+        vision: resolve(__dirname, 'vision.html'),
+        captions: resolve(__dirname, 'captions.html'),
       },
     },
   },

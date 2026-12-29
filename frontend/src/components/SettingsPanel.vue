@@ -86,6 +86,26 @@
       </div>
     </div>
 
+    <div class="divider">常用城市（日程简报与出行）</div>
+    <div class="speech-volume-row">
+      <div class="toggle-info">
+        <div class="toggle-title">我的城市</div>
+        <div class="toggle-desc">用于每日简报、12306 订票计划和出门提醒的出发地；火车票、机票查询的出发城市也会同步。不设置会按「北京」计算。</div>
+      </div>
+      <div class="volume-control">
+        <el-input
+          :model-value="homeCity"
+          size="small"
+          maxlength="20"
+          placeholder="如 武汉"
+          aria-label="我的城市"
+          style="width:130px"
+          @update:model-value="onHomeCityInput"
+          @change="saveHomeCity"
+        />
+      </div>
+    </div>
+
     <div class="divider">每日简报（独立于模式预设）</div>
     <div class="toggle-row">
       <div class="toggle-info">
@@ -189,13 +209,42 @@ import { useSettingsStore, SETTING_LABELS, TOGGLE_KEYS, SPEECH_RATE_OPTIONS, SPE
 import { useCue } from '@/composables/useCue'
 import { useSpeech } from '@/composables/useSpeech'
 import { getNewsHotspots } from '@/api'
+import { useCalendarStore } from '@/stores/calendar'
 
 defineProps({ modelValue: Boolean })
 const emit = defineEmits(['update:modelValue'])
 
 const settings = useSettingsStore()
+const calendar = useCalendarStore()
 const cue = useCue()
 const { speak } = useSpeech()
+
+// 常用城市：写 calendar store（localStorage.homeCity），日程简报/订票计划/出门提醒都读它
+// 同时同步车次/机票查询的出发城市（calendar.setHomeCity 里一起写）
+const homeCity = ref(calendar.homeCity || '')
+let homeCityTimer = null
+function saveHomeCity() {
+  if (homeCityTimer) { clearTimeout(homeCityTimer); homeCityTimer = null }
+  // 清空输入（全选重输时的中间态、或误删）不算有效城市：还原当前值，
+  // 不能走 setHomeCity('') —— 那会回落北京，把用户刚设好的城市冲掉。
+  const v = String(homeCity.value || '').trim()
+  if (!v) { homeCity.value = calendar.homeCity; return }
+  calendar.setHomeCity(v)
+  homeCity.value = calendar.homeCity
+  cue?.success?.()
+}
+// 输入即保存（防抖 400ms）：不用等回车或失焦——用户输入完直接点别处也不会丢
+function onHomeCityInput(v) {
+  homeCity.value = v
+  if (homeCityTimer) clearTimeout(homeCityTimer)
+  const trimmed = String(v || '').trim()
+  if (!trimmed) return            // 清空正在重输时不立刻回落到「北京」
+  homeCityTimer = setTimeout(() => {
+    homeCityTimer = null
+    calendar.setHomeCity(trimmed)
+    homeCity.value = calendar.homeCity
+  }, 400)
+}
 
 function changeSpeechVolume(value) {
   // 拖动和方向键只更新音量并作用于当前朗读，试听由按钮显式触发，避免连续 TTS。

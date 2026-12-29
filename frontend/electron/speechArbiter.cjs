@@ -7,7 +7,10 @@ function createSpeechArbiter() {
   let current = null
 
   function claim(owner, kind = 'answer', requestId = 0) {
-    if ((owner !== 'main' && owner !== 'pet') || !Number.isSafeInteger(requestId) || requestId <= 0) {
+    // 2026-12-29：加入 vision（视觉识别独立窗口）。之前只认 main/pet，
+    // 识物/表情/手势在独立窗口里调 speak() 时 claim 被拒 → 只有气泡/结果，没有语音。
+    if ((owner !== 'main' && owner !== 'pet' && owner !== 'vision')
+      || !Number.isSafeInteger(requestId) || requestId <= 0) {
       return { granted: false, token: null, preemptOwner: null }
     }
     if (kind === 'context' && current) {

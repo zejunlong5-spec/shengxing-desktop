@@ -629,7 +629,10 @@ async def chat_stream_accumulate(
 # ──────────────────────────────────────────────────────────────
 # 各供应商默认视觉模型，可用环境变量 <PROVIDER>_VISION_MODEL 覆盖（如 ZHIPU_VISION_MODEL）
 _VISION_DEFAULTS: dict[str, str] = {
-    "zhipu": "glm-4v-plus",
+    # 2026-12-29：实测用户智谱 key 调 glm-4v-plus 返回 429「余额不足或无可用资源包」，
+    # 而 glm-4v-flash 免费额度可用（识物/读屏实际出字）。默认改 flash，付费账号可设
+    # ZHIPU_VISION_MODEL=glm-4v-plus 覆盖。
+    "zhipu": "glm-4v-flash",
     "qwen": "qwen-vl-max",
 }
 

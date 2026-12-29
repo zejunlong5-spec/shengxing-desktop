@@ -43,6 +43,14 @@ _INIT_ERROR = None
 # GestureRecognizer 单例（可选，初始化失败就跳过）
 _GESTURE_RECOGNIZER = None
 _GESTURE_TASK_PATH = os.path.join(os.path.dirname(__file__), "models", "gesture_recognizer.task")
+# 官方 7 类手势神经网络（float16，约 8MB）。2026-12-29 之前这个文件不存在，
+# 导致识别一直走启发式 → 用户反馈"根本识别不了多少"。现在缺失就自动下载。
+_GESTURE_TASK_URL = (
+    "https://storage.googleapis.com/mediapipe-models/gesture_recognizer/"
+    "gesture_recognizer/float16/latest/gesture_recognizer.task"
+)
+# 神经网络判定的最低置信度，可用环境变量微调（越低越灵敏、越容易误报）
+_GESTURE_MIN_SCORE = float(os.environ.get("SIGN_MP_MIN_SCORE", "0.4"))
 
 _MODELS_DIR = os.path.join(os.path.dirname(__file__), "models")
 _TASK_PATH = os.path.join(_MODELS_DIR, "hand_landmarker.task")
@@ -111,6 +119,18 @@ def _init_gesture_recognizer() -> None:
     global _GESTURE_RECOGNIZER
     if _GESTURE_RECOGNIZER is not None:
         return
+    if not os.path.exists(_GESTURE_TASK_PATH):
+        # 缺文件时先尝试下载，失败再退启发式（离线机器也不会崩）
+        try:
+            os.makedirs(_MODELS_DIR, exist_ok=True)
+            logger.info(f"下载 gesture_recognizer.task ({_GESTURE_TASK_URL})")
+            tmp = _GESTURE_TASK_PATH + ".part"
+            urllib.request.urlretrieve(_GESTURE_TASK_URL, tmp)
+            os.replace(tmp, _GESTURE_TASK_PATH)
+            logger.info(f"gesture task 下载完成: {os.path.getsize(_GESTURE_TASK_PATH)} bytes")
+        except Exception as e:  # noqa: BLE001
+            logger.warning(f"gesture task 下载失败，先用启发式: {e}")
+            return
     if not os.path.exists(_GESTURE_TASK_PATH):
         logger.debug("GestureRecognizer task 文件不存在，跳过（启发式 fallback）")
         return
@@ -362,6 +382,21 @@ _HEURISTIC_MAP = {
     # → (label, zh, agent_prompt)
 }
 
+def _finger_flags(arr: np.ndarray) -> List[bool]:
+    """判断 5 指是否伸展——用「指尖到手腕距离 > 指节到手腕距离」，旋转不变。
+
+    旧实现用 `tip.y < pip.y - 0.04`（只比垂直方向），手一横过来/手背朝镜头就全判反，
+    这是"识别不出东西"的主因之一。距离比与手的朝向无关，侧着、斜着都成立。
+    """
+    wrist = arr[0]
+    tips = arr[[4, 8, 12, 16, 20]]
+    pips = arr[[3, 6, 10, 14, 18]]
+    d_tip = np.linalg.norm(tips - wrist, axis=1)
+    d_pip = np.linalg.norm(pips - wrist, axis=1)
+    # 指尖明显更远 → 伸直；留 8% 容差，避免手指微微弯曲时误判
+    return [bool(dt > dp * 1.12) for dt, dp in zip(d_tip, d_pip)]
+
+
 def _classify_heuristic(lm: List[Dict[str, float]]) -> Dict[str, Any]:
     """基于 21 landmarks 的精细启发式分类。
 
@@ -377,8 +412,8 @@ def _classify_heuristic(lm: List[Dict[str, float]]) -> Dict[str, Any]:
     wrist = arr[0]
     mcp = arr[[1, 5, 9, 13, 17]]
 
-    extended = tips[:, 1] < (pips[:, 1] - 0.04)
-    t, i, m, r, p_ = [bool(x) for x in extended]  # thumb, index, middle, ring, pinky
+    # 手指伸展：旋转无关的距离判据（旧版只比 y，手横过来必错）
+    t, i, m, r, p_ = _finger_flags(arr)
 
     # 辅助特征
     thumb_up = tips[0][1] < (pips[0][1] - 0.05)       # thumb tip 比 IP 上 → 向上
@@ -501,8 +536,13 @@ def classify_gesture(detect_result: Dict[str, Any], frame_input: Any = None) -> 
                 if mp_res.gestures and mp_res.gestures[h_idx]:
                     top = mp_res.gestures[h_idx][0]
                     cat = top.category_name
-                    if cat and cat != "None" and top.score > 0.4:
+                    if cat and cat != "None" and top.score >= _GESTURE_MIN_SCORE:
                         mp_result = (cat, float(top.score))
+                    else:
+                        logger.debug(
+                            f"[sign] NN 低分/None: cat={cat} score={float(getattr(top, 'score', 0)):.2f} "
+                            f"threshold={_GESTURE_MIN_SCORE} → 走启发式"
+                        )
             except Exception as e:  # noqa: BLE001
                 logger.debug(f"GestureRecognizer fallback: {e}")
 
@@ -519,14 +559,11 @@ def classify_gesture(detect_result: Dict[str, Any], frame_input: Any = None) -> 
         # ── Fallback：精细启发式 ────────────────────────────────────
         lm = h["landmarks"]
         arr = np.array([(l["x"], l["y"]) for l in lm], dtype=np.float32)
-        tips = arr[[4, 8, 12, 16, 20]]
-        pips = arr[[3, 6, 10, 14, 18]]
-
-        extended = tips[:, 1] < (pips[:, 1] - 0.04)
+        flags = _finger_flags(arr)
         finger_ext = {
-            "thumb": bool(extended[0]), "index": bool(extended[1]),
-            "middle": bool(extended[2]), "ring": bool(extended[3]),
-            "pinky": bool(extended[4]),
+            "thumb": flags[0], "index": flags[1],
+            "middle": flags[2], "ring": flags[3],
+            "pinky": flags[4],
         }
 
         h_result = _classify_heuristic(lm)

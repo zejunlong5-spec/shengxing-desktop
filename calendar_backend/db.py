@@ -89,6 +89,15 @@ CREATE TABLE IF NOT EXISTS user_memory_vec (
     FOREIGN KEY (memory_id) REFERENCES user_memory(id) ON DELETE CASCADE
 );
 
+-- 本地语义向量（BGE-small-zh-v1.5，512 维，ONNX int8 量化）：
+-- 云端 embedding 欠费/断网时的零密钥兜底。与云端表分开存，避免两种维度混在同一张表
+-- （sqlite-vec 要求比较双方维度一致，混存会让整条查询报错并被静默降级掉）。
+CREATE TABLE IF NOT EXISTS user_memory_vec_local (
+    memory_id   INTEGER PRIMARY KEY,
+    embedding   BLOB,                        -- 512*4=2048 bytes float32 LE
+    FOREIGN KEY (memory_id) REFERENCES user_memory(id) ON DELETE CASCADE
+);
+
 -- 智能助手会话历史持久化（跨重启不丢，桌宠/助手共用同一 session_id）
 CREATE TABLE IF NOT EXISTS chat_sessions (
     id              TEXT PRIMARY KEY,                         -- session_id（前端/后端生成）
@@ -111,6 +120,15 @@ CREATE TABLE IF NOT EXISTS chat_messages (
 );
 CREATE INDEX IF NOT EXISTS idx_chat_messages_session
     ON chat_messages(session_id, id);
+
+-- 会话长期记忆的本地语义向量（2026-12-29 新增，配合 agent/session_memory.py）
+-- 让助手能回忆「上次我们聊的那个…」：消息入库时后台写向量，查询时只 embedding 一次。
+-- 与 user_memory_vec_local 分开存，避免两种语义混在一张表里。
+CREATE TABLE IF NOT EXISTS chat_message_vec_local (
+    message_id  INTEGER PRIMARY KEY,
+    embedding   BLOB,                          -- 512*4=2048 bytes float32 LE
+    FOREIGN KEY (message_id) REFERENCES chat_messages(id) ON DELETE CASCADE
+);
 """
 
 def init_db():
@@ -137,8 +155,12 @@ def init_db():
     logger.info(f"数据库初始化完成: {DB_PATH}")
 
 
-def _try_load_vec(conn: sqlite3.Connection) -> None:
-    """尝试加载 sqlite-vec 扩展，失败不影响主流程（缺依赖时向量召回自动降级）。"""
+def _try_load_vec(conn: sqlite3.Connection, log: bool = True) -> bool:
+    """尝试加载 sqlite-vec 扩展，失败不影响主流程（调用方可用 numpy 余弦兜底）。
+
+    返回 True 表示本连接已能调用 vec_distance_cosine；False 表示扩展缺失/加载失败。
+    log=False 时不写日志（状态查询等高频调用方用，避免每次请求刷一条日志）。
+    """
     try:
         import sqlite_vec  # type: ignore
         conn.enable_load_extension(True)
@@ -146,9 +168,29 @@ def _try_load_vec(conn: sqlite3.Connection) -> None:
         conn.enable_load_extension(False)
         # 验证 vec_distance_L2 可用（embedding-3 是 2048 维，2048*4=8192 bytes）
         conn.execute("SELECT vec_distance_L2(?, ?)", (b"0" * 8192, b"0" * 8192))
-        logger.info("sqlite-vec 扩展加载成功")
+        if log:
+            logger.info("sqlite-vec 扩展加载成功")
+        return True
     except Exception as e:  # noqa: BLE001
-        logger.warning(f"sqlite-vec 不可用（向量记忆降级为 FTS5）: {e}")
+        if log:
+            logger.warning(f"sqlite-vec 不可用（向量记忆降级为 FTS5）: {e}")
+        return False
+
+
+def vec_available() -> bool:
+    """探测当前环境能否加载 sqlite-vec 扩展（记忆召回在缺失时自动走 numpy 余弦）。"""
+    conn = None
+    try:
+        conn = sqlite3.connect(":memory:")
+        return _try_load_vec(conn, log=False)
+    except Exception:  # noqa: BLE001
+        return False
+    finally:
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:  # noqa: BLE001
+                pass
 
 
 def _ensure_fts_triggers(conn: sqlite3.Connection) -> None:

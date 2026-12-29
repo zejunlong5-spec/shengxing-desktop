@@ -35,8 +35,14 @@ def list_active_window_controls(
     max_depth: int = 8,
     max_controls: int = 80,
     timeout_ms: Optional[int] = None,
+    with_rect: bool = False,
 ) -> Dict[str, Any]:
     """读取当前活动窗口的控件树，返回带编号的扁平列表。
+
+    Args:
+      with_rect: True 时每个控件多带一个 "rect": [left, top, right, bottom]（屏幕像素）。
+                默认 False —— 保持既有调用方（电脑控制 / workflow）拿到的结构不变，
+                也避免多打一次 COM 调用拖慢扫描。屏幕找字（find_on_screen）会传 True。
 
     Returns:
       {
@@ -81,14 +87,22 @@ def list_active_window_controls(
                 ctrl_type = elem.element_info.control_type or ""
                 ctrl_name = elem.element_info.name or ""
                 ctrl_aid = elem.element_info.automation_id or ""
-                counter[0] += 1
-                controls.append({
-                    "id": counter[0],
+                item = {
+                    "id": 0,
                     "type": ctrl_type,
                     "name": ctrl_name[:60],
                     "automation_id": ctrl_aid[:80],
                     "depth": depth,
-                })
+                }
+                if with_rect:
+                    try:
+                        r = elem.rectangle()
+                        item["rect"] = [int(r.left), int(r.top), int(r.right), int(r.bottom)]
+                    except Exception:
+                        item["rect"] = None
+                counter[0] += 1
+                item["id"] = counter[0]
+                controls.append(item)
                 for child in elem.children():
                     walk(child, depth + 1)
             except Exception:

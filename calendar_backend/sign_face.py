@@ -26,6 +26,7 @@ from loguru import logger
 _FACELANDMARKER_CLASS = None
 _FACELANDMARKER_OPTIONS_CLASS = None
 _IMAGE_CLASS = None
+_IMAGE_FORMAT_CLASS = None
 _BASE_OPTIONS_CLASS = None
 _RUNNING_MODE_CLASS = None
 _INIT_OK = False
@@ -46,7 +47,7 @@ _detector = None
 def _probe() -> None:
     """加载 MediaPipe Face Landmarker（兼容 0.10.x 和 1.x）。"""
     global _FACELANDMARKER_CLASS, _FACELANDMARKER_OPTIONS_CLASS
-    global _IMAGE_CLASS, _BASE_OPTIONS_CLASS, _RUNNING_MODE_CLASS
+    global _IMAGE_CLASS, _IMAGE_FORMAT_CLASS, _BASE_OPTIONS_CLASS, _RUNNING_MODE_CLASS
     global _INIT_OK, _INIT_ERROR, _detector
     if _INIT_OK or _INIT_ERROR is not None:
         return
@@ -54,7 +55,10 @@ def _probe() -> None:
         import mediapipe as mp
         from mediapipe.tasks.python import vision
 
+        # 0.10.35 起 ImageFormat 在顶层 mediapipe.ImageFormat（mp.Image 上没有 ImageFormat 属性，
+        # 旧写法 _IMAGE_CLASS.ImageFormat.SRGB 会让每次 /api/face/detect 直接抛 AttributeError → 500）
         _IMAGE_CLASS = mp.Image
+        _IMAGE_FORMAT_CLASS = mp.ImageFormat
         _FACELANDMARKER_CLASS = vision.FaceLandmarker
         _FACELANDMARKER_OPTIONS_CLASS = vision.FaceLandmarkerOptions
 
@@ -85,6 +89,7 @@ def _probe() -> None:
             num_faces=2,
             min_face_detection_confidence=0.3,
             min_face_presence_confidence=0.2,
+            output_face_blendshapes=True,  # 默认 False：不开的话 52 个表情系数全是空，表情永远只能判成 neutral
         )
         _detector = _FACELANDMARKER_CLASS.create_from_options(opts)
         _INIT_OK = True
@@ -139,10 +144,15 @@ def detect_faces(b64_jpeg: str) -> Dict[str, Any]:
 
     h, w = img.shape[:2]
     rgb = cv2.cvtColor(img, cv2.COLOR_BGR2RGB)
-    mp_image = _IMAGE_CLASS(image_format=_IMAGE_CLASS.ImageFormat.SRGB, data=rgb)
-
-    with _detector_lock:
-        detection = _detector.detect(mp_image)
+    try:
+        mp_image = _IMAGE_CLASS(image_format=_IMAGE_FORMAT_CLASS.SRGB, data=rgb)
+        with _detector_lock:
+            detection = _detector.detect(mp_image)
+    except Exception as e:  # noqa: BLE001
+        # 不让异常变成 HTTP 500 让前端静默吞掉：把错误写进返回体，面板上能直接看到
+        result["error"] = f"{type(e).__name__}: {e}"
+        logger.error(f"detect_faces 异常: {result['error']}")
+        return result
 
     if detection is None or not getattr(detection, "face_landmarks", None):
         return result
@@ -187,28 +197,41 @@ def detect_faces(b64_jpeg: str) -> Dict[str, Any]:
 def classify_expression(bs: Dict[str, float]) -> str:
     """从 blendshapes 启发式分类表情。
 
-    blendshape 常用键（MediaPipe 官方 52 个中的）：
-      smileLeft/smileRight, browInnerUp/browOuterUp, browDownLeft,
-      eyeBlinkLeft/eyeBlinkRight, jawOpen, mouthPucker, ...
+    blendshape 键名以 MediaPipe 官方 52 个为准：
+      mouthSmileLeft/mouthSmileRight（微笑，旧代码写成 smileLeft/smileRight 永远取不到值）、
+      browDownLeft/browDownRight（皱眉）、browInnerUp/browOuterUpLeft/browOuterUpRight（抬眉）、
+      eyeBlinkLeft/eyeBlinkRight（闭眼）、jawOpen（张嘴）。
+
+    阈值用真实照片的 blendshape 实测校准过：微笑 0.84~0.85、惊讶 抬眉 0.75~0.87 + 张嘴 0.90、
+    皱眉 0.68~0.70，中性证件照 browDown ≤0.43 / browOuterUp ≤0.36 仍归 neutral。
     """
     if not bs:
         return "neutral"
 
-    smile = max(bs.get("smileLeft", 0), bs.get("smileRight", 0))
-    frown = max(bs.get("browDownLeft", 0), bs.get("browDownRight", 0)) if "browDownRight" in bs else bs.get("browDownLeft", 0)
-    brow_up = max(bs.get("browInnerUp", 0), bs.get("browOuterUpLeft", 0), bs.get("browOuterUpRight", 0))
-    blink = max(bs.get("eyeBlinkLeft", 0), bs.get("eyeBlinkRight", 0))
-    mouth_open = bs.get("jawOpen", 0)
+    def _max(*names: str) -> float:
+        vals = []
+        for n in names:
+            try:
+                vals.append(float(bs.get(n, 0.0) or 0.0))
+            except (TypeError, ValueError):
+                pass
+        return max(vals) if vals else 0.0
 
-    if smile > 0.6:
-        return "smile"
-    if frown > 0.5:
-        return "frown"
-    if brow_up > 0.6 and mouth_open > 0.4:
+    smile = _max("mouthSmileLeft", "mouthSmileRight", "smileLeft", "smileRight")
+    frown = _max("browDownLeft", "browDownRight", "mouthFrownLeft", "mouthFrownRight")
+    brow_up = _max("browInnerUp", "browOuterUpLeft", "browOuterUpRight")
+    blink = _max("eyeBlinkLeft", "eyeBlinkRight")
+    mouth_open = _max("jawOpen")
+
+    if brow_up > 0.6 and mouth_open > 0.35:
         return "surprise"
+    if smile > 0.45:
+        return "smile"
+    if frown > 0.55:
+        return "frown"
     if blink > 0.7:
         return "blink"
-    if mouth_open > 0.5:
+    if mouth_open > 0.45:
         return "mouth_open"
     return "neutral"
 
@@ -216,10 +239,15 @@ def classify_expression(bs: Dict[str, float]) -> str:
 def face_status() -> Dict[str, Any]:
     """健康检查（给 /api/face/status）。"""
     _probe()
+    try:
+        import mediapipe as _mp
+        _mp_version = getattr(_mp, "__version__", None)
+    except Exception:  # noqa: BLE001
+        _mp_version = None
     return {
         "available": _INIT_OK,
         "error": _INIT_ERROR,
-        "mediapipe_version": "0.10.35",
+        "mediapipe_version": _mp_version,
         "task_path": _TASK_PATH,
         "task_exists": os.path.exists(_TASK_PATH),
         "task_size_bytes": os.path.getsize(_TASK_PATH) if os.path.exists(_TASK_PATH) else 0,

@@ -3,7 +3,7 @@
 省钱策略：
 1. 先走 RapidOCR 本地（零成本，< 1s）
 2. 识别出文字 → 走 LLM 轻量润色（glm-5.3-flash，token 极少）
-3. 识别失败（图表/复杂布局/空白）→ fallback 到云端 VLM（glm-4v-plus，贵）
+3. 识别失败（图表/复杂布局/空白）→ fallback 到云端 VLM（默认 glm-4v-flash，免费额度可用；可用 ZHIPU_VISION_MODEL 覆盖）
 
 用户说「读一下屏幕 / 现在屏幕上有什么 / 念一下这个页面」时触发：
     渲染进程截主屏 → POST 本接口 → 拿到文本 → 走 TTS 朗读。
@@ -126,18 +126,30 @@ _MAX_IMAGE_B64 = 8 * 1024 * 1024
 
 # RapidOCR 全局单例（懒加载，避免 import 时就占内存）
 _ocr_instance = None
+# 最近一次加载失败的原因（None 表示没失败过 / 已成功）。
+# 工具层靠它区分「组件没装好」和「这次识别出错」，避免把缺依赖说成「稍后再试」。
+_ocr_error: str | None = None
 
 
 def _get_ocr():
-    global _ocr_instance
+    global _ocr_instance, _ocr_error
     if _ocr_instance is None:
         try:
             from rapidocr_onnxruntime import RapidOCR
             _ocr_instance = RapidOCR()
+            _ocr_error = None
             logger.info("RapidOCR 加载成功")
         except Exception as e:  # noqa: BLE001
+            _ocr_error = f"{type(e).__name__}: {e}"
             logger.warning(f"RapidOCR 加载失败: {e}")
     return _ocr_instance
+
+
+def ocr_missing_reason() -> str | None:
+    """OCR 组件没装好时返回原因（给工具层/巡检如实播报用），装好了返回 None。"""
+    if _get_ocr() is not None:
+        return None
+    return _ocr_error or "RapidOCR 未安装"
 
 
 def _rows_of(blocks: list[dict]) -> list[dict]:
@@ -285,6 +297,21 @@ async def _try_ocr_local(image_bytes: bytes) -> str | None:
         return None
 
 
+def _describe_scene_local(image_bytes: bytes) -> dict | None:
+    """本地离线场景描述（YOLOX 物体检测 + 明暗 + 主色）。
+
+    单独包一层是为了让单测可以 monkeypatch，不必依赖模型文件是否在位。
+    任何异常都吞掉并返回 None——识物还有 OCR 和 503 两条退路。
+    """
+    try:
+        from object_detect import describe_scene
+
+        return describe_scene(image_bytes)
+    except Exception as e:  # noqa: BLE001
+        logger.warning(f"本地离线识物异常: {e}")
+        return None
+
+
 async def _ocr_polish(ocr_text: str, original_prompt: str) -> str:
     """用 LLM 把 OCR 原文润色成口语化文本（glm-5.3-flash，token 极少）。
 
@@ -378,3 +405,292 @@ async def read_screen(req: ReadScreenReq):
     if not text:
         text = _UNRELIABLE_FALLBACK
     return {"status": "ok", "data": {"text": text, "source": "vlm_cloud"}}
+
+
+# ── 二维码解码（扫码读出）：独立窗口「扫码」页签调用 ────────────────────
+# 纯本地 OpenCV QRCodeDetector，零成本、离线可用，不调大模型。
+class DecodeQrReq(BaseModel):
+    image: str = Field(..., description="含二维码的图片 base64（可带 data: 前缀）")
+
+
+def _norm_barcode_format(raw: str) -> str:
+    """把 zxingcpp 的格式枚举（BarcodeFormat.EAN13 / EAN-13）归一成 EAN-13 这种写法。"""
+    fmt = str(raw or "").rsplit(".", 1)[-1].strip()
+    aliases = {
+        "EAN13": "EAN-13", "EAN8": "EAN-8", "UPCA": "UPC-A", "UPCE": "UPC-E",
+        "CODE128": "Code128", "CODE39": "Code39", "CODE93": "Code93",
+        "ITF": "ITF", "CODABAR": "Codabar", "PDF417": "PDF417",
+        "DATAMATRIX": "DataMatrix", "AZTEC": "Aztec", "QRCODE": "QR",
+    }
+    up = fmt.upper().replace("-", "").replace("_", "")
+    return aliases.get(up, fmt or "未知")
+
+
+def _barcode_format_label(fmt: str) -> str:
+    """给盲人/老人念的条码类型说明。"""
+    f = _norm_barcode_format(fmt)
+    if f in ("EAN-13", "EAN-8", "UPC-A", "UPC-E"):
+        return f"商品条码 {f}"
+    if f in ("Code128", "Code39", "Code93", "ITF", "Codabar"):
+        return f"一维条码 {f}"
+    return f"条码 {f}"
+
+
+def _decode_barcodes(image_bytes: bytes) -> list[dict]:
+    """离线识别一维条码 / 常见二维码（ZXing-C++，零成本；不可用时返回空列表）。
+
+    返回 [{"text": 内容, "format": "EAN-13" ...}]，按识别顺序去重。
+    优先用 zxingcpp（EAN-13/Code128/UPC/Code39/ITF 都支持），cv2.barcode 在该
+    OpenCV 构建上实测对标准 EAN-13 返回 False，只作兜底。
+    """
+    out: list[dict] = []
+    seen: set[str] = set()
+    try:
+        import zxingcpp
+        from PIL import Image
+
+        img = Image.open(io.BytesIO(image_bytes)).convert("RGB")
+        for r in zxingcpp.read_barcodes(img):
+            txt = (getattr(r, "text", "") or "").strip()
+            if not txt or txt in seen:
+                continue
+            seen.add(txt)
+            out.append({"text": txt, "format": _norm_barcode_format(getattr(r, "format", ""))})
+        if out:
+            return out
+    except Exception as e:  # noqa: BLE001
+        logger.debug(f"zxing 条码识别不可用/未命中: {e}")
+    try:
+        import cv2
+        import numpy as np
+        from PIL import Image
+
+        arr = np.array(Image.open(io.BytesIO(image_bytes)).convert("RGB"))
+        bgr = cv2.cvtColor(arr, cv2.COLOR_RGB2BGR)
+        det = cv2.barcode.BarcodeDetector()
+        ok, decoded, types = det.detectAndDecodeWithType(bgr)
+        if ok:
+            for txt, typ in zip(decoded or (), types or ()):
+                txt = (txt or "").strip()
+                if txt and txt not in seen:
+                    seen.add(txt)
+                    out.append({"text": txt, "format": _norm_barcode_format(typ)})
+    except Exception:  # noqa: BLE001
+        pass
+    return out
+
+
+def _decode_qr_bytes(image_bytes: bytes) -> str | None:
+    """解一张图里的二维码，返回内容；没有/解不出返回 None。
+
+    先原图直解，失败再试灰度 + 大津二值（摄像头逆光、屏幕翻拍时对比度低）；
+    OpenCV 没解出时再用 zxingcpp 兜底（更抗畸变）。
+    """
+    try:
+        import cv2
+        import numpy as np
+        from PIL import Image
+
+        img = Image.open(io.BytesIO(image_bytes)).convert("RGB")
+        arr = np.array(img)
+        bgr = cv2.cvtColor(arr, cv2.COLOR_RGB2BGR)
+        det = cv2.QRCodeDetector()
+        data, _pts, _straight = det.detectAndDecode(bgr)
+        if data and data.strip():
+            return data.strip()
+        gray = cv2.cvtColor(bgr, cv2.COLOR_BGR2GRAY)
+        data, _pts, _straight = det.detectAndDecode(gray)
+        if data and data.strip():
+            return data.strip()
+        _ret, binary = cv2.threshold(gray, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
+        data, _pts, _straight = det.detectAndDecode(binary)
+        if data and data.strip():
+            return data.strip()
+    except Exception as e:  # noqa: BLE001
+        logger.warning(f"二维码解码异常: {e}")
+    # 兜底：zxingcpp 读二维码
+    for code in _decode_barcodes(image_bytes):
+        if "QR" in code["format"].upper():
+            return code["text"]
+    return None
+
+
+@router.post("/decode-qr")
+async def decode_qr(req: DecodeQrReq):
+    img = (req.image or "").strip()
+    if img.startswith("data:"):
+        img = img.split(",", 1)[-1]
+    try:
+        image_bytes = base64.b64decode(img, validate=True)
+    except (binascii.Error, ValueError):
+        raise HTTPException(status_code=400, detail="图片数据不合法")
+    if len(img) > _MAX_IMAGE_B64:
+        raise HTTPException(status_code=400, detail="图片过大，请缩小后再试")
+    text = await asyncio.to_thread(_decode_qr_bytes, image_bytes)
+    if not text:
+        codes = await asyncio.to_thread(_decode_barcodes, image_bytes)
+        if codes:
+            code = codes[0]
+            return {
+                "status": "ok",
+                "data": {
+                    "found": True, "text": code["text"][:1000],
+                    "kind": "barcode", "format": code["format"],
+                },
+            }
+        return {"status": "ok", "data": {"found": False, "text": "", "kind": "none"}}
+    kind = "link" if re.match(r"^https?://", text, re.I) else "text"
+    return {"status": "ok", "data": {"found": True, "text": text[:1000], "kind": kind}}
+
+
+# ── 识物（任意物品/标签/场景识别；二维码仍走本地解码） ─────────────────
+# 视觉识别独立窗口「🔍 识物」页签调用：
+#   1) 先本地 OpenCV 解二维码（保留扫码读出能力，不联网、零成本）
+#   2) 不是二维码 → 调智谱视觉大模型（默认 glm-4v-flash；用户 key 实测 glm-4v-plus 余额不足 429）用口语说出是什么
+#   3) 视觉模型不可用（断网/没 key）→ 本地 YOLOX 离线识物（object_detect.py）+ 画面明暗/主色，
+#      同时用本地 OCR 读出包装/标签上的文字；全部不可用才如实报错
+class RecognizeObjectReq(BaseModel):
+    image: str = Field(..., description="要识别的图片 base64（可带 data: 前缀）")
+
+
+OBJECT_PROMPT = (
+    "你是给视障人士和老年人用的识物助手。请用简短自然的中文口语说清这张图片里是什么东西。"
+    "先直接说物品或场景的名称，再说最明显的特征（颜色、牌子、数量、状态）和可能的用途；"
+    "如果是药品、食品、电器或日用品，读出包装上能看清的关键信息（品名、规格、用法用量、保质期、警告）；"
+    "如果是文字、告示或菜单，读出关键内容；看不清或不确定就说不确定，不要编造。"
+    "80字以内，不要分点，不要念网址，不要出现英文单词或缩写。"
+)
+
+BARCODE_PROMPT = (
+    "这张图上的条形码已识别为 {code}（{label}）。请只根据包装上能看清的文字，用80字以内中文口语"
+    "说出商品名称、品牌、规格等关键信息；如果图里只有条形码、没有可读的包装文字，就只回答“只看到条形码”，"
+    "绝对不要猜测或编造商品信息。不要念网址，不要出现英文单词或缩写。"
+)
+
+
+@router.post("/recognize-object")
+async def recognize_object(req: RecognizeObjectReq):
+    img = (req.image or "").strip()
+    data_url = None
+    if img.startswith("data:"):
+        data_url = img
+        img = img.split(",", 1)[-1]
+    try:
+        image_bytes = base64.b64decode(img, validate=True)
+    except (binascii.Error, ValueError):
+        raise HTTPException(status_code=400, detail="图片数据不合法")
+    if len(img) > _MAX_IMAGE_B64:
+        raise HTTPException(status_code=400, detail="图片过大，请缩小后再试")
+
+    # 1) 二维码优先（本地解码，离线可用）
+    qr = await asyncio.to_thread(_decode_qr_bytes, image_bytes)
+    if qr:
+        qr_kind = "link" if re.match(r"^https?://", qr, re.I) else "text"
+        return {
+            "status": "ok",
+            "data": {
+                "found": True, "kind": "qr", "qr_kind": qr_kind,
+                "text": qr[:1000], "source": "local_qr",
+            },
+        }
+
+    # 1.5) 商品条码 / 一维条码（离线解码；读出数字后再尝试视觉模型读包装文字）
+    codes = await asyncio.to_thread(_decode_barcodes, image_bytes)
+    if codes:
+        code = codes[0]
+        code_text = code["text"][:120]
+        fmt = code["format"]
+        if "QR" in fmt.upper():
+            qr_kind = "link" if re.match(r"^https?://", code_text, re.I) else "text"
+            return {
+                "status": "ok",
+                "data": {
+                    "found": True, "kind": "qr", "qr_kind": qr_kind,
+                    "text": code_text, "source": "local_qr",
+                },
+            }
+        label = _barcode_format_label(fmt)
+        base = f"条形码 {code_text}（{label}）"
+        summary = ""
+        try:
+            b64_for_model = data_url or ("data:image/jpeg;base64," + img)
+            vtext = await chat_with_image(
+                b64_for_model,
+                BARCODE_PROMPT.format(code=code_text, label=label),
+                provider="zhipu", temperature=0.1, max_tokens=140,
+            )
+            vtext = _clean_tech_words((vtext or "").strip())
+            if vtext and "只看到条形码" not in vtext and not _looks_unreliable_vision_text(vtext):
+                summary = vtext
+        except Exception as e:  # noqa: BLE001
+            logger.info(f"条码已识别，但视觉模型读包装文字失败（忽略）: {e}")
+        if summary:
+            text = f"{base}。{summary}"
+        else:
+            text = f"{base}。只认出了条码数字，没看到包装上的商品名称，可以靠近拍包装正面再识物。"
+        return {
+            "status": "ok",
+            "data": {
+                "found": True, "kind": "barcode",
+                "barcode": code_text, "barcode_format": label,
+                "text": text[:500],
+                "source": "local_barcode+vlm_cloud" if summary else "local_barcode",
+            },
+        }
+
+    # 2) 云端视觉大模型识物
+    try:
+        b64_for_model = data_url or ("data:image/jpeg;base64," + img)
+        text = await chat_with_image(
+            b64_for_model, OBJECT_PROMPT, provider="zhipu", temperature=0.1, max_tokens=240
+        )
+        text = _clean_tech_words((text or "").strip())
+        if not text or _looks_unreliable_vision_text(text):
+            text = "我没看清这张图片里是什么，换个角度或者靠近一点再拍一张试试。"
+        return {
+            "status": "ok",
+            "data": {"found": True, "kind": "object", "text": text[:500], "source": "vlm_cloud"},
+        }
+    except Exception as e:  # noqa: BLE001
+        logger.warning(f"识物视觉模型调用失败，改走本地离线识物: {e}")
+
+    # 3) 本地离线兜底：YOLOX 物体检测 + 明暗/主色（零密钥、零联网），再叠本地 OCR 读包装文字
+    scene = await asyncio.to_thread(_describe_scene_local, image_bytes)
+    ocr_text = await _try_ocr_local(image_bytes)
+    ocr_part = ""
+    if ocr_text and len(ocr_text.strip()) >= 4:
+        ocr_part = _compact_ocr_text(ocr_text)
+
+    if scene and scene.get("available"):
+        text = scene.get("text") or ""
+        if ocr_part:
+            text = f"{text}图片上的文字：{ocr_part}"
+        items = scene.get("items") or []
+        source = "local_detect" if items else "local_scene"
+        if ocr_part:
+            source += "+ocr"
+        return {
+            "status": "ok",
+            "data": {
+                "found": True, "kind": "object", "text": text[:500],
+                "source": source,
+                "items": items,
+                "brightness": scene.get("brightness"),
+                "color": scene.get("color"),
+            },
+        }
+
+    # 4) 图片解不开但 OCR 有字（如截图格式异常）：仍把文字读出来
+    if ocr_part:
+        return {
+            "status": "ok",
+            "data": {
+                "found": True, "kind": "object",
+                "text": "识物需要联网，先读出图片上的文字：" + ocr_part,
+                "source": "ocr_local_fallback",
+            },
+        }
+    raise HTTPException(
+        status_code=503,
+        detail="识物需要联网调用视觉大模型，现在连不上，请检查网络后再试",
+    )

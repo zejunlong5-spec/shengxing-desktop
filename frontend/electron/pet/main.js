@@ -679,7 +679,7 @@ function reportHitRects(){
       rects.push({ x: r.x + sx, y: r.y + sy, width: r.width - 2*sx, height: r.height - 2*sy })
     }
   }
-  push(avatar, 20, 20)       // avatar hit 收缩 20px → 150×150 实际命中 110×110，必须很近才行
+  push(avatar, 10, 10)       // avatar hit 收缩 10px → 150×150 实际命中 130×130，头像边缘也能按住拖动
   push(bubbleEl)              // bubble 不收缩（气泡点击区本来就小）
   if(menuEl && menuEl.classList.contains('show')) push(menuEl)
   window.electron?.petRects?.(rects)
@@ -844,7 +844,7 @@ function bindMouse(){
       return e.clientX >= r.x + sx && e.clientX < r.x + r.width - sx &&
              e.clientY >= r.y + sy && e.clientY < r.y + r.height - sy
     }
-    if (insideEl(avatar, 20)) over = true
+    if (insideEl(avatar, 10)) over = true
     else if (bubbleEl && bubbleEl.contains(e.target)) over = true
     else if (menuEl && menuEl.contains(e.target)) over = true
     if (hoverReporter.update(over)) {

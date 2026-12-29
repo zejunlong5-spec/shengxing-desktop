@@ -35,6 +35,23 @@ test('同窗口新播报不产生回声，旧 requestId 不能释放新所有权
   assert.equal(first.granted, true)
 })
 
+test('视觉独立窗口也能认领播报，关闭时只释放自己的声音所有权', () => {
+  const arbiter = createSpeechArbiter()
+  const vision = arbiter.claim('vision', 'answer', 7)
+  assert.equal(vision.granted, true)
+  assert.equal(arbiter.snapshot().owner, 'vision')
+  // 主窗口普通回复可接管视觉窗口播报，并通知视觉窗口停止
+  const main = arbiter.claim('main', 'answer', 8)
+  assert.equal(main.granted, true)
+  assert.equal(main.preemptOwner, 'vision')
+  // 视觉窗口 context 播报在主窗口说话时让位
+  const ctx = arbiter.claim('vision', 'context', 9)
+  assert.equal(ctx.granted, false)
+  // 释放不影响当前 owner
+  arbiter.releaseOwner('vision')
+  assert.equal(arbiter.snapshot().owner, 'main')
+})
+
 test('窗口关闭只释放自己的所有权，拒绝非法请求', () => {
   const arbiter = createSpeechArbiter()
   arbiter.claim('main', 'answer', 1)

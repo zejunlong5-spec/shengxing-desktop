@@ -29,9 +29,10 @@ LLM_TIMEOUT    = float(os.getenv("LLM_TIMEOUT", "30.0"))
 LLM_MAX_TOKENS = int(os.getenv("LLM_MAX_TOKENS", "512"))
 
 # ── 语音识别 ──────────────────────────────────────────────────────
-# 后端可选：whisper（本地高精度，默认）/ vosk（本地离线小模型）/ aliyun（在线）
-# whisper 加载失败时 asr_service 会自动回退 vosk；设 ASR_BACKEND=vosk 可强制用旧版
-ASR_BACKEND = os.getenv("ASR_BACKEND", "whisper")
+# 后端可选：funasr（SenseVoice 本地非自回归，默认：短句 0.7~1.9s、抗噪好）/
+# whisper（高精度但 CPU 上 3s 语音要 6~7s，现作为回退）/ vosk（离线小模型，最后兜底）/ aliyun（在线）
+# funasr 失败时 asr_service 先回退 whisper 再回退 vosk；设 ASR_BACKEND=whisper/vosk 可切回旧链路
+ASR_BACKEND = os.getenv("ASR_BACKEND", "funasr")
 MODELS_DIR = os.path.join(os.path.dirname(__file__), "models")
 VOSK_MODEL_PATH = os.getenv(
     "VOSK_MODEL_PATH",

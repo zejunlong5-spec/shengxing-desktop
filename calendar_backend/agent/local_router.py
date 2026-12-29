@@ -340,6 +340,15 @@ async def first_tool_response(user_text: str) -> Optional[SimpleNamespace]:
     _stats.record_attempt()
     _ms = lambda: (time.perf_counter() - t0) * 1000.0
 
+    # 先看健康状态（5s 缓存、探测超时很短）：8001 没起就直接让位给云端老师，
+    # 不把 10s 的 LLM 超时耗在必然失败的连接上。
+    try:
+        if not health_status().get("healthy"):
+            _stats.record_fallback("health_unhealthy", _ms())
+            return None
+    except Exception:  # noqa: BLE001  健康探测自身出错时按"可用"继续，宁可多试一次
+        pass
+
     prompt = _load_prompt()
     if prompt is None:
         _stats.record_fallback("prompt_load_fail", _ms())

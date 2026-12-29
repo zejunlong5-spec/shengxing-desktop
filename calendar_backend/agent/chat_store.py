@@ -218,22 +218,29 @@ def append_message(session_id: str, msg: Dict[str, Any]) -> bool:
     try:
         with get_db() as conn:
             now = _now()
-            conn.execute(
+            cur = conn.execute(
                 "INSERT INTO chat_messages (session_id, role, content, meta, created_at) "
                 "VALUES (?, ?, ?, ?, ?)",
                 (session_id, role, content, _build_meta(msg), now),
             )
+            message_id = cur.lastrowid
             conn.execute(
                 "UPDATE chat_sessions SET updated_at = ?, last_message_at = ? WHERE id = ?",
                 (now, now, session_id),
             )
             # 首条用户消息 → 若标题仍是默认「新对话」，用它做标题
             if role == "user":
-                cur = conn.execute(
+                conn.execute(
                     "UPDATE chat_sessions SET title = ? WHERE id = ? AND title = '新对话'",
                     ((content or "新对话")[:TITLE_MAX] or "新对话", session_id),
                 )
             _trim_old_messages(conn, session_id)
+        # 跨会话长期记忆：后台给这条消息写本地语义向量（失败静默，不影响对话）
+        try:
+            from agent import session_memory
+            session_memory.index_message_async(message_id, role, content, session_id)
+        except Exception:
+            pass
         return True
     except Exception as e:
         logger.warning(f"append_message 失败: {e}")

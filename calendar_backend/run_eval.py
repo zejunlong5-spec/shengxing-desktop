@@ -1,4 +1,4 @@
-"""run_eval.py —— skill 路由回归评测集。
+r"""run_eval.py —— skill 路由回归评测集。
 
 量化 agent 的工具路由命中率：对每条话术调一次 chat（带 tools + system prompt，
 temperature=0），看 LLM 第一个调用的工具是否等于预期。预期按 system prompt 规范设定。

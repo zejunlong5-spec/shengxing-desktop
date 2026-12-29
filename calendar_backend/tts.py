@@ -212,6 +212,7 @@ def synthesize(
     fmt: str = TTS_FORMAT,
     rate: float = 1.0,
     volume: int = 50,
+    prefer_local: bool = False,
 ) -> bytes:
     """
     调用 DashScope TTS 将文本转为语音音频。
@@ -240,6 +241,15 @@ def synthesize(
     if not _has_speakable_content(text):
         logger.info(f"TTS 跳过无可发音内容: {_text_snippet(text)!r}")
         raise ValueError("没有可朗读的内容（仅含标点或符号）")
+
+    # 0) 快速本地播报（识物/表情/手势等需要「识别到就马上说」的短句）：
+    #    edge-tts 在部分网络下要 7~11 秒才返回，等它出声早就不同步了；
+    #    Windows 自带 SAPI 实测 ~0.7 秒出 wav，先走它，失败再走原链路。
+    if prefer_local:
+        local_audio = _synthesize_sapi(text, rate)
+        if local_audio and len(local_audio) > 1024:
+            logger.info(f"TTS(SAPI 快速) 成功: {len(local_audio)} bytes text={_text_snippet(text)!r}")
+            return local_audio
 
     # 1) edge-tts（免费、微软神经网络音色、无需 key）—— 主路径
     try:
@@ -302,7 +312,18 @@ def synthesize(
     else:
         logger.info("未配置 DASHSCOPE_API_KEY，跳过 DashScope，回退 SAPI 本地兜底")
 
-    # 3) SAPI 本地兜底（Windows 内置中文语音，无需网络/key）
+    # 3) sherpa-onnx 离线神经语音（随包 VITS 中文模型，断网也有自然音色）。
+    #    只接管较短文本；模型缺失 / 合成失败 / 长文本都返回 None，落到 SAPI 兜底。
+    try:
+        import offline_tts
+        audio = offline_tts.synthesize_wav(text, rate=rate)
+        if audio and len(audio) > 1024:
+            logger.info(f"TTS(sherpa-offline) 成功: {len(audio)} bytes text={_text_snippet(text)!r}")
+            return audio
+    except Exception as e:  # noqa: BLE001
+        logger.warning(f"TTS(sherpa-offline) 异常，回退 SAPI: {e}")
+
+    # 4) SAPI 本地兜底（Windows 内置中文语音，无需网络/key）
     audio = _synthesize_sapi(text, rate)
     if audio and len(audio) > 1024:
         logger.info(f"TTS(SAPI) 兜底成功: {len(audio)} bytes text={_text_snippet(text)!r}")
@@ -312,7 +333,7 @@ def synthesize(
         # 这种「空音频」不能算成功，否则前端会播放静音且不再触发浏览器兜底
         logger.warning(f"TTS(SAPI) 返回音频过短({len(audio)} bytes，疑似未生成有效语音)，视为失败")
 
-    raise RuntimeError("TTS 无可用后端：edge-tts / DashScope / SAPI 均失败或返回空音频（前端将回退浏览器语音）")
+    raise RuntimeError("TTS 无可用后端：edge-tts / DashScope / sherpa离线 / SAPI 均失败或返回空音频（前端将回退浏览器语音）")
 
 
 def synthesize_safe(

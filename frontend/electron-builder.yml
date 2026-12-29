@@ -16,7 +16,7 @@ files:
 extraMetadata:
   main: electron/main.cjs
 asar: true
-afterPack: "E:/OneDrive/文档/Trae-CN/default/.trae/skills/shengxing-build-verify/scripts/verify-after-pack.cjs"
+afterPack: "D:/timeplay/TimePlay/.trae/skills/shengxing-build-verify/scripts/verify-after-pack.cjs"
 # 原生 .node 不能留在 asar 内；electron-builder 在 junction/可选依赖场景可能漏收
 # @koromix 平台包，因此下面 extraResources 再显式复制一份 koffi.node 双保险。
 asarUnpack:
@@ -43,6 +43,8 @@ extraResources:
       - "!**/*.pyc"
       - "!**/*.log"
       - "!**/*.bak"
+      # 备份带日期后缀（如 memory.py.bak_20261229）也绝不能进安装包
+      - "!**/*.bak_*"
       - "!**/saves/**"
       - "!**/*.db"
       - "!**/*.db-*"

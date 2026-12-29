@@ -14,7 +14,7 @@ import re
 import urllib.parse
 import urllib.request
 from datetime import datetime, date as date_cls, timedelta
-from typing import Dict, Any, List, Callable
+from typing import Dict, Any, List, Callable, Optional
 
 try:
     from loguru import logger
@@ -483,6 +483,46 @@ def _query_flight_status(args: Dict) -> str:
 
     if not data.get("configured", True):
         return _err(data.get("hint") or "未配置飞常准 VARIFLIGHT_API_KEY")
+
+    # 开放数据兜底（飞常准没配 key / 余额不足 / 上游无数据时由路由层自动切过来）
+    if data.get("source") == "open_adsb":
+        detail_o = data.get("detail") or {}
+        slim_o = {
+            "flight_no": data.get("flight_no") or flight_no,
+            "date": data.get("date"),
+            "source": "open_adsb",
+            "fallback_reason": data.get("fallback_reason") or "",
+            "airline": detail_o.get("airline"),
+            "dep": detail_o.get("dep"),
+            "arr": detail_o.get("arr"),
+            "dep_name": detail_o.get("dep_name"),
+            "arr_name": detail_o.get("arr_name"),
+            "dep_city": detail_o.get("dep_city"),
+            "arr_city": detail_o.get("arr_city"),
+            "status": detail_o.get("status"),
+            "aircraft_type": detail_o.get("aircraft_type"),
+            "aircraft_number": detail_o.get("aircraft_number"),
+            "realtime_location": data.get("realtime_location"),
+            "remaining_km": data.get("remaining_km"),
+            "eta_minutes": data.get("eta_minutes"),
+            "spoken": data.get("spoken") or "",
+            "limitations": data.get("limitations") or "",
+            "cached": bool(data.get("cached", False)),
+            "fetched_at": data.get("fetched_at"),
+            "page_url": (data.get("page_url")
+                         or (f"https://www.variflight.com/flight/{urllib.parse.quote(flight_no)}.html"
+                             if flight_no else "")),
+            "airline_page_url": _airline_page_url(flight_no),
+        }
+        msg_o = (
+            "航班动态来自开放 ADS-B 数据（adsbdb 航线 + adsb.lol 实时位置，真实实时、免 key）。"
+            "请直接按 spoken 字段播报，位置/高度/时速/剩余距离都是接口真实值；"
+            "eta_minutes 是按当前地速估算的，必须说成「估算」。"
+            "登机口、延误、准点率开放数据没有，limitations 里写了原因，"
+            "必须如实告诉用户查不到，绝不能编造。"
+        )
+        return _ok(slim_o, msg_o)
+
     if data.get("error"):
         return _err(str(data["error"]))
 
@@ -878,21 +918,146 @@ def _query_system_health(args: Dict, session_id: str = "") -> str:
         return _err(f"系统自检失败：{e}")
 
 
+# 控件类型的中文说法（pywinauto 给的是英文类型名，直接念出来视障用户听不懂）
+_CTRL_TYPE_CN = {
+    "Button": "按钮", "Edit": "输入框", "Text": "文字", "Hyperlink": "链接",
+    "CheckBox": "复选框", "RadioButton": "单选框", "ComboBox": "下拉框",
+    "ListItem": "列表项", "List": "列表", "MenuItem": "菜单项", "MenuBar": "菜单栏",
+    "TabItem": "标签页", "Document": "文档", "Image": "图片", "Pane": "面板",
+    "Group": "分组", "TreeItem": "树节点", "Slider": "滑块", "ScrollBar": "滚动条",
+    "StatusBar": "状态栏", "ToolBar": "工具栏", "Window": "窗口",
+    "SplitButton": "拆分按钮", "DataItem": "数据项", "HeaderItem": "表头",
+    "ProgressBar": "进度条",
+}
+
+
+def _where_of(cy: float, cx: float, width: int, height: int) -> str:
+    """把屏幕坐标换成「上方偏左」这种能听懂的方位（控件树和 OCR 两条路共用）。"""
+    ry = cy / height if height else 0.5
+    rx = cx / width if width else 0.5
+    ry = min(max(ry, 0.0), 1.0)
+    rx = min(max(rx, 0.0), 1.0)
+    v = "上方" if ry < 0.34 else ("中间" if ry < 0.67 else "下方")
+    hz = "偏左" if rx < 0.34 else ("居中" if rx < 0.67 else "偏右")
+    return v if hz == "居中" else (hz if v == "中间" else v + hz)
+
+
+def _physical_screen_size():
+    """屏幕物理尺寸 + 原点（必须和 UIA 控件坐标是同一套坐标系）。
+
+    不能直接信 GetSystemMetrics：实测这台机器 150% 缩放、进程 DPI 不感知时它给
+    1707x1067 逻辑像素，而 UIA 控件坐标是 2560x1600 物理像素，直接拿它算方位会
+    整体偏右下。所以优先取 UIA 桌面窗口的矩形（必然和控件坐标同源），
+    拿不到再退回 GetSystemMetrics。
+
+    Returns: (width, height, origin_x, origin_y)
+    """
+    try:
+        import ctypes
+        from pywinauto import Desktop
+
+        hwnd = ctypes.windll.user32.GetDesktopWindow()
+        r = Desktop(backend="uia").window(handle=hwnd).rectangle()
+        w, h = int(r.right - r.left), int(r.bottom - r.top)
+        if w > 100 and h > 100:
+            return w, h, int(r.left), int(r.top)
+    except Exception as e:
+        logger.debug("取 UIA 桌面矩形失败，退回 GetSystemMetrics: %s", e)
+    try:
+        import ctypes
+        u = ctypes.windll.user32
+        return (int(u.GetSystemMetrics(0)) or 1920,
+                int(u.GetSystemMetrics(1)) or 1080, 0, 0)
+    except Exception:
+        return 1920, 1080, 0, 0
+
+
+def _find_by_control_tree(keyword: str) -> Optional[str]:
+    """先用 UIAutomation 控件树找字（纯只读，绝不点击任何东西）。
+
+    命中 → 返回 _ok(...)（source=control_tree）。
+    没命中 / 控件树不可用 → 返回 None，交给截屏 OCR 兜底
+    （文字画在图片、画布、视频里时，控件树里没有名字，只有 OCR 看得见）。
+    """
+    try:
+        from agent.control_tree import list_active_window_controls
+    except Exception as e:
+        logger.debug("找字：控件树模块不可用: %s", e)
+        return None
+
+    try:
+        res = list_active_window_controls(max_depth=10, max_controls=400,
+                                          timeout_ms=1500, with_rect=True)
+    except Exception as e:
+        logger.warning("找字：控件树扫描异常: %s", e)
+        return None
+    if not res.get("ok"):
+        logger.info("找字：控件树不可用（%s），回退截屏识别", res.get("error"))
+        return None
+
+    needle = keyword.replace(" ", "").lower()
+    hits = []
+    for c in res.get("controls") or []:
+        name = (c.get("name") or "").strip()
+        if not name or needle not in name.replace(" ", "").lower():
+            continue
+        rect = c.get("rect")
+        if not rect or len(rect) != 4:
+            continue
+        try:
+            left, top, right, bottom = [float(v) for v in rect]
+        except Exception:
+            continue
+        if right <= left or bottom <= top:  # 面积为 0 的隐藏/占位控件不算
+            continue
+        hits.append(((top + bottom) / 2, (left + right) / 2, name, c.get("type") or ""))
+
+    if not hits:
+        return None
+
+    try:
+        width, height, ox, oy = _physical_screen_size()
+    except Exception:
+        width, height, ox, oy = 1920, 1080, 0, 0
+
+    hits.sort(key=lambda h: (h[0], h[1]))
+    parts = []
+    for cy, cx, name, ctype in hits[:3]:
+        cn = _CTRL_TYPE_CN.get(ctype, "")
+        label = f"「{name}」{cn}" if cn else f"「{name}」"
+        parts.append(f"{label}在屏幕{_where_of(cy - oy, cx - ox, width, height)}")
+    more = f"，另外还有 {len(hits) - 3} 处" if len(hits) > 3 else ""
+    title = (res.get("window_title") or "").strip()
+    head = f"在「{title}」窗口里找到 {len(hits)} 处" if title else f"找到 {len(hits)} 处"
+    return _ok({"keyword": keyword, "matches": len(hits), "positions": parts,
+                "source": "control_tree", "window_title": title},
+               f"{head}：" + "；".join(parts) + more)
+
+
 def _find_on_screen(args: Dict, session_id: str = "") -> str:
     """在当前屏幕上找包含指定文字的块，并说出它在屏幕什么位置。
 
     视障用户听整屏朗读后仍不知道「确定」按钮在哪——他们需要的是方位。
-    直接自己截屏（PIL ImageGrab）+ 本地 OCR（RapidOCR，免 key），不依赖前端传图。
+    两条路：
+      ① UIAutomation 控件树（pywinauto，只读）：读窗口里每个控件的真实名字和坐标，
+         快、准、不会把「确定」认成「确走」，还知道它是个按钮还是输入框；
+      ② 截屏 + 本地 OCR（RapidOCR，免 key）：控件树里没名字时兜底
+         （文字在图片/画布/视频里）。
     """
     keyword = (args.get("keyword") or "").strip()
     if not keyword:
         return _err("告诉我要在屏幕上找什么字，比如「确定」「提交」「登录」")
 
+    # ① 控件树优先：命中就直接说方位，不截屏
+    uia = _find_by_control_tree(keyword)
+    if uia is not None:
+        return uia
+
     try:
         from PIL import ImageGrab
         import numpy as np
     except Exception as e:
-        return _err(f"屏幕截图不可用：{e}")
+        return _err(f"屏幕截图不可用（{e}），窗口控件里也没找到「{keyword}」")
 
     try:
         img = ImageGrab.grab()
@@ -903,17 +1068,29 @@ def _find_on_screen(args: Dict, session_id: str = "") -> str:
         return _err("没能截到屏幕（可能被系统阻止），稍后再试")
 
     try:
-        from routes.vision import _get_ocr
-        ocr = _get_ocr()
-        if ocr is None:
-            return _err("屏幕文字识别暂时不可用")
+        from routes.vision import _get_ocr, ocr_missing_reason
+    except Exception as e:
+        # 2026-12-29：原来这里和「OCR 抛异常」共用一句「稍后再试」，
+        # 缺依赖时用户会一直重试，永远等不到。必须把「没装好」和「这次出错」分开说。
+        logger.warning("找字：视觉模块加载失败: %s", e)
+        return _err(f"屏幕文字识别模块没加载上（{e}）。重新安装声行可以修复，其他功能不受影响")
+
+    ocr = _get_ocr()
+    if ocr is None:
+        reason = ocr_missing_reason()
+        logger.warning("找字：OCR 组件缺失: %s", reason)
+        return _err(f"这台电脑的屏幕文字识别组件没装好（{reason}），"
+                    f"而窗口控件里也没找到「{keyword}」。重新安装声行可以修复，其他功能不受影响")
+
+    try:
         result, _ = ocr(arr)
     except Exception as e:
         logger.warning("找字 OCR 失败: %s", e)
-        return _err("屏幕文字识别出错了，稍后再试")
+        return _err(f"这次屏幕文字识别出错了（{e}），稍后再试")
 
     if not result:
-        return _err("屏幕上没识别到任何文字")
+        return _err(f"窗口控件和截屏认字都看过了：控件里没找到「{keyword}」，"
+                    f"截屏里也没认出任何文字。可能字还没显示出来，或者屏幕上是纯图片")
 
     needle = keyword.replace(" ", "").lower()
     hits = []
@@ -932,19 +1109,17 @@ def _find_on_screen(args: Dict, session_id: str = "") -> str:
             continue
 
     if not hits:
-        return _err(f"屏幕上没找到「{keyword}」。可能字不一样，或者还没显示出来")
+        return _err(f"屏幕上没找到「{keyword}」。窗口控件和截屏认字都看过了，"
+                    f"可能字不一样，或者还没显示出来")
 
     # 上→下、左→右，最多说 3 处
     hits.sort(key=lambda h: (h[0], h[1]))
     parts = []
     for cy, cx, text in hits[:3]:
-        ry, rx = cy / height, cx / width
-        v = "上方" if ry < 0.34 else ("中间" if ry < 0.67 else "下方")
-        hz = "偏左" if rx < 0.34 else ("居中" if rx < 0.67 else "偏右")
-        where = v if hz == "居中" else (hz if v == "中间" else v + hz)
-        parts.append(f"「{text}」在屏幕{where}")
+        parts.append(f"「{text}」在屏幕{_where_of(cy, cx, width, height)}")
     more = f"，另外还有 {len(hits) - 3} 处" if len(hits) > 3 else ""
-    return _ok({"keyword": keyword, "matches": len(hits), "positions": parts},
+    return _ok({"keyword": keyword, "matches": len(hits), "positions": parts,
+                "source": "ocr"},
                "；".join(parts) + more)
 
 
@@ -1178,8 +1353,10 @@ def _next_up(args: Dict, session_id: str = "") -> str:
 def _read_file(args: Dict, session_id: str = "") -> str:
     """念一个本地文件里的文字（视障收到通知、文档要听）。
 
-    零新依赖：文本类直接读（自动试 utf-8/gbk），HTML 去标签，图片走已有本地 OCR。
-    PDF/Word 需要 PyMuPDF/python-docx，包内未装，明确说明读不了而不是假装成功。
+    文本类直接读（自动试 utf-8/gbk），HTML 去标签，图片走已有本地 OCR。
+    PDF / Word 走 file_readers（pypdf → PyMuPDF 兜底 / python-docx，全部离线）：
+    2026-12-29 之前这里对 PDF、Word 一律回「暂时读不了」，而解析库早就装在包里，
+    属于功能当摆设；现在真读，读不了时如实说原因（组件没装好 / 加密 / 损坏 / 扫描件）。
     """
     import os
 
@@ -1196,6 +1373,8 @@ def _read_file(args: Dict, session_id: str = "") -> str:
 
     ext = os.path.splitext(path)[1].lower()
     limit = 1500
+    note = ""
+    doc_meta: Dict = {}
 
     if ext in (".txt", ".md", ".csv", ".json", ".log", ".ini", ".yaml", ".yml",
                ".html", ".htm", ".xml", ".py", ".js", ".css", ".bat", ".ps1"):
@@ -1219,20 +1398,54 @@ def _read_file(args: Dict, session_id: str = "") -> str:
         try:
             from PIL import Image
             import numpy as np
-            from routes.vision import _get_ocr
+        except Exception as e:
+            logger.warning(f"读图片：图像库缺失: {e}")
+            return _err(f"读图片需要的图像库没装好（{e}），重新安装声行可以修复")
+        try:
+            from routes.vision import _get_ocr, ocr_missing_reason
             ocr = _get_ocr()
-            if ocr is None:
-                return _err("图片文字识别暂时不可用")
+        except Exception as e:
+            logger.warning(f"读图片：视觉模块加载失败: {e}")
+            return _err(f"图片文字识别模块没加载上（{e}）。重新安装声行可以修复，其他功能不受影响")
+        if ocr is None:
+            return _err(f"这台电脑的图片文字识别组件没装好（{ocr_missing_reason()}）。重新安装声行可以修复")
+        try:
             arr = np.array(Image.open(path).convert("RGB"))
+        except Exception as e:
+            logger.warning(f"读图片：打开失败: {e}")
+            return _err(f"这张图片打不开（{e}），可能文件损坏了")
+        try:
             result, _ = ocr(arr)
             text = "".join(str(it[1]) for it in (result or []) if len(it) > 1)
         except Exception as e:
-            logger.warning(f"读图片失败: {e}")
-            return _err("识别这张图片失败了")
+            logger.warning(f"读图片 OCR 失败: {e}")
+            return _err(f"识别这张图片时出错了（{e}），稍后再试")
+        if not text.strip():
+            # 图片里没认出文字：可能是二维码（截图/海报/收款码）→ 本地 OpenCV 解码后当成内容念出来
+            try:
+                from routes.vision import _decode_qr_bytes
+                with open(path, "rb") as _qf:
+                    qr = _decode_qr_bytes(_qf.read())
+            except Exception as e:
+                logger.warning(f"读图片二维码失败: {e}")
+                qr = None
+            if qr:
+                text = f"二维码内容是：{qr}"
         if not text.strip():
             return _err("这张图片里没认出文字")
     elif ext in (".pdf", ".docx", ".doc"):
-        return _err("PDF 和 Word 暂时读不了（需要额外的解析组件）。可以先另存成 txt，或者把内容复制到剪贴板让我念")
+        try:
+            from file_readers import read_document
+        except Exception as e:
+            logger.warning(f"读文档：解析模块加载失败: {e}")
+            return _err(f"文档解析模块没加载上（{e}）。重新安装声行可以修复，其他功能不受影响")
+        res = read_document(path)
+        if not res.get("ok"):
+            return _err(res.get("error") or "这个文档我读不了，稍后再试")
+        text = res.get("text") or ""
+        note = res.get("note") or ""
+        doc_meta = {"kind": res.get("kind"), "engine": res.get("engine"),
+                    "pages": res.get("pages"), "pages_read": res.get("pages_read")}
     else:
         return _err(f"不认识这种文件类型（{ext}）")
 
@@ -1245,41 +1458,51 @@ def _read_file(args: Dict, session_id: str = "") -> str:
         spoken = text
         tail = ""
     name = os.path.basename(path)
-    msg = f"这个文件叫「{name}」，内容是：{spoken}" + (f"（{tail}）" if tail else "")
-    return _ok({"path": path, "chars": total, "spoken_chars": len(spoken),
-                "truncated": total > limit, "text": spoken}, msg)
+    head = f"这个文件叫「{name}」" + (f"（{note}）" if note else "")
+    msg = f"{head}，内容是：{spoken}" + (f"（{tail}）" if tail else "")
+    payload = {"path": path, "chars": total, "spoken_chars": len(spoken),
+               "truncated": total > limit, "text": spoken}
+    if doc_meta:
+        payload.update(doc_meta)
+    return _ok(payload, msg)
 
 
 def _find_file(args: Dict, session_id: str = "") -> str:
     """在常用目录里找文件（视障用户「我文件放哪了」）。
 
-    只扫桌面/文档/下载（可指定 root），限时 6 秒、跳过隐藏与依赖目录，
-    避免全盘 rglob 卡住电脑。返回前 5 个命中，并说明找到几个。
+    默认搜索根由 search_roots 解析：注册表里的真实桌面/文档/下载/图片 → ~/… 兜底 →
+    OneDrive → 声行数据目录 → 用户自定义根。
+    （2026-12-29 实测：原来写死 ~/Desktop，在桌面被重定向到 E:\\my_desktop 的机器上
+    会直接「没找到」——功能在，但当摆设。）
+    限时 6 秒、跳过隐藏与依赖目录、最多下探 8 层，避免全盘 rglob 卡住电脑。
+    返回前 5 个命中，并说明找到几个。
     """
     import os
     import time
+
+    from search_roots import all_roots, describe_roots
 
     name = (args.get("name") or "").strip().strip('"').strip("'")
     if not name:
         return _err("告诉我要找的文件名或其中几个字，比如「会议纪要」")
     needle = name.lower()
 
-    home = os.path.expanduser("~")
     root_arg = (args.get("root") or "").strip().strip('"')
     if root_arg:
+        if not os.path.isdir(root_arg):
+            return _err(f"「{root_arg}」这个目录不存在，换个位置告诉我，或者只说文件名让我在常用目录里找")
         bases = [root_arg]
+        searched = os.path.basename(root_arg.rstrip("\\/")) or root_arg
     else:
-        bases = [os.path.join(home, "Desktop"), os.path.join(home, "Documents"),
-                 os.path.join(home, "Downloads")]
-        try:
-            from db import DB_PATH
-            bases.append(os.path.dirname(str(DB_PATH)))
-        except Exception:
-            pass
-    bases = [b for b in bases if os.path.isdir(b)]
+        bases = all_roots()
+        if not bases:
+            return _err("没找到可搜索的常用目录（桌面、文档、下载都不在这台电脑上）。"
+                        "告诉我文件大概在哪个文件夹，我以后固定去那儿找")
+        searched = describe_roots(bases)
 
     skip_dirs = {"node_modules", ".venv", "venv", "__pycache__", ".git", "AppData",
                  "dist", "dist-electron", ".cache", "site-packages"}
+    MAX_DEPTH = 8
     deadline = time.time() + 6.0
     hits = []
     truncated = False
@@ -1287,12 +1510,31 @@ def _find_file(args: Dict, session_id: str = "") -> str:
     for base in bases:
         if len(hits) >= 5 or time.time() > deadline:
             break
+        base_depth = base.rstrip(os.sep).count(os.sep)
         for dirpath, dirnames, filenames in os.walk(base):
             if len(hits) >= 5 or time.time() > deadline:
                 truncated = True
                 break
-            dirnames[:] = [d for d in dirnames
-                           if not d.startswith(".") and d not in skip_dirs]
+            depth = dirpath.rstrip(os.sep).count(os.sep) - base_depth
+            if depth >= MAX_DEPTH:
+                dirnames[:] = []
+            else:
+                dirnames[:] = [d for d in dirnames
+                               if not d.startswith(".") and d not in skip_dirs]
+                # 文件夹名字也算命中：视障用户常问「我的封面设计放哪了」，
+                # 那是个文件夹，里面的文件名不一定带这几个字
+                for d in dirnames:
+                    if needle in d.lower():
+                        full = os.path.join(dirpath, d)
+                        try:
+                            rel = os.path.relpath(full, os.path.expanduser("~"))
+                        except ValueError:
+                            rel = full
+                        hits.append((d, rel, -1))
+                        if len(hits) >= 5:
+                            break
+                if len(hits) >= 5:
+                    break
             for f in filenames:
                 if needle in f.lower():
                     full = os.path.join(dirpath, f)
@@ -1302,7 +1544,7 @@ def _find_file(args: Dict, session_id: str = "") -> str:
                         size = 0
                     # relpath 在跨盘符时抛 ValueError（path is on mount 'D:'）
                     try:
-                        rel = os.path.relpath(full, home)
+                        rel = os.path.relpath(full, os.path.expanduser("~"))
                     except ValueError:
                         rel = full
                     hits.append((f, rel, size))
@@ -1310,18 +1552,80 @@ def _find_file(args: Dict, session_id: str = "") -> str:
                         break
 
     if not hits:
-        where = "、".join(os.path.basename(b) or b for b in (bases or ["常用目录"]))
-        return _err(f"在{where}里没找到名字含「{name}」的文件。可以把要找的位置告诉我，或者只说几个字试试")
+        return _err(
+            f"在{searched}里没找到名字含「{name}」的文件。"
+            "可以把大概位置告诉我（比如「在 D 盘的项目文件夹」）；"
+            "也可以直接说「以后找文件也去某个文件夹找」，我把它加进常用搜索目录"
+        )
 
     parts = []
     for f, rel, size in hits[:5]:
+        if size < 0:
+            parts.append(f"文件夹「{f}」（在 {rel}）")
+            continue
         kb = size / 1024.0
         size_txt = f"{kb / 1024:.1f} MB" if kb > 1024 else f"{int(kb)} KB"
         parts.append(f"「{f}」（{size_txt}，在 {rel}）")
     more = "，可能还有更多" if truncated else ""
     msg = f"找到 {len(hits)} 个：" + "；".join(parts) + more + "。要念哪个就把路径告诉我。"
-    return _ok({"keyword": name, "count": len(hits),
-                "files": [{"name": f, "rel_path": r, "bytes": s} for f, r, s in hits]}, msg)
+    return _ok({"keyword": name, "count": len(hits), "searched": searched,
+                "files": [{"name": f, "rel_path": r, "bytes": max(s, 0), "is_dir": s < 0}
+                          for f, r, s in hits]}, msg)
+
+
+def _search_history(args: Dict, session_id: str = "") -> str:
+    """翻以前的对话（跨会话长期记忆）。"""
+    from agent.session_memory import is_enabled, search as _search_history
+
+    if not is_enabled():
+        return _err("翻以前对话这个功能现在关着")
+    q = (args.get("query") or "").strip()
+    if not q:
+        return _err("告诉我你想找以前聊过的什么内容，比如「上次说的那个车站」")
+    try:
+        limit = int(args.get("limit") or 4)
+    except Exception:
+        limit = 4
+    rows = _search_history(q, limit=max(1, min(limit, 8)), exclude_session=session_id)
+    if not rows:
+        return _err(f"以前的对话里没找到和「{q}」有关的内容")
+
+    parts = []
+    for r in rows:
+        who = "你说" if r["role"] == "user" else "我答"
+        parts.append(f"{r['when']}{who}「{r['snippet']}」")
+    return _ok({"query": q, "count": len(rows), "items": rows},
+               f"找到 {len(rows)} 条：" + "；".join(parts))
+
+
+def _add_search_root(args: Dict, session_id: str = "") -> str:
+    """把一个文件夹加进「找文件」的常驻搜索目录。"""
+    from search_roots import add_custom_root
+
+    path = (args.get("path") or "").strip()
+    if not path:
+        return _err("告诉我目录的完整路径，比如 D:\\项目资料")
+    res = add_custom_root(path, (args.get("label") or "").strip())
+    if not res.get("ok"):
+        return _err(res.get("error") or "加不进去")
+    already = "（这个目录之前就加过了）" if res.get("already") else ""
+    return _ok({"path": res["path"], "label": res.get("label") or "",
+                "total": res.get("total"), "roots": res.get("roots")},
+               f"好，以后找文件也会去「{res['path']}」里找{already}。现在一共搜 {res.get('total')} 个目录。")
+
+
+def _remove_search_root(args: Dict, session_id: str = "") -> str:
+    """把一个文件夹从「找文件」的常驻搜索目录里去掉。"""
+    from search_roots import remove_custom_root
+
+    path = (args.get("path") or "").strip()
+    if not path:
+        return _err("告诉我要去掉哪个目录的完整路径")
+    res = remove_custom_root(path)
+    if not res.get("ok"):
+        return _err(res.get("error") or "删不掉")
+    return _ok({"path": res["path"], "total": res.get("total"), "roots": res.get("roots")},
+               f"已经把「{res['path']}」从常用搜索目录里去掉了，现在一共搜 {res.get('total')} 个目录。")
 
 
 def _query_news(args: Dict, session_id: str = "") -> str:
@@ -1859,7 +2163,7 @@ _SCHEMAS: List[Dict] = [
         "type": "function",
         "function": {
             "name": "query_flight_status",
-            "description": "查询某航班的实时飞行状态：计划/实际起降时刻、是否延误、值机柜台/登机口、机型、飞机注册号、准点率，以及飞机在空中时的实时位置（经纬度/高度）。数据源飞常准，数据真实。当用户问「MU5102 现在到哪了」「这个航班延误了吗」「航班准点率多少」「查飞机实时位置/追踪航班」时调用。需要航班号（如 MU5102），可选日期与起降机场三字码。若未配置 VARIFLIGHT_API_KEY 会返回配置提示，请转告用户去 ai.variflight.com 注册（送 50 元）拿 key 后写入后端 .env。",
+            "description": "查询某航班的实时飞行状态：计划/实际起降时刻、是否延误、值机柜台/登机口、机型、飞机注册号、准点率，以及飞机在空中时的实时位置（经纬度/高度）。优先数据源飞常准（真实数据）；飞常准没配 key、余额不足或查不到时，自动落到免 key 的开放 ADS-B 数据（adsbdb 航线 + adsb.lol 实时位置），此时只能给航线、现在在哪、高度/时速、离目的地还有多远，**没有**延误/登机口/准点率，必须如实说明。当用户问「MU5102 现在到哪了」「这个航班延误了吗」「航班准点率多少」「查飞机实时位置/追踪航班」时调用。需要航班号（如 MU5102），可选日期与起降机场三字码。",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -1883,6 +2187,20 @@ _SCHEMAS: List[Dict] = [
                     "city": {"type": "string", "description": "城市名，如「北京」「上海」。用户明确说了城市时填写；未说时省略，使用当前定位城市。"},
                     "date": {"type": "string", "description": "目标日期：今天/明天/后天/大后天，或 YYYY-MM-DD。省略表示今天；说明明天时必须传明天或具体日期，不得仍按今天查询。"},
                     "focus": {"type": "string", "description": "可选。用户只想知道「今天穿什么、穿多少、要不要加衣」时填 clothing：工具只返回一句穿衣指令（含带伞/防滑提示），不再念温度、空气质量、日落等完整播报。其余情况省略。"},
+                },
+                "required": [],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "query_workday",
+            "description": "查询某天是不是工作日/法定节假日/调休补班（国务院官方节假日安排数据，含调休）。用户问「明天上班吗」「元旦放不放假」「这周六要不要补班」「国庆那天上不上班」时调用；不传 date 查今天。涉及具体日期先用 get_current_time 确认今天再推算。",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "date": {"type": "string", "description": "目标日期 YYYY-MM-DD。省略表示今天。"},
                 },
                 "required": [],
             },
@@ -1954,7 +2272,7 @@ _SCHEMAS: List[Dict] = [
         "type": "function",
         "function": {
             "name": "find_on_screen",
-            "description": "在当前电脑屏幕上找包含某个字的文字，并说出它在屏幕的大致方位（上方/中间/下方、偏左/居中/偏右）。视障用户听完整屏朗读后仍不知道「确定」「提交」「登录」这类按钮在哪时调用。用户说「帮我找屏幕上的XX」「XX按钮在哪」「确定在哪」时调用。",
+            "description": "在当前电脑屏幕上找包含某个字的文字，并说出它在屏幕的大致方位（上方/中间/下方、偏左/居中/偏右）。先读窗口控件树（快而准，还知道它是按钮还是输入框），没找到再截屏认字兜底。视障用户听完整屏朗读后仍不知道「确定」「提交」「登录」这类按钮在哪时调用。用户说「帮我找屏幕上的XX」「XX按钮在哪」「确定在哪」时调用。",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -2004,7 +2322,7 @@ _SCHEMAS: List[Dict] = [
         "type": "function",
         "function": {
             "name": "read_file",
-            "description": "念一个本地文件里的文字：支持 txt/md/csv/json/html 等文本文件和图片（图片走本地 OCR）。用户说「念念这个文件」「帮我读一下这个文档」「这个文件写了什么」时调用。PDF 和 Word 暂不支持，要如实说明。",
+            "description": "念一个本地文件里的文字：支持 txt/md/csv/json/html 等文本文件、图片（本地 OCR）、PDF 和 Word（.docx/.doc，pypdf/PyMuPDF + python-docx，全部离线；扫描件 PDF 会用文字识别读前几页）。用户说「念念这个文件」「帮我读一下这个文档」「这个文件写了什么」时调用。如果它回「读不了」，要如实转述原因，不要说已经读出来了。",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -2018,14 +2336,58 @@ _SCHEMAS: List[Dict] = [
         "type": "function",
         "function": {
             "name": "find_file",
-            "description": "在桌面、文档、下载（或指定目录）里找文件名包含某几个字的文件，返回位置和大小。用户说「帮我找电脑里的XX文件」「我的XX放哪了」「找一下XX文档」时调用。只有 6 秒预算，找不到就如实说找不到。",
+            "description": "在常用目录里找文件名包含某几个字的文件，返回位置和大小。常用目录是真实桌面/文档/下载/图片（读注册表，重定向过也能找对）、OneDrive、声行数据目录和用户自己加的目录。用户说「帮我找电脑里的XX文件」「我的XX放哪了」「找一下XX文档」时调用。只有 6 秒预算、最多下探 8 层，找不到就如实说找不到，并提示可以指定位置或把某个文件夹加进常用搜索目录。",
             "parameters": {
                 "type": "object",
                 "properties": {
                     "name": {"type": "string", "description": "文件名或其中几个字，如「会议纪要」。必填。"},
-                    "root": {"type": "string", "description": "指定从哪个目录找，可省略。"},
+                    "root": {"type": "string", "description": "指定从哪个目录找，可省略。必须是真实存在的目录。"},
                 },
                 "required": ["name"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "search_history",
+            "description": "翻以前的对话（跨会话长期记忆）。用户说「上次我们聊的那个…」「我之前问过的…还记得吗」「以前我说过什么」时调用。返回以前会话里与关键词相关的片段（带时间）。找不到就如实说没找到，不要编。",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "query": {"type": "string", "description": "要找的关键词或一句话，如「上次说的车站」。必填。"},
+                    "limit": {"type": "integer", "description": "最多返回几条，默认 4，最多 8。"},
+                },
+                "required": ["query"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "add_search_root",
+            "description": "把一个文件夹加进「找文件」的常驻搜索目录，以后 find_file 也会去那里找。用户说「以后找文件也去 XX 找」「把 XX 文件夹加进常用搜索目录」「我的文件都在 XX 里」时调用。路径必须是真实存在的目录。",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "path": {"type": "string", "description": "目录完整路径，如 D:\\项目资料。必填。"},
+                    "label": {"type": "string", "description": "可选，这个目录的通俗叫法，如「项目资料」。"},
+                },
+                "required": ["path"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "remove_search_root",
+            "description": "把一个文件夹从「找文件」的常驻搜索目录里去掉。用户说「别再去 XX 找了」「把 XX 从常用搜索目录删掉」时调用。",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "path": {"type": "string", "description": "要移除的目录完整路径。必填。"},
+                },
+                "required": ["path"],
             },
         },
     },
@@ -2211,6 +2573,26 @@ def _run_workflow(args: Dict) -> str:
         return _err(f"执行工作流失败: {e}")
 
 
+# ── 工作日/节假日/调休：出门办事前先问「那天上不上班」 ────────────────
+def _query_workday(args: Dict, session_id: str = "") -> str:
+    """某天是不是工作日/法定节假日/调休补班（chinese-calendar 官方安排数据）。"""
+    from datetime import datetime
+    from agenda.workday import describe_day
+
+    raw = str(args.get("date") or "").strip()
+    if raw:
+        try:
+            d = datetime.strptime(raw, "%Y-%m-%d").date()
+        except ValueError:
+            return _err("日期格式要是 YYYY-MM-DD，比如 2027-01-01")
+    else:
+        d = datetime.now().date()
+    info = describe_day(d)
+    if not info.get("available"):
+        return _err(info.get("text") or "这一天暂时查不了")
+    return _ok(info, info["text"])
+
+
 _HANDLERS: Dict[str, Callable] = {
     "get_current_time": _get_current_time,
     "create_event": _create_event,
@@ -2221,6 +2603,7 @@ _HANDLERS: Dict[str, Callable] = {
     "query_flights": _query_flights,
     "query_flight_status": _query_flight_status,
     "query_weather": _query_weather,
+    "query_workday": _query_workday,
     "get_location": _get_location,
     "search_poi": _search_poi,
     "navigate_to": _navigate_to,
@@ -2232,6 +2615,9 @@ _HANDLERS: Dict[str, Callable] = {
     "next_up": _next_up,
     "read_file": _read_file,
     "find_file": _find_file,
+    "search_history": _search_history,
+    "add_search_root": _add_search_root,
+    "remove_search_root": _remove_search_root,
     "query_system_health": _query_system_health,
     "read_clipboard": _read_clipboard,
     "set_location": _set_location,
@@ -2263,6 +2649,7 @@ TOOL_LABELS: Dict[str, str] = {
     "query_flights": "查询机票",
     "query_flight_status": "查询航班动态",
     "query_weather": "查询天气",
+    "query_workday": "查询工作日/节假日",
     "get_location": "查看我的位置",
     "search_poi": "搜索周边地点",
     "navigate_to": "开始导航",
@@ -2274,6 +2661,9 @@ TOOL_LABELS: Dict[str, str] = {
     "next_up": "下一件事提醒",
     "read_file": "念本地文件",
     "find_file": "找电脑里的文件",
+    "search_history": "翻以前的对话",
+    "add_search_root": "添加常用搜索目录",
+    "remove_search_root": "移除常用搜索目录",
     "query_system_health": "检查电脑状态",
     "read_clipboard": "朗读剪贴板",
     "set_location": "校正我的位置",

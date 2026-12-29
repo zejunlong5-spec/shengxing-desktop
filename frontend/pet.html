@@ -60,9 +60,12 @@
       background:rgba(255,255,255,.96);}
 
     /* 机器人形象：absolute 固定到窗口底部，让 clamp 能把 avatar 顶到屏幕任何位置（包括最顶） */
-    #avatar{position:absolute;bottom:0;left:50%;
+    /* 水平居中用固定负外边距，不用 transform：
+       floaty / hover / dragging 等动画会写 transform，旧写法 translateX(-50%) 会被动画覆盖，
+       头像被推到窗口右侧、半个身子跑出窗口外，鼠标点半边还落不到命中区（旧 bug：拖不动/位置偏）。 */
+    #avatar{position:absolute;bottom:0;left:50%;margin-left:-75px;
       width:150px;height:150px;
-      transform:translateX(-50%);transform-origin:50% 80%;
+      transform-origin:50% 80%;
       will-change:transform; pointer-events:auto;}
     .pet-img{width:100%;height:100%;object-fit:contain;pointer-events:none;
       user-select:none;-webkit-user-drag:none;}

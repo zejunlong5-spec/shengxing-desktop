@@ -4,7 +4,18 @@ from loguru import logger
 from fastapi import UploadFile
 
 from voice_validator import validate_audio
-from asr_service import recognize_audio, AsrResult
+from asr_service import recognize_audio
+
+# AsrResult 定义在 cloud_asr 里，asr_service 只是在函数内部临时导入；
+# 这里从真正的定义处取，避免 "cannot import name 'AsrResult'" 把整个模块带崩。
+try:
+    from cloud_asr import AsrResult
+except Exception:  # noqa: BLE001  cloud_asr 依赖缺失时给个同构占位，识别主链路不靠它
+    @dataclass
+    class AsrResult:  # type: ignore[no-redef]
+        text: str = ""
+        confidence: float = 0.0
+        raw_text: str = ""
 
 
 @dataclass

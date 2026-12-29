@@ -28,6 +28,25 @@ let _syncActive = false     // syncDatabase 防重入（含探活触发的上线
 let _onlineUnsub = null     // 「后端上线后补同步+回放队列」订阅的取消函数
 let _flushInFlight = false  // pendingSync 回放防重入
 let _enrichReqSeq = 0       // 富化数据请求序号：快速翻月时旧响应不得覆盖新月份
+
+// ── 旧数据迁移（一次性）─────────────────────────────────────────────
+// 旧版设置里的「我的城市」只写 homeCity，不会同步火车/机票的出发城市；
+// 升级后 localStorage 里残留的 trainFromCity（如北京）优先级更高，界面看上去"改了没生效"。
+// 首次运行新版时以 homeCity 为准覆盖一次，并打上 sxCityMigrated 标记（之后用户手动改出发城市照常记忆）。
+export function migrateLegacyCitySelection() {
+  try {
+    if (typeof localStorage === 'undefined') return false
+    if (localStorage.getItem('sxCityMigrated') === '1') return false
+    const hc = (localStorage.getItem('homeCity') || '').trim()
+    if (hc) {
+      localStorage.setItem('trainFromCity', hc)
+      localStorage.setItem('airportFromCity', hc)
+    }
+    localStorage.setItem('sxCityMigrated', '1')
+    return true
+  } catch { return false }
+}
+migrateLegacyCitySelection()
 let _trainReqSeq = 0        // 查车次序号：旧响应不得覆盖新查询
 let _flightReqSeq = 0       // 查航班序号
 let _flightStatusReqSeq = 0 // 航班状态序号
@@ -136,6 +155,8 @@ export const useCalendarStore = defineStore('calendar', {
     trainToStation: (typeof localStorage !== 'undefined' && localStorage.getItem('trainToStation')) || '',
     trainFromCity: (typeof localStorage !== 'undefined' && localStorage.getItem('trainFromCity')) || '',
     trainToCity: (typeof localStorage !== 'undefined' && localStorage.getItem('trainToCity')) || '',
+    // 机票查询的出发城市（与「我的城市」联动；空时以 homeCity / 列表第一个兜底）
+    airportFromCity: (typeof localStorage !== 'undefined' && localStorage.getItem('airportFromCity')) || '',
     // 全局语音 → 已常驻的 AgendaPanel 的显式请求通道；面板按 requestId 防旧响应覆盖。
     tripVoiceRequest: null,
     tripVoiceRequestSeq: 0,
@@ -758,8 +779,24 @@ export const useCalendarStore = defineStore('calendar', {
     // ─── [Day4] 行程分析 ───────────────────────────────────────
 
     setHomeCity(city) {
-      this.homeCity = (city || '').trim() || '北京'
-      try { localStorage.setItem('homeCity', this.homeCity) } catch { /* 隐私模式忽略 */ }
+      const v = (city || '').trim() || '北京'
+      this.homeCity = v
+      try { localStorage.setItem('homeCity', v) } catch { /* 隐私模式忽略 */ }
+      // 「我的城市」= 默认出发地：火车票查询、机票查询的出发城市一起同步，
+      // 否则用户在设置里改完，车次/机票面板还按旧城市（默认北京）算。
+      this.trainFromCity = v
+      try { localStorage.setItem('trainFromCity', v) } catch { /* 隐私模式忽略 */ }
+      this.airportFromCity = v
+      try { localStorage.setItem('airportFromCity', v) } catch { /* 隐私模式忽略 */ }
+      try { localStorage.setItem('sxCityMigrated', '1') } catch { /* 已在用新逻辑，旧数据迁移别再覆盖 */ }
+    },
+
+    /** 机票出发城市单独修改时也记住（用户在机场 tab 手动换城市）。 */
+    setAirportFromCity(city) {
+      const v = (city || '').trim()
+      this.airportFromCity = v
+      try { localStorage.setItem('airportFromCity', v) } catch { /* 隐私模式忽略 */ }
+      try { localStorage.setItem('sxCityMigrated', '1') } catch { /* 同上 */ }
     },
 
     openAgenda() { this.agendaVisible = true },
@@ -957,6 +994,7 @@ export const useCalendarStore = defineStore('calendar', {
       this.trainToCity = toCity
       try { localStorage.setItem('trainFromCity', fromCity) } catch {}
       try { localStorage.setItem('trainToCity', toCity) } catch {}
+      try { localStorage.setItem('sxCityMigrated', '1') } catch { /* 已在用新逻辑，旧数据迁移别再覆盖 */ }
     },
 
     async runTrainQuery({ from_station, to_station, start_date, end_date } = {}) {

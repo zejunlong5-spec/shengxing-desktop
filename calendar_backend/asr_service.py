@@ -1,4 +1,7 @@
-"""语音识别统一入口：按配置选择 whisper / vosk / aliyun，主后端失败回退 vosk。
+"""语音识别统一入口：按配置选择 funasr(SenseVoice) / whisper / vosk / aliyun。
+
+默认主后端 funasr(SenseVoice)：失败先回退 whisper（高精度），再回退 vosk（离线兜底）。
+其它主后端失败仍回退 vosk。
 
 在线通道（ASR_CLOUD=zhipu）带熔断器：连续失败达阈值后进入冷却，冷却期内跳过云通道
 直接走本地，避免断网/云故障时每次识别都先等云超时；冷却到期放一个探测请求，成功即
@@ -41,10 +44,16 @@ def _load_backend(name: str):
 
 
 _PRIMARY = _load_backend(ASR_BACKEND)
-# 仅在主后端不是 vosk 时准备兜底，避免 aliyun/whisper 互相回退死循环
-_FALLBACK = _load_backend("vosk") if ASR_BACKEND != "vosk" else None
+_FALLBACK2 = None
+if ASR_BACKEND == "funasr":
+    # SenseVoice 不可用/异常时，先退回高精度 whisper，再退回 vosk；不让小 vosk 直接接用户指令
+    _FALLBACK = _load_backend("whisper")
+    _FALLBACK2 = _load_backend("vosk")
+else:
+    # 仅在主后端不是 vosk 时准备兜底，避免 aliyun/whisper 互相回退死循环
+    _FALLBACK = _load_backend("vosk") if ASR_BACKEND != "vosk" else None
 
-# 可选在线优先通道：ASR_CLOUD=zhipu。未开启时行为与原来完全一致。
+# 可选在线优先通道：ASR_CLOUD=qwen（千问方言友好）或 zhipu。未开启时行为与原来完全一致。
 _CLOUD = None
 _CLOUD_NAME = (os.getenv("ASR_CLOUD", "") or "").strip().lower()
 if _CLOUD_NAME == "zhipu":
@@ -52,6 +61,11 @@ if _CLOUD_NAME == "zhipu":
         from zhipu_asr import recognize_audio as _CLOUD
     except Exception as _exc:  # pragma: no cover - 仅缺依赖/配置时
         logger.warning(f"智谱 ASR 初始化失败，继续使用本地: {_exc}")
+elif _CLOUD_NAME == "qwen":
+    try:
+        from qwen_asr import recognize_audio as _CLOUD
+    except Exception as _exc:  # pragma: no cover - 仅缺依赖/配置时
+        logger.warning(f"千问 ASR 初始化失败，继续使用本地: {_exc}")
 
 
 class _CloudCircuitBreaker:
@@ -138,11 +152,15 @@ def get_asr_pipeline_status() -> dict:
             whisper_pool = whisper_asr.get_model_pool_status()
         except Exception:
             pass
+    fallback_name = None
+    if _FALLBACK is not None:
+        fallback_name = "whisper" if ASR_BACKEND == "funasr" else "vosk"
     return {
         "cloud": _CLOUD_NAME or None,
         "cloud_enabled": _CLOUD is not None,
         "primary": ASR_BACKEND,
-        "fallback": "vosk" if _FALLBACK is not None else None,
+        "fallback": fallback_name,
+        "fallback2": "vosk" if _FALLBACK2 is not None else None,
         "breaker": _cloud_breaker.state(),
         "whisper_pool": whisper_pool,
     }
@@ -173,13 +191,19 @@ def _reject_non_command(result):
 _CLOUD_MAX_RETRIES = int(os.getenv("ASR_CLOUD_MAX_RETRIES", "2"))
 
 
-def recognize_audio(audio_bytes: bytes):
-    """在线通道（可选，带熔断 + 超时重试）→ 主后端 → vosk；任一步无有效文本都继续降级。"""
+def recognize_audio(audio_bytes: bytes, reject_non_command: bool = True):
+    """在线通道（可选，带熔断 + 超时重试）→ 主后端 → vosk；任一步无有效文本都继续降级。
+
+    reject_non_command=False 供听障实时字幕等“逐字转写”场景使用：
+    保留“嗯/好/单字/重复词”等真实话语，不做指令过滤。
+    """
     if _CLOUD is not None and _cloud_breaker.allow():
         last_exc = None
         for attempt in range(1, _CLOUD_MAX_RETRIES + 1):
             try:
-                cloud_result = _reject_non_command(_CLOUD(audio_bytes))
+                cloud_result = _CLOUD(audio_bytes)
+                if reject_non_command:
+                    cloud_result = _reject_non_command(cloud_result)
                 if (getattr(cloud_result, "text", "") or "").strip():
                     _cloud_breaker.record_success()
                     return cloud_result
@@ -204,9 +228,71 @@ def recognize_audio(audio_bytes: bytes):
     try:
         result = _PRIMARY(audio_bytes)
     except Exception as e:
+        fb_name = "whisper" if ASR_BACKEND == "funasr" else "vosk"
         if _FALLBACK is not None:
-            logger.warning(f"{ASR_BACKEND} ASR 失败，回退 vosk: {e}")
-            result = _FALLBACK(audio_bytes)
+            logger.warning(f"{ASR_BACKEND} ASR 失败，回退 {fb_name}: {e}")
+            try:
+                result = _FALLBACK(audio_bytes)
+            except Exception as e2:
+                if _FALLBACK2 is None:
+                    raise
+                logger.warning(f"{fb_name} 回退也失败，再回退 vosk: {e2}")
+                result = _FALLBACK2(audio_bytes)
         else:
             raise
-    return _reject_non_command(result)
+    return _reject_non_command(result) if reject_non_command else result
+
+
+def _local_caption_fallback(audio_bytes: bytes):
+    """字幕本地回退链：主后端 → 第二后端 → 兜底后端；不做指令过滤。"""
+    try:
+        return _PRIMARY(audio_bytes)
+    except Exception as e:  # noqa: BLE001
+        if _FALLBACK is None:
+            raise
+        logger.warning(f"字幕本地 {ASR_BACKEND} 失败，回退备用通道: {e}")
+        try:
+            return _FALLBACK(audio_bytes)
+        except Exception as e2:  # noqa: BLE001
+            if _FALLBACK2 is None:
+                raise
+            logger.warning(f"字幕备用通道也失败，回退兜底: {e2}")
+            return _FALLBACK2(audio_bytes)
+
+
+def transcribe_caption(audio_bytes: bytes):
+    """听障实时字幕整句转写：保持原文（不过滤短词/重复词，不做方言词归一）。
+
+    在线千问可用时只试一次：返回空文本代表这段没有可转写人声（如纯音乐），
+    直接返回空，不再回退本地模型（本地模型容易把伴奏幻觉成「嗯嗯嗯/The」）。
+    仅当云端请求抛异常（离线/超时/限流）才回退本地链路。
+    """
+    if _CLOUD is not None and _cloud_breaker.allow():
+        try:
+            res = _CLOUD(audio_bytes)
+            _cloud_breaker.record_success()
+            return res
+        except Exception as e:  # noqa: BLE001
+            _cloud_breaker.record_failure()
+            logger.warning(f"字幕云端整句识别失败，回退本地: {type(e).__name__}: {e}")
+    elif _CLOUD is not None:
+        logger.debug("在线 ASR 熔断中，字幕整句直接走本地")
+    return _local_caption_fallback(audio_bytes)
+
+
+def transcribe_caption_partial(audio_bytes: bytes):
+    """听障实时字幕临时结果：在线千问通道优先（更快更准，只试一次不重试）。
+
+    - 云端成功但返回空文本：直接返回空（纯音乐/无人声），不再回退本地造成幻觉；
+    - 云端抛异常：立即回退本地 SenseVoice（不重试、不等待）。
+    """
+    if _CLOUD is not None and _cloud_breaker.allow():
+        try:
+            res = _CLOUD(audio_bytes)
+            _cloud_breaker.record_success()
+            return res
+        except Exception as e:  # noqa: BLE001
+            _cloud_breaker.record_failure()
+            logger.debug(f"实时字幕云端 partial 失败，回退本地: {type(e).__name__}: {e}")
+    from local_asr import recognize_partial
+    return recognize_partial(audio_bytes)

@@ -308,11 +308,13 @@ def round_once(state):
         roles["func_check_auto"] = {"ts": now(), "status": "OK" if code_c == 0 else "WARN",
                                      "detail": (out_c.strip().splitlines() or [""])[-1][:80]}
 
-    # 每 360 轮（6h）：GitHub 侦察
+    # 每 360 轮（6h）：GitHub 侦察 + 依赖体检
+    # 2026-12-29：没搜到候选就如实标 SKIP（原来会显示「4/4 通过」的假通过）
     if rnd == 7 or rnd % 360 == 0:
-        code, out = run_py(OPTIMIZER_PROBE, ["--scout"], timeout=200)
-        roles["GitHub侦察"] = {"ts": now(), "status": "OK" if code == 0 else "WARN",
-                               "detail": (out.strip().splitlines() or [""])[-1][:80]}
+        code, out = run_py(OPTIMIZER_PROBE, ["--scout"], timeout=420)
+        last = (out.strip().splitlines() or [""])[-1][:120]
+        status = "SKIP" if "跳过" in last else ("OK" if code == 0 else "WARN")
+        roles["GitHub侦察"] = {"ts": now(), "status": status, "detail": last}
 
     # 每 720 轮（12h）：LLM 端到端回归（火车/机票/记忆，记忆测试自动快照恢复）
     if rnd == 8 or rnd % 720 == 0:

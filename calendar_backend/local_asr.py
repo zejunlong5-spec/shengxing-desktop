@@ -183,15 +183,38 @@ def _run_partial_recognizer(model, pcm: bytes, grammar=None) -> dict:
     return json.loads(rec.Result() or "{}")
 
 
+def _sensevoice_partial(audio_bytes: bytes):
+    """录音中部分识别优先走内置 SenseVoice（准确率高、短句 0.6~1.0s）。
+
+    不可用或失败返回 None，由调用方回退 Vosk 小模型；识别到空文本也返回 ""（不触发回退）。
+    """
+    try:
+        import funasr_asr
+        if not funasr_asr._check_available():
+            return None
+        result = funasr_asr.recognize_audio(audio_bytes)
+        return (result.text or "").strip()
+    except Exception as e:
+        logger.debug(f"SenseVoice 部分识别不可用，回退 Vosk: {type(e).__name__}: {e}")
+        return None
+
+
 def recognize_partial(audio_bytes: bytes, with_stop_grammar: bool = False):
     """录音中途的部分识别。
 
+    优先用 SenseVoice 做自由文本实况转写（准确率远高于 Vosk 小模型）；
+    结束短语由前端停在状态机按文本末尾匹配。SenseVoice 不可用时回退 Vosk：
     默认返回普通文本字符串；with_stop_grammar=True 时返回：
       {"text": 普通识别, "stop_text": 专用语法候选, "stop_confidence": 平均置信度}
-
     普通 Vosk 自由识别会把「我说完了」听成「今天妻子说 / 我是晚了」，
-    所以结束短语另走限定语法；它只负责停录，不替代最终 Whisper 识别。
+    所以 Vosk 分支的结束短语另走限定语法；它只负责停录，不替代最终识别。
     """
+    sense_text = _sensevoice_partial(audio_bytes)
+    if sense_text is not None:
+        if with_stop_grammar:
+            return {"text": sense_text, "stop_text": "", "stop_confidence": 0.0}
+        return sense_text
+
     model = _get_partial_model()
     pcm = _to_pcm(audio_bytes)
     pcm = webrtc_clean_pcm(pcm)

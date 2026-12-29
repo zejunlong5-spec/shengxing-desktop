@@ -23,6 +23,26 @@ contextBridge.exposeInMainWorld('electron', {
   /** 关闭阅读器窗口 */
   closeReader: () => ipcRenderer.invoke('read:close'),
 
+  // ── 视觉识别独立窗口（手语识别 / 表情识别，独立窗口不挡主界面）────────
+  /** 打开视觉识别独立窗口并切到指定页签：'sign' 手语 | 'face' 表情 | 'qr' 扫码 → {ok} */
+  openVisionWindow: (tab) => ipcRenderer.invoke('vision:open', ['sign', 'face', 'qr'].includes(tab) ? tab : 'sign'),
+  /** 关闭视觉识别独立窗口（不影响声行主程序）→ {ok} */
+  closeVisionWindow: () => ipcRenderer.invoke('vision:close'),
+  /** 视觉窗口监听：主窗口再次点菜单要求切换页签；返回取消监听函数 */
+  onVisionTab: (cb) => {
+    const handler = (_e, tab) => { try { cb(tab) } catch { /* renderer callback */ } }
+    ipcRenderer.on('vision:switch-tab', handler)
+    return () => { try { ipcRenderer.removeListener('vision:switch-tab', handler) } catch { /* ignore */ } }
+  },
+
+  // ── 听障实时字幕独立窗口（点开始才采集声音，不影响主程序）────────────
+  /** 打开实时字幕独立窗口 → {ok} */
+  openCaptionsWindow: () => ipcRenderer.invoke('captions:open'),
+  /** 关闭实时字幕独立窗口（不影响声行主程序）→ {ok} */
+  closeCaptionsWindow: () => ipcRenderer.invoke('captions:close'),
+  /** 实时字幕窗口置顶开关 → {ok, pinned} */
+  setCaptionsPin: (on) => ipcRenderer.invoke('captions:pin', !!on),
+
   // ── 屏幕读取：截主屏 → 后端视觉模型提取关键信息 ────────────────
   /** 截取当前主屏，返回 {ok, image(base64)} 或 {ok:false,error} */
   screenCapture: () => ipcRenderer.invoke('screen:capture'),

@@ -15,6 +15,7 @@ import sys
 import json
 import sqlite3
 import datetime
+import subprocess
 
 APPDATA = os.path.expandvars(r"%APPDATA%\声行")
 REPORT = os.path.join(APPDATA, "feature_check_report.md")
@@ -68,8 +69,64 @@ def _dev_root():
     return r"D:\timeplay\TimePlay"
 
 
+def _has_ocr():
+    try:
+        import importlib.util as _u
+        return bool(_u.find_spec("rapidocr_onnxruntime"))
+    except Exception:
+        return False
+
+
+def _better_interpreter(dev_root):
+    """找一个带完整产品依赖的解释器（优先 pythonw，避免弹黑窗）。"""
+    cands = [
+        os.environ.get("SHENGXING_CHECK_PYTHON", ""),
+        os.path.join(dev_root, "calendar_backend", ".venv", "Scripts", "pythonw.exe"),
+        r"D:\timeplay\ShengXing\resources\calendar_backend\python-runtime\pythonw.exe",
+    ]
+    for c in cands:
+        if c and os.path.isfile(c):
+            return c
+    return None
+
+
+def _reexec_if_deps_missing(dev_root):
+    """巡检必须用「产品自己的解释器」跑，否则报的是巡检环境的毛病。
+
+    2026-12-29 实测：守护用系统 Python 3.14 拉起本脚本，它没有 rapidocr_onnxruntime，
+    于是「屏幕找字」被判成故障——那是巡检环境缺依赖，不是产品 bug（部署版日志里
+    RapidOCR 加载成功）。缺依赖时静默换解释器重跑一次（不弹窗）；找不到就如实标注。
+    """
+    if _has_ocr() or os.environ.get("SHENGXING_CHECK_REEXEC") == "1":
+        return
+    py = _better_interpreter(dev_root)
+    if not py:
+        return
+    env = os.environ.copy()
+    env["SHENGXING_CHECK_REEXEC"] = "1"
+    env["PYTHONIOENCODING"] = "utf-8"
+    env["PYTHONUTF8"] = "1"
+    try:
+        r = subprocess.run([py, os.path.abspath(__file__)] + sys.argv[1:],
+                           capture_output=True, text=True, encoding="utf-8",
+                           errors="replace", timeout=180, env=env,
+                           creationflags=0x08000000 if os.name == "nt" else 0)
+        out = ((r.stdout or "") + (r.stderr or "")).strip()
+        try:
+            print(out[-1500:])
+        except Exception:
+            pass
+        sys.exit(r.returncode)
+    except SystemExit:
+        raise
+    except Exception as e:
+        print("换解释器重跑失败:", e)
+
+
 def main():
     dev_root = _dev_root()
+    _reexec_if_deps_missing(dev_root)
+    ENV_HAS_OCR = _has_ocr()
 
     # 加载用户 .env：没有 AMAP_KEY 时 geocode 会回落到 OSM（nominatim），
     # 地理编码/附近搜索必然失败——那是验证脚本自身缺陷，不是产品 bug，会误派单给后端。
@@ -203,9 +260,13 @@ def main():
     # 屏幕找字：屏幕内容不可控，"找不到"是正常结果，只验证不崩、给出可懂的话
     try:
         import tools as _at
-        d = json.loads(_at._find_on_screen({"keyword": "文件"}))
-        detail = ("找到：" + (d.get("msg") or "")[:60]) if d.get("ok") else ("未找到（正常）：" + (d.get("msg") or "")[:45])
-        check("新能力", "屏幕找字（不崩即可）", True, detail)
+        if not ENV_HAS_OCR:
+            check("新能力", "屏幕找字（不崩即可）", True,
+                  "巡检环境缺 OCR 依赖（不算产品故障）：本解释器没有 rapidocr_onnxruntime")
+        else:
+            d = json.loads(_at._find_on_screen({"keyword": "文件"}))
+            detail = ("找到：" + (d.get("msg") or "")[:60]) if d.get("ok") else ("未找到（正常）：" + (d.get("msg") or "")[:45])
+            check("新能力", "屏幕找字（不崩即可）", True, detail)
     except Exception as e:
         check("新能力", "屏幕找字", False, str(e))
 
@@ -253,14 +314,36 @@ def main():
     except Exception as e:
         check("新能力", "念本地文件", False, str(e))
 
-    # 找文件：用一个必然存在的名字，验证 6 秒内能返回（找到或没找到都算正常）
+    # 找文件：仓库根里必然有 README.md，必须真的找到
+    # （2026-12-29 修正：原来传 root=docs，而 README 在仓库根 → 必然「没找到」的假警报）
     try:
         import tools as _at
-        d = json.loads(_at._find_file({"name": "README", "root": os.path.join(dev_root, "docs")}))
-        check("新能力", "找电脑里的文件（不崩即可）", True,
-              (d.get("msg") or "")[:70])
+        if os.path.isfile(os.path.join(dev_root, "README.md")):
+            d = json.loads(_at._find_file({"name": "README", "root": dev_root}))
+            check("新能力", "找电脑里的文件（仓库根找 README）", bool(d.get("ok")),
+                  (d.get("msg") or "")[:70])
+        else:
+            check("新能力", "找电脑里的文件（仓库根找 README）", True, "README 不存在，跳过")
     except Exception as e:
         check("新能力", "找电脑里的文件", False, str(e))
+
+    # 找文件·默认搜索根：必须解析出真实存在的目录，且注册表里的真实桌面必须在里面
+    # （2026-12-29 修复前：写死 ~/Desktop，桌面被重定向到 E:\my_desktop 的机器上直接失效）
+    try:
+        import search_roots as _sr
+        roots = _sr.default_roots()
+        shell = _sr._read_shell_folders()
+        ok_roots = bool(roots)
+        detail = f"{len(roots)} 个目录：" + "；".join(roots[:3])
+        desk = shell.get("desktop")
+        if desk and os.path.isdir(desk):
+            want = os.path.normcase(os.path.realpath(desk))
+            ok_roots = ok_roots and any(
+                os.path.normcase(os.path.realpath(p)) == want for p in roots)
+            detail += f"｜真实桌面={desk}"
+        check("新能力", "找文件·默认搜索根解析", ok_roots, detail)
+    except Exception as e:
+        check("新能力", "找文件·默认搜索根解析", False, str(e))
 
     # ── 记忆（只读检查 user_memory 表）──────────────────────────────
     db_path = os.path.join(APPDATA, "calendar.db")

@@ -102,8 +102,7 @@
         </div>
 
         <div class="sp-result">
-          <div class="sp-result-title">当前检测</div>
-          <template v-if="lastHands.length">
+          <div class="sp-result-title">当前检测</div>          <template v-if="lastHands.length">
             <div v-for="(h, i) in lastHands" :key="i" class="sp-hand-card">
               <div class="sp-hand-header">
                 <span class="sp-hand-label">{{ h.handedness }} 手</span>
@@ -125,6 +124,28 @@
           </template>
           <div v-else class="sp-empty">
             {{ isStreaming ? '未检测到手' : '等待开启摄像头…' }}
+          </div>
+        </div>
+
+        <!-- 连续手语：后端 30 帧序列模型（31 类），做一段手势后停顿半秒即出结果 -->
+        <div class="sp-result sp-seq">
+          <div class="sp-result-title">
+            手语句子
+            <span class="sp-seq-count">已完成 {{ seqCompleted }} 段</span>
+          </div>
+          <div v-if="signSentence" class="sp-seq-sentence" aria-live="polite">{{ signSentence }}</div>
+          <div v-else class="sp-empty">
+            {{ isStreaming ? '比一段手势后停半秒，我把它拼成句子' : '等待开启摄像头…' }}
+          </div>
+          <div v-if="seqActive && liveSign" class="sp-seq-live" aria-live="polite">当前手势：{{ liveSign }}</div>
+          <div v-if="lastSigns.length" class="sp-seq-tags">
+            <span v-for="(s, i) in lastSigns" :key="i" class="sp-seq-tag">
+              {{ s.zh || s.gesture || '?' }}<em v-if="s.confidence"> {{ Math.round(s.confidence * 100) }}%</em>
+            </span>
+          </div>
+          <div class="sp-seq-actions">
+            <el-button size="small" text :disabled="!isStreaming" @click="clearSequence">清空句子</el-button>
+            <span class="sp-seq-hint">静态手势直接成词（👍好的 / ✌️耶 / 🤟我爱你…）· 动态演示词 5 类：你好 / 再见 / 谢谢 / 早上好 / 休息 · 结果自动朗读</span>
           </div>
         </div>
 
@@ -164,7 +185,8 @@
 <script setup>
 import { ref, reactive, computed, onMounted, onBeforeUnmount } from 'vue'
 import { ElMessage } from 'element-plus'
-import { getSignStatus, detectSignFrame } from '@/api'
+import { getSignStatus, detectSignFrame, getSignSequence, resetSignSequence } from '@/api'
+import { useSpeech } from '@/composables/useSpeech'
 
 // ── 常量 ──────────────────────────────────────────────────────
 
@@ -202,6 +224,50 @@ const mirror      = ref(true)
 
 const lastHands    = ref([])    // [{handedness, landmarks}]
 const lastGestures = ref([])    // [{label, zh, finger_extended}]
+
+// ── 连续手语（30 帧序列模型 / 31 类）──────────────────────────
+const signSentence  = ref('')   // 已拼接的中文句子
+const lastSigns     = ref([])   // 最近识别出的手语词
+const seqCompleted  = ref(0)    // 累计完成段数
+const liveSign      = ref('')   // 手还在画面里时的即时手势（后端多数表决）
+const seqActive     = ref(false)
+const { speak } = useSpeech()
+let seqTimer = null
+
+async function pollSignSequence() {
+  if (!isStreaming.value) return
+  try {
+    const resp = await getSignSequence()
+    const data = resp?.data || {}
+    if (data.sentence) signSentence.value = data.sentence
+    if (typeof data.total_completed === 'number') seqCompleted.value = data.total_completed
+    seqActive.value = !!data.active
+    liveSign.value = data.active ? (data.current_sign || '') : ''
+    const news = (data.new_signs || []).filter(s => s && s.gesture && s.gesture !== 'unknown')
+    if (news.length) {
+      lastSigns.value = news.slice(-6)
+      // 聋哑人打出的是手语，这里是"手语 → 语音"，把词念出来
+      const words = news.map(s => s.zh || s.gesture).filter(Boolean)
+      if (words.length) { try { speak(words.join('，')) } catch { /* TTS 失败不影响识别 */ } }
+    }
+  } catch { /* 单次轮询失败静默 */ }
+}
+
+function startSequencePolling() {
+  stopSequencePolling()
+  seqTimer = setInterval(pollSignSequence, 900)
+}
+function stopSequencePolling() {
+  if (seqTimer) { clearInterval(seqTimer); seqTimer = null }
+}
+async function clearSequence() {
+  try { await resetSignSequence() } catch { /* 忽略 */ }
+  signSentence.value = ''
+  lastSigns.value = []
+  seqCompleted.value = 0
+  liveSign.value = ''
+  seqActive.value = false
+}
 const fps          = ref(0)
 
 // 桌宠联动状态
@@ -211,6 +277,19 @@ let lastHandSeenAt    = 0       // 最近一次检测到手的时间戳
 let petToken          = 0        // 气泡 token（每次新气泡 +1）
 const PET_HOLD_MS     = 2500    // 连续 2.5s 没检测到手 → 让桌宠回 idle
 const PET_IPC_THROTTLE_MS = 1500 // 手势反馈节流
+// 手势语音播报：小伴不只弹气泡，还要同步说话（旧版只弹气泡不出声）
+let lastSpokenGesture = ''
+let lastSpokenGestureAt = 0
+const GESTURE_SPEAK_COOLDOWN_MS = 5000 // 同一个手势 5s 内不重复念
+const GESTURE_SPEAK_MIN_GAP_MS = 1200  // 两次播报最小间隔，防叠音
+function shouldSpeakGesture(zh, now) {
+  if (!zh) return false
+  if (zh === lastSpokenGesture && now - lastSpokenGestureAt < GESTURE_SPEAK_COOLDOWN_MS) return false
+  if (now - lastSpokenGestureAt < GESTURE_SPEAK_MIN_GAP_MS) return false
+  lastSpokenGesture = zh
+  lastSpokenGestureAt = now
+  return true
+}
 
 // 节流
 const targetFPS  = 5
@@ -331,6 +410,9 @@ async function startCamera() {
       stopFlag = false
       nextSendAt = 0
       requestAnimationFrame(tick)
+      // 新会话：清掉上一段的序列缓冲，再开始轮询"已完成手语"结果
+      clearSequence()
+      startSequencePolling()
       console.log(`[sign-diag] 摄像头开启成功（${track?.label || '?'}），detect 循环启动`)
 
       // 保存 FriendlyName（稳定）到 localStorage，而非 deviceId（易变）
@@ -506,6 +588,7 @@ async function scanDevices() {
 
 function stopCamera() {
   stopFlag = true
+  stopSequencePolling()
   if (rafId) cancelAnimationFrame(rafId)
   rafId = null
   if (stream) {
@@ -631,16 +714,26 @@ function notifyPet(data) {
       petToken++
       // 桌宠进 gesture 状态（Three.js 形象会自动摆姿势）
       window.electron.petSetState?.('gesture')
-      // 气泡反馈（token 每次 +1，防止被迟到的旧气泡 hide 掉）
+      // 气泡 + 语音同步反馈（token 每次 +1，防止被迟到的旧气泡 hide 掉）
       const zh = gesture.zh
-      window.electron.petShowBubble?.(`我看到你比了 ${zh}`, String(petToken))
+      const line = `我看到你比了 ${zh}`
+      if (shouldSpeakGesture(zh, now)) {
+        // speak() 播报时会把同一句同步显示到桌宠气泡、播完自动收起；
+        // kind=context：这是环境播报，小伴正在回答用户时先让位、不抢话
+        try {
+          speak(line, undefined, undefined, { kind: 'context', preferLocal: true })
+        } catch {
+          window.electron.petShowBubble?.(line, `sign-${petToken}`)
+        }
+      }
+      // 冷却/去重期内不再手动弹气泡，避免覆盖 speak() 自带气泡的 token（详见 FacePanel 注释）
 
       // 🆕 触发小伴对话：agent_prompt 是后端给的建议对话
       const prompt = gesture.agent_prompt
       if (prompt && now - (window._signLastAgentPromptAt || 0) > 8000) {
         // 节流 8s：同一种手势不要反复触发对话
         window._signLastAgentPromptAt = now
-        window.electron.petShowBubble?.(prompt, String(petToken + 1))
+        window.electron.petShowBubble?.(prompt, `sign-${petToken + 1}`)
         // 触发 AgentChat（如果有全局事件总线/方法的话）
         if (typeof window.electron?.signAgentPrompt === 'function') {
           window.electron.signAgentPrompt(prompt)
@@ -654,7 +747,7 @@ function notifyPet(data) {
     if (lastHandSeenAt && now - lastHandSeenAt > PET_HOLD_MS && now - petIdleSentAt > PET_HOLD_MS) {
       petIdleSentAt = now
       // 隐藏气泡（传当前 token，防止旧 hide 误杀新气泡）
-      window.electron.petHideBubble?.(String(petToken))
+      window.electron.petHideBubble?.(`sign-${petToken}`)
       window.electron.petSetState?.('idle')
       lastHandSeenAt = 0  // 重置，避免重复发
     }
@@ -837,6 +930,27 @@ function handColor(label) {
 .sp-finger.on { background: #48bb78; color: #fff; }
 .sp-fingers.empty { color: #a0aec0; font-size: 12px; }
 .sp-empty { color: #a0aec0; font-size: 13px; text-align: center; padding: 12px 0; }
+
+/* ── 连续手语 / 手语句子 ───────────────────────────────────── */
+.sp-seq { border-top: 1px dashed #e2e8f0; }
+.sp-seq-count { float: right; font-size: 11px; color: #a0aec0; font-weight: 400; }
+.sp-seq-sentence {
+  font-size: 15px; font-weight: 600; color: #1a365d;
+  background: #f0f7ff; border-radius: 8px; padding: 8px 10px;
+  line-height: 1.5; word-break: break-all;
+}
+.sp-seq-live {
+  margin-top: 6px; font-size: 13px; color: #2b6cb0;
+  background: #ebf8ff; border-radius: 6px; padding: 4px 8px;
+}
+.sp-seq-tags { display: flex; flex-wrap: wrap; gap: 6px; margin: 8px 0 4px; }
+.sp-seq-tag {
+  font-size: 12px; color: #2d5f4f; background: #e8f6ef;
+  border-radius: 999px; padding: 2px 8px;
+}
+.sp-seq-tag em { font-style: normal; color: #8aa; }
+.sp-seq-actions { display: flex; align-items: center; justify-content: space-between; }
+.sp-seq-hint { font-size: 11px; color: #b0b8c4; }
 
 .sp-spec {
   background: #fff; border-radius: 8px;

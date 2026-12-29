@@ -52,8 +52,10 @@
           <template #dropdown>
             <el-dropdown-menu>
               <el-dropdown-item @click="workflowOpen = true"><el-icon><VideoPlay /></el-icon>工作流录制</el-dropdown-item>
-              <el-dropdown-item @click="signOpen = true"><el-icon><MagicStick /></el-icon>手语识别</el-dropdown-item>
-              <el-dropdown-item @click="faceOpen = true"><el-icon><Brush /></el-icon>表情识别</el-dropdown-item>
+              <el-dropdown-item @click="openVision('sign')"><el-icon><MagicStick /></el-icon>手语识别</el-dropdown-item>
+              <el-dropdown-item @click="openVision('face')"><el-icon><Brush /></el-icon>表情识别</el-dropdown-item>
+              <el-dropdown-item @click="openVision('qr')"><el-icon><Camera /></el-icon>识物（扫码/认东西）</el-dropdown-item>
+              <el-dropdown-item @click="openCaptions"><el-icon><Headset /></el-icon>实时字幕（听障辅助）</el-dropdown-item>
               <el-dropdown-item @click="memoryOpen = true"><el-icon><CollectionTag /></el-icon>记忆向量</el-dropdown-item>
               <el-dropdown-item divided @click="settingsOpen = true"><el-icon><Setting /></el-icon>显示与设置</el-dropdown-item>
             </el-dropdown-menu>
@@ -178,7 +180,7 @@
     <SettingsPanel v-model="settingsOpen" />
     <WorkflowPanel v-model="workflowOpen" />   <!-- Phase 4: 工作流面板 -->
 
-    <!-- Phase 6: 手语识别面板（悬浮窗：无遮罩、可拖动） -->
+    <!-- Phase 6: 手语识别面板（浏览器/开发环境回退；桌面端由 openVision 打开独立窗口） -->
     <el-dialog
       v-model="signOpen"
       title="🤟 手语识别 · MediaPipe Hands"
@@ -194,7 +196,7 @@
       <SignPanel @close="signOpen = false" />
     </el-dialog>
 
-    <!-- Phase 7: 表情识别面板（悬浮窗） -->
+    <!-- Phase 7: 表情识别面板（浏览器/开发环境回退；桌面端由 openVision 打开独立窗口） -->
     <el-dialog
       v-model="faceOpen"
       title="😊 表情识别 · MediaPipe Face Landmarker"
@@ -238,14 +240,15 @@ import { computed, onMounted, onBeforeUnmount, ref, watch } from 'vue'
 import dayjs from 'dayjs'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import {
-  Calendar, ChatDotRound, Setting, VideoPlay, MagicStick, Brush, CollectionTag, ArrowDown,
-  Grid, Reading, Back
+  Calendar, ChatDotRound, Setting, VideoPlay, MagicStick, Brush, Camera, CollectionTag, ArrowDown,
+  Grid, Reading, Back, Headset
 } from '@element-plus/icons-vue'
 import { useCalendarStore } from '@/stores/calendar'
 import { useConversationsStore } from '@/stores/conversations'
 import { useSettingsStore } from '@/stores/settings'
 import { onEventsChanged } from '@/utils/eventChanges'
 import { parseModeCommand, MODE_VOICE_REPLY } from '@/utils/modeVoiceCommand'
+import { openVisionWindow } from '@/utils/visionWindow'
 import { skipNextContextForMode, consumeContextSkipForMode } from '@/utils/modeAnnouncement'
 import { catLabel } from '@/config/categories'
 import { useReminder } from '@/composables/useReminder'
@@ -291,8 +294,30 @@ watch(() => [backend.checked?.value ?? true, backend.online.value], ([checked, o
   }
 })
 const workflowOpen = ref(false)   // Phase 4: 工作流面板
-const signOpen = ref(false)       // Phase 6: 手语识别面板
-const faceOpen = ref(false)       // Phase 7: 表情识别面板
+const signOpen = ref(false)       // Phase 6: 手语识别弹窗（仅浏览器/开发环境回退；桌面端走独立窗口）
+const faceOpen = ref(false)       // Phase 7: 表情识别弹窗（仅浏览器/开发环境回退；桌面端走独立窗口）
+// 视觉识别（手语 / 表情）：桌面端打开独立窗口，不和主界面抢地方，关掉它主程序照常用；
+// 没有 Electron 桥接（浏览器/开发调试）时才退回主窗口内悬浮弹窗。
+function openVision(tab) {
+  openVisionWindow(tab, (t) => {
+    if (t === 'face') faceOpen.value = true
+    else if (t === 'sign') signOpen.value = true
+    else ElMessage.info('识物 / 扫码读出在电脑桌面版声行里使用（打开独立窗口）')
+  })
+}
+// 听障实时字幕：独立大字窗口；点窗口内「开始字幕」才采集电脑声音/麦克风，不自动开启
+function openCaptions() {
+  const bridge = window.electron?.openCaptionsWindow
+  if (typeof bridge === 'function') {
+    try {
+      Promise.resolve(bridge()).then((r) => {
+        if (r && r.ok === false) ElMessage.error('打开实时字幕窗口失败：' + (r.error || '未知错误'))
+      }).catch(() => ElMessage.error('打开实时字幕窗口失败'))
+      return
+    } catch { /* 桥接异常 → 提示桌面版 */ }
+  }
+  ElMessage.info('实时字幕在电脑桌面版声行里使用（打开独立窗口）')
+}
 const memoryOpen = ref(false)  // Phase 7: 记忆面板
 const ttsVoice = ref(localStorage.getItem('tts_voice') || 'zh-CN-XiaoxiaoNeural')
 const ttsRate = ref(localStorage.getItem('tts_rate') || '+0%')

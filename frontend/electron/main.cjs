@@ -33,6 +33,16 @@ try {
   crashLog.on('error', () => { try { crashLog.destroy() } catch (_) {} crashLog = null })
 } catch (e) {}
 function diag(s) { try { if (crashLog) crashLog.write(`[${new Date().toISOString()}] ${s}\n`) } catch (e) {} }
+// 桌宠拖动诊断节流：实测拖 2 秒能往 crash.log 写 400+ 行（clamp / pet:move / mouse-through
+// 每帧都记），真正的崩溃线索被淹掉（巡警按行数窗口读日志时尤其致命）。
+// 同一类最多每 500ms 记一条；异常（DWM 钳位）放宽到 2s，但仍然每次异常都留痕。
+const _diagLast = new Map()
+function diagThrottled(key, s, minIntervalMs = 500) {
+  const now = Date.now()
+  if (now - (_diagLast.get(key) || 0) < minIntervalMs) return
+  _diagLast.set(key, now)
+  diag(s)
+}
 diag('==== main 启动 ====')
 diag('argv: ' + JSON.stringify(process.argv.slice(1)))
 diag('cwd: ' + process.cwd() + ' pid=' + process.pid + ' ppid=' + process.ppid + ' arch=' + process.arch + ' platform=' + process.platform)
@@ -375,6 +385,10 @@ function broadcastAll(channel, payload) {
 // ── 网页阅读器：用户说「读一下XX网页」时，在应用内打开页面、提取正文、读给盲人听 ──
 let readerWindow = null    // 阅读器窗口（可见，显示网页）
 let readerState = null     // { url, title, segments: string[], index } 当前朗读进度
+
+// ── 视觉识别独立窗口：手语识别 / 表情识别（独立 BrowserWindow，不挡主界面）──
+let visionWindow = null    // { tab: 'sign' | 'face' } 由 vision.html + VisionApp.vue 渲染
+let captionsWindow = null  // 听障实时字幕独立窗口（captions.html + CaptionsApp.vue）
 
 // ── ffmpeg 目录（pydub 依赖）────────────────────────────────────────
 function getFfmpegDir() {
@@ -773,7 +787,26 @@ function killBackend() {
 // → 3s 无手回待命。必须用隐藏 BrowserWindow 而不是主窗口后台 tab：
 // 主窗口最小化后 rAF 会被 Electron 节流停帧，这里 backgroundThrottling:false 保活。
 let gestureWatchWin = null
-let gestureWatchEnabled = true   // 启动即常驻；托盘可关
+// 2026-12-29：默认关闭。此前默认 true，每次启动声行都会建隐藏窗口开摄像头，
+// 插着手机当 USB 摄像头时手机端会一直亮起（用户明确反馈很烦）。改为用户自己在托盘开启，
+// 且开关状态记到文件，下次启动沿用（没设置过就是关）。
+let gestureWatchEnabled = false
+const gesturePrefFile = () => {
+  try { return path.join(app.getPath('userData'), 'gesture_watch.json') } catch { return null }
+}
+function loadGesturePref() {
+  try {
+    const p = gesturePrefFile()
+    if (!p || !fs.existsSync(p)) return false      // 从未设置 → 关
+    return !!JSON.parse(fs.readFileSync(p, 'utf8')).enabled
+  } catch { return false }
+}
+function saveGesturePref(enabled) {
+  try {
+    const p = gesturePrefFile()
+    if (p) fs.writeFileSync(p, JSON.stringify({ enabled: !!enabled }), 'utf8')
+  } catch {}
+}
 const gestureLastFire = {}       // label → ts（主进程侧二次冷却，防页面重复上报）
 const GESTURE_ACTION_MAP = {
   fist: 'media_play_pause',     // 👊 播放/暂停
@@ -814,6 +847,7 @@ function destroyGestureWatcher() {
 }
 function setGestureWatch(enabled) {
   gestureWatchEnabled = !!enabled
+  saveGesturePref(gestureWatchEnabled)
   diag('手势监听开关: ' + (gestureWatchEnabled ? '开' : '关'))
   if (gestureWatchEnabled) {
     // 等后端就绪再开（后端挂了页面自己会轮询重探，这里只是避免无谓的摄像头空开）
@@ -915,6 +949,8 @@ function togglePet() {
 function quitApp() {
   isQuitting = true
   diag('quitApp: 退出应用，关闭主窗口与桌宠')
+  try { if (visionWindow && !visionWindow.isDestroyed()) visionWindow.close() } catch (e) {}
+  try { if (captionsWindow && !captionsWindow.isDestroyed()) captionsWindow.close() } catch (e) {}
   try { if (petWindow && !petWindow.isDestroyed()) petWindow.close() } catch (e) {}
   try { if (mainWindow && !mainWindow.isDestroyed()) mainWindow.close() } catch (e) {}
   // 注：用户显式退出时 killBackend() 是合理的（clean shutdown），
@@ -1163,7 +1199,7 @@ function applyPetClickThrough() {
   lastPetIgnore = passthrough
   try {
     petWindow.setIgnoreMouseEvents(passthrough, { forward: true })
-    diag(`pet mouse-through=${passthrough} dragging=${petDragging} menu=${petMenuOpen} over=${petMouseOver}`)
+    diagThrottled('pet-through', `pet mouse-through=${passthrough} dragging=${petDragging} menu=${petMenuOpen} over=${petMouseOver}`)
   } catch (e) { diag('pet setIgnoreMouseEvents err ' + e) }
 }
 function updatePetHitTest() {
@@ -1603,6 +1639,147 @@ ipcMain.handle('read:close', () => {
   return true
 })
 
+// ── 视觉识别独立窗口（手语识别 / 表情识别）────────────────────────────
+// 独立 BrowserWindow 加载 vision.html：打开后用户仍可正常使用声行主界面，
+// 关掉它只销毁识别窗口、不退出主程序。必须用默认 session（不传自定义 session），
+// 这样才会走 app.whenReady 里对默认 session 放的 media 摄像头/麦克风授权。
+function openVisionWindow(tab) {
+  const wanted = (tab === 'face' || tab === 'qr') ? tab : 'sign'
+  if (visionWindow && !visionWindow.isDestroyed()) {
+    if (visionWindow.isMinimized()) visionWindow.restore()
+    visionWindow.show()
+    visionWindow.focus()
+    try { visionWindow.webContents.send('vision:switch-tab', wanted) } catch (e) {}
+    return visionWindow
+  }
+  visionWindow = new BrowserWindow({
+    width: 1040,
+    height: 760,
+    minWidth: 820,
+    minHeight: 580,
+    title: '声行 · 视觉识别（手语 / 表情 / 识物）',
+    icon: path.join(__dirname, 'app-icon.ico'),
+    backgroundColor: '#f5f7fa',
+    autoHideMenuBar: true,
+    webPreferences: {
+      contextIsolation: true,
+      nodeIntegration: false,
+      sandbox: true,
+      preload: path.join(__dirname, 'preload.cjs'),
+      // 用户切回主窗口用声行时，视觉窗口默认会被 Chromium 降频；关掉它保证摄像头预览/识别节奏不掉
+      backgroundThrottling: false,
+    },
+  })
+  visionWindow.on('closed', () => {
+    speechArbiter.releaseOwner('vision')
+    visionWindow = null
+  })
+  // 页面加载完成后再把页签推过去：loadFile 时若立刻 send，渲染进程可能还没挂上监听
+  visionWindow.webContents.once('did-finish-load', () => {
+    if (visionWindow && !visionWindow.isDestroyed()) {
+      try { visionWindow.webContents.send('vision:switch-tab', wanted) } catch (e) {}
+    }
+  })
+  // 独立窗口不跟随页面内链接导航：外链交给系统浏览器，避免识别窗口被网页顶替
+  visionWindow.webContents.setWindowOpenHandler(({ url }) => {
+    if (typeof url === 'string' && /^https?:\/\//i.test(url)) { try { shell.openExternal(url) } catch (e) {} }
+    return { action: 'deny' }
+  })
+  const devUrl = process.env.ELECTRON_RENDERER_URL
+  if (devUrl) {
+    visionWindow.loadURL(devUrl.replace(/\/+$/, '') + '/vision.html?tab=' + wanted)
+  } else {
+    visionWindow.loadFile(path.join(__dirname, '..', 'dist', 'vision.html'), { query: { tab: wanted } })
+  }
+  return visionWindow
+}
+
+ipcMain.handle('vision:open', (_evt, tab) => {
+  try {
+    openVisionWindow(tab)
+    return { ok: true }
+  } catch (e) {
+    diag('vision:open err: ' + e)
+    return { ok: false, error: String(e) }
+  }
+})
+
+ipcMain.handle('vision:close', () => {
+  try { if (visionWindow && !visionWindow.isDestroyed()) visionWindow.close() } catch (e) {}
+  visionWindow = null
+  return { ok: true }
+})
+
+// ── 听障实时字幕独立窗口 ──────────────────────────────────────────
+// 点「开始字幕」前不采集任何声音；抓电脑声音时走 app.whenReady 里注册的
+// setDisplayMediaRequestHandler（Windows 回环音频），抓麦克风走默认 session 放行的 media。
+function openCaptionsWindow() {
+  if (captionsWindow && !captionsWindow.isDestroyed()) {
+    if (captionsWindow.isMinimized()) captionsWindow.restore()
+    captionsWindow.show()
+    captionsWindow.focus()
+    return captionsWindow
+  }
+  captionsWindow = new BrowserWindow({
+    width: 980,
+    height: 720,
+    minWidth: 720,
+    minHeight: 520,
+    title: '声行 · 实时字幕（听障辅助）',
+    icon: path.join(__dirname, 'app-icon.ico'),
+    backgroundColor: '#0b1220',
+    autoHideMenuBar: true,
+    webPreferences: {
+      contextIsolation: true,
+      nodeIntegration: false,
+      sandbox: true,
+      preload: path.join(__dirname, 'preload.cjs'),
+      // 用户点「开始字幕」后采集声音的 AudioContext 必须能立即运行（不能被自动播放策略挂起）
+      autoplayPolicy: 'no-user-gesture-required',
+      // 用户切回别的主窗口时字幕窗口仍需持续采集声音
+      backgroundThrottling: false,
+    },
+  })
+  captionsWindow.on('closed', () => { captionsWindow = null })
+  captionsWindow.webContents.setWindowOpenHandler(({ url }) => {
+    if (typeof url === 'string' && /^https?:\/\//i.test(url)) { try { shell.openExternal(url) } catch (e) {} }
+    return { action: 'deny' }
+  })
+  const devUrl = process.env.ELECTRON_RENDERER_URL
+  if (devUrl) {
+    captionsWindow.loadURL(devUrl.replace(/\/+$/, '') + '/captions.html')
+  } else {
+    captionsWindow.loadFile(path.join(__dirname, '..', 'dist', 'captions.html'))
+  }
+  return captionsWindow
+}
+
+ipcMain.handle('captions:open', () => {
+  try {
+    openCaptionsWindow()
+    return { ok: true }
+  } catch (e) {
+    diag('captions:open err: ' + e)
+    return { ok: false, error: String(e) }
+  }
+})
+
+ipcMain.handle('captions:close', () => {
+  try { if (captionsWindow && !captionsWindow.isDestroyed()) captionsWindow.close() } catch (e) {}
+  captionsWindow = null
+  return { ok: true }
+})
+
+ipcMain.handle('captions:pin', (_evt, on) => {
+  try {
+    if (captionsWindow && !captionsWindow.isDestroyed()) {
+      captionsWindow.setAlwaysOnTop(!!on)
+      return { ok: true, pinned: captionsWindow.isAlwaysOnTop() }
+    }
+  } catch (e) { diag('captions:pin err: ' + e) }
+  return { ok: false, pinned: false }
+})
+
 // 当前实际注册成功的全局快捷键（可能因占用回退）；作品介绍页据此显示，避免文档写死误导
 ipcMain.handle('app:get-hotkey', () => ({ ok: true, hotkey: registeredHotkey || '' }))
 
@@ -1749,7 +1926,7 @@ function clampPetToScreen(x, y, h = petCurH) {
     const RIGHT_OFFSET = Math.round((PET_W - 150) / 2) + pad.padRight  // 45 + state.padRight
     const minX = wa.x - LEFT_OFFSET
     const maxX = wa.x + wa.width - w + RIGHT_OFFSET
-    diag(`clamp[${petCurrentState}] bounds: minX=${minX} maxX=${maxX} pad=(${pad.padLeft},${pad.padRight})`)
+    diagThrottled('clamp-bounds', `clamp[${petCurrentState}] bounds: minX=${minX} maxX=${maxX} pad=(${pad.padLeft},${pad.padRight})`)
     const avatarOffsetFromWindowTop = h - 150   // avatar 贴窗口底部 → 相对窗口顶偏移
     let minY = wa.y - avatarOffsetFromWindowTop   // avatar 能到 screenY=0
     if (petBubbleActive) minY += BUBBLE_AVATAR_GAP   // 有气泡时 avatar 上方留空间
@@ -1757,7 +1934,7 @@ function clampPetToScreen(x, y, h = petCurH) {
     const ox = x, oy = y
     x = Math.max(minX, Math.min(maxX, x))
     y = Math.max(minY, Math.min(maxY, y))
-    diag(`clamp in=(${Math.round(ox)},${Math.round(oy)}) ${w}x${h} bubble=${petBubbleActive} wa.w=${wa.width} wa.h=${wa.height} sf=${display.scaleFactor} → out=(${Math.round(x)},${Math.round(y)})`)
+    diagThrottled('clamp-inout', `clamp in=(${Math.round(ox)},${Math.round(oy)}) ${w}x${h} bubble=${petBubbleActive} wa.w=${wa.width} wa.h=${wa.height} sf=${display.scaleFactor} → out=(${Math.round(x)},${Math.round(y)})`)
   } catch (e) { diag('clampPetToScreen err: ' + e) }
   return [Math.round(x), Math.round(y)]
 }
@@ -1779,9 +1956,9 @@ ipcMain.on('pet:move', (_evt, dx, dy) => {
     try {
       const [rx, ry] = petWindow.getPosition()
       if (rx !== nx || ry !== ny) {
-        diag(`⚠️ pet:move DWM 钳位！请求 (${nx},${ny}) 实际 (${rx},${ry})`)
+        diagThrottled('pet-dwm', `⚠️ pet:move DWM 钳位！请求 (${nx},${ny}) 实际 (${rx},${ry})`, 2000)
       } else {
-        diag(`pet:move dx=${dx} dy=${dy} cur=(${x},${y}) → set(${nx},${ny}) ✓`)
+        diagThrottled('pet-move', `pet:move dx=${dx} dy=${dy} cur=(${x},${y}) → set(${nx},${ny}) ✓`)
       }
     } catch {}
   }
@@ -1942,6 +2119,8 @@ ipcMain.on('pet:wake-state', (_evt, state) => {
 function speechOwnerForEvent(evt) {
   if (mainWindow && !mainWindow.isDestroyed() && evt.sender === mainWindow.webContents) return 'main'
   if (petWindow && !petWindow.isDestroyed() && evt.sender === petWindow.webContents) return 'pet'
+  // 视觉识别独立窗口（识物 / 表情 / 手势）也要能认领 TTS 播报，否则 speak() 被拒后静默无声音
+  if (visionWindow && !visionWindow.isDestroyed() && evt.sender === visionWindow.webContents) return 'vision'
   return null
 }
 ipcMain.handle('speech:claim', (evt, requestId, kind) => {
@@ -1953,6 +2132,9 @@ ipcMain.handle('speech:claim', (evt, requestId, kind) => {
     mainWindow.webContents.send('speech:preempt-main', previousRequestId)
   } else if (result.preemptOwner === 'pet' && petWindow && !petWindow.isDestroyed()) {
     petWindow.webContents.send('speech:preempt-pet', previousRequestId)
+  } else if (result.preemptOwner === 'vision' && visionWindow && !visionWindow.isDestroyed()) {
+    // 视觉窗口的 useSpeech 复用了 preload 的 onMainSpeechPreempt（同一频道，各自独立实例）
+    visionWindow.webContents.send('speech:preempt-main', previousRequestId)
   }
   return result
 })
@@ -2129,7 +2311,8 @@ if (!_gotLock) {
         permission === 'geolocation' ||
         permission === 'media' ||
         permission === 'microphone' ||
-        permission === 'camera'
+        permission === 'camera' ||
+        permission === 'display-capture'
       )
     })
     // 关键缺口：只 setPermissionRequestHandler 不够！
@@ -2140,9 +2323,26 @@ if (!_gotLock) {
         permission === 'geolocation' ||
         permission === 'media' ||
         permission === 'microphone' ||
-        permission === 'camera'
+        permission === 'camera' ||
+        permission === 'display-capture'
       )
     })
+    // 听障实时字幕：仅当用户在字幕窗口点「开始字幕」才会调用 getDisplayMedia。
+    // Windows 下用 loopback 回环采集电脑正在播放的声音，不弹系统屏幕选择框。
+    try {
+      if (typeof session.defaultSession.setDisplayMediaRequestHandler === 'function') {
+        session.defaultSession.setDisplayMediaRequestHandler(async (_request, callback) => {
+          try {
+            const sources = await desktopCapturer.getSources({ types: ['screen'], thumbnailSize: { width: 1, height: 1 } })
+            if (!sources || !sources.length) { callback({}); return }
+            callback({ video: sources[0], audio: 'loopback' })
+          } catch (e) {
+            diag('displayMedia handler err: ' + e)
+            callback({})
+          }
+        })
+      }
+    } catch (e) { diag('setDisplayMediaRequestHandler err: ' + e) }
     // Electron 21+ 支持 setDevicePermissionHandler，让 enumerateDevices() 能枚举到设备。
     // 旧版 Electron 没有此方法 — try-catch 安全降级，不让它搞崩整个启动。
     try {
@@ -2157,12 +2357,15 @@ if (!_gotLock) {
     createPetWindow()
     startClipboardWatch()   // 监听剪贴板新网址，主动提醒盲人说「读一下」
     createTray()   // 启动即建托盘，关主窗口后随时可唤回/退出
-    // 手势常驻监听：启动即开（等后端就绪再连摄像头，避免启动竞态）
-    ensureBackendReady().then(() => {
-      if (gestureWatchEnabled) createGestureWatcher()
-    }).catch(() => {
-      if (gestureWatchEnabled) createGestureWatcher()   // 页面自身会轮询重探后端
-    })
+    // 手势常驻监听：默认不开（见 gestureWatchEnabled 注释）；只有在托盘里开过才连摄像头
+    gestureWatchEnabled = loadGesturePref()
+    if (gestureWatchEnabled) {
+      ensureBackendReady().then(() => {
+        if (gestureWatchEnabled) createGestureWatcher()
+      }).catch(() => {
+        if (gestureWatchEnabled) createGestureWatcher()   // 页面自身会轮询重探后端
+      })
+    }
     // 全局快捷键：切换桌宠显示/隐藏。逐个尝试，自动选第一个未被其它应用占用的组合，避免冲突。
     const HOTKEY_CANDIDATES = ['Control+Alt+H', 'Control+Shift+H', 'Alt+H', 'Super+H', 'Control+Alt+Shift+H']
     for (const acc of HOTKEY_CANDIDATES) {

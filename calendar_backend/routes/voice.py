@@ -22,7 +22,27 @@ from fastapi.responses import Response
 from pydantic import BaseModel, Field
 from loguru import logger
 
-from asr_service import recognize_audio, get_asr_pipeline_status
+from asr_service import recognize_audio, transcribe_caption, transcribe_caption_partial, get_asr_pipeline_status
+
+
+def _normalize_dialect_text(text: str) -> str:
+    """ASR 文本出门前先做方言归一（湖北话/粤语/川渝等常用词 → 普通话）。
+
+    以前只在 /agent/chat 的 run_agent 里归一，/voice/asr 返回给桌宠的原文还是方言，
+    导致低置信度反问、确认词判断（要得/中）、行程识别都看不懂。这里统一收口。
+    任何异常都原样返回，绝不影响语音主链路。
+    """
+    if not text:
+        return text
+    try:
+        from agent.agent import normalize_dialect
+        out = normalize_dialect(text)
+        if out != text:
+            logger.info(f"方言归一(ASR): {text!r} -> {out!r}")
+        return out
+    except Exception as e:  # noqa: BLE001
+        logger.debug(f"方言归一跳过: {e}")
+        return text
 from crud import fuzzy_search_events, get_events_by_date
 from voice_command import handle_command
 from utils.text_utils import DateTimeHumanizer
@@ -38,6 +58,23 @@ from nvda_bridge import (
 )
 
 router = APIRouter(prefix="/api/voice", tags=["语音"])
+
+
+def _caption_vad_rejected(audio_bytes: bytes) -> bool:
+    """实时字幕专用：Silero VAD 明确判定「整段无人声」（纯音乐/纯伴奏/噪声）。
+
+    只对 >=0.8s 且 detected=False 的片段返回 True；短句和 VAD 不可用/异常时不拦截，
+    避免误伤「好」「嗯」这类短回应，也不影响正常语音识别链路。
+    """
+    try:
+        from vad_service import analyze_bytes
+        # 字幕允许更宽松的人声判定（0.35），避免漏掉轻声/演唱；纯伴奏仍会被拒绝，
+        # 即使偶发漏放也会因云端空结果不再回退本地而不会输出幻觉字。
+        info = analyze_bytes(audio_bytes, threshold=0.35, min_speech_ms=150, min_silence_ms=300)
+        return bool(info.get("available")) and info.get("rejected") is True
+    except Exception as e:  # noqa: BLE001
+        logger.debug(f"字幕 VAD 预检跳过: {e}")
+        return False
 
 # ── multipart 安全硬限（防 native crash / OOM）──
 # 最大音频：50 MB（正常录音 10 分钟 16kHz/16bit WAV ≈ 19 MB，50 MB 留足余量）
@@ -94,6 +131,7 @@ class SynthesizeRequest(BaseModel):
     text:  str = Field(..., min_length=1, max_length=1000, description="要合成的文本")
     voice: str = Field(TTS_VOICE, description="音色名称")
     rate:  float = Field(1.0, ge=0.5, le=2.0, description="语速")
+    prefer_local: bool = Field(False, description="true 时优先本地 SAPI 秒出声（识物/表情/手势同步播报用）")
 
 
 # ── 统一响应包装（与 main.py 的 ok/fail 保持一致）────────────────
@@ -591,27 +629,39 @@ def _extract_vc_params(vc: dict) -> dict:
 # ════════════════════════════════════════════════════════════════════
 
 @router.post("/asr")
-async def voice_asr(file: UploadFile = File(...)):
+async def voice_asr(file: UploadFile = File(...), raw: bool = False):
     """
     纯语音识别（唤醒词检测专用）。
     与 /recognize 的区别：空文本也返回 status=ok（data.text=""），
     不触发前端全局错误提示，不跑 NLP 解析，供前端轮询唤醒使用。
+    raw=1：听障实时字幕用，逐字转写（保留“嗯/好”等真实话语，不做方言词归一/指令过滤）。
     """
     started = time.perf_counter()
     audio_bytes = await file.read()
     _validate_multipart(audio_bytes, "/api/voice/asr")
+    metric_kind = "caption_asr" if raw else "wake_asr"
+    if raw and _caption_vad_rejected(audio_bytes):
+        logger.info("ASR(caption) 未检测到人声（纯音乐/伴奏/噪声），跳过识别")
+        record_voice_metric(metric_kind, success=False,
+                            latency_ms=(time.perf_counter() - started) * 1000)
+        return _ok({"text": "", "confidence": 0.0, "vad_skipped": True})
     try:
-        asr = await asyncio.to_thread(recognize_audio, audio_bytes)
+        if raw:
+            asr = await asyncio.to_thread(transcribe_caption, audio_bytes)
+        else:
+            asr = await asyncio.to_thread(recognize_audio, audio_bytes)
     except Exception as e:
-        logger.error(f"ASR(wake) 失败: {e}")
-        record_voice_metric("wake_asr", success=False,
+        logger.error(f"ASR({'caption' if raw else 'wake'}) 失败: {e}")
+        record_voice_metric(metric_kind, success=False,
                             latency_ms=(time.perf_counter() - started) * 1000)
         return _ok({"text": "", "confidence": 0.0}, "识别失败")
 
     text = (asr.text or "").strip()
+    if not raw:
+        text = _normalize_dialect_text(text)
     conf = float(getattr(asr, "confidence", 0.0) or 0.0)
-    logger.info(f"ASR(wake) 识别: {text!r}  conf={conf:.2f}")
-    record_voice_metric("wake_asr", success=bool(text),
+    logger.info(f"ASR({'caption' if raw else 'wake'}) 识别: {text!r}  conf={conf:.2f}")
+    record_voice_metric(metric_kind, success=bool(text),
                         latency_ms=(time.perf_counter() - started) * 1000)
     return _ok({"text": text, "confidence": conf})
 
@@ -649,17 +699,27 @@ async def voice_vad_analyze(file: UploadFile = File(...)):
 
 
 @router.post("/asr-partial")
-async def voice_asr_partial(file: UploadFile = File(...), detect_stop: bool = False):
+async def voice_asr_partial(file: UploadFile = File(...), detect_stop: bool = False, captions: bool = False):
     """录音中途的部分识别：返回当前已识别文本，供前端检测「我说完了」等结束短语。
 
-    - 只跑本地 Vosk（离线、低延迟），不做 NLP、不触发全局错误提示；
-    - detect_stop=1 时额外返回结束短语专用语法候选 stop_text/stop_confidence；
+    - 优先本地 SenseVoice（准确、低延迟），不可用时回退 Vosk 小模型，不做 NLP、不触发全局错误提示；
+    - detect_stop=1 时额外返回结束短语专用语法候选 stop_text/stop_confidence（Vosk 分支）；
+      SenseVoice 分支由前端按自由文本末尾匹配结束短语；
     - 空文本 / 失败都返回 status=ok data.text=""，前端轮询时静默忽略；
     - 前端发 16kHz/16bit/单声道 WAV，_to_pcm 走内置 wave 直提，无需 ffmpeg。
     """
     audio_bytes = await file.read()
     _validate_multipart(audio_bytes, "/api/voice/asr-partial")
+    if captions and _caption_vad_rejected(audio_bytes):
+        logger.debug("asr-partial(captions) 未检测到人声，跳过")
+        return _ok({"text": "", "stop_text": "", "stop_confidence": 0.0})
     try:
+        if captions:
+            text = await asyncio.to_thread(transcribe_caption_partial, audio_bytes)
+            text = (text.text if hasattr(text, "text") else str(text or "")).strip()
+            if text:
+                logger.debug(f"asr-partial(captions): {text!r}")
+            return _ok({"text": text, "stop_text": "", "stop_confidence": 0.0})
         from local_asr import recognize_partial
         result = await asyncio.to_thread(recognize_partial, audio_bytes, detect_stop)
     except Exception as e:
@@ -767,7 +827,7 @@ async def voice_recognize(file: UploadFile = File(...)):
                             latency_ms=(time.perf_counter() - started) * 1000)
         return _fail(f"语音识别失败：{e}")
 
-    text = (asr.text or "").strip()
+    text = _normalize_dialect_text((asr.text or "").strip())
     logger.info(f"ASR 识别: {text!r}  conf={asr.confidence:.2f}")
 
     if not text:
@@ -982,7 +1042,7 @@ async def voice_recognize_trip(
                             latency_ms=(time.perf_counter() - started) * 1000)
         return _fail(f"语音识别失败：{e}")
 
-    text = (asr.text or "").strip()
+    text = _normalize_dialect_text((asr.text or "").strip())
     logger.info(f"Trip ASR 识别: {text!r}  conf={asr.confidence:.2f}")
 
     if not text:
@@ -1069,6 +1129,7 @@ def voice_synthesize(body: SynthesizeRequest):
             text=body.text,
             voice=body.voice,
             rate=body.rate,
+            prefer_local=bool(body.prefer_local),
         )
     except (ValueError, RuntimeError) as e:
         return _fail(str(e))

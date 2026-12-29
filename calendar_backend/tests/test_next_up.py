@@ -23,7 +23,16 @@ def test_next_up_registered():
 def test_next_up_upcoming(monkeypatch):
     import crud
     now = datetime.now()
-    later = (now + timedelta(hours=2)).strftime("%H:%M")
+    later_dt = now + timedelta(hours=2)
+    # 事件必须「今天且还没到」：22:00 之后 +2h 会跨到明天，而 _mk 把日期写成今天，
+    # 事件就会被判成已过，断言里的「还有」分支永远走不到（2026-12-29 22:20 实测失败）。
+    # 跨午夜时钉在今天 23:59；23:59 之后今天已无可测时刻，跳过而不是假失败。
+    if later_dt.date() != now.date():
+        later_dt = now.replace(hour=23, minute=59, second=0, microsecond=0)
+        if later_dt <= now:
+            import pytest
+            pytest.skip("今天已没有可测的未来时刻（23:59 之后）")
+    later = later_dt.strftime("%H:%M")
     monkeypatch.setattr(crud, "get_events_by_date", lambda d: [_mk(later, "开会")])
     out = T._next_up({}, "")
     d = json.loads(out)

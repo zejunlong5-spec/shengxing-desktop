@@ -63,12 +63,12 @@ def _asr_backend() -> str:
     try:
         import config
 
-        default_backend = getattr(config, "ASR_BACKEND", "whisper")
+        default_backend = getattr(config, "ASR_BACKEND", "funasr")
     except Exception:
-        default_backend = "whisper"
-    backend = (os.getenv("ASR_BACKEND") or default_backend or "whisper").strip()
-    # asr_service 只对 whisper / aliyun 特判，其余值都走 local_asr(vosk)。
-    return backend if backend in {"whisper", "vosk", "aliyun"} else "vosk"
+        default_backend = "funasr"
+    backend = (os.getenv("ASR_BACKEND") or default_backend or "funasr").strip()
+    # asr_service 对 funasr/whisper/aliyun 特判，其余值都走 local_asr(vosk)。
+    return backend if backend in {"funasr", "whisper", "vosk", "aliyun"} else "vosk"
 
 
 def _asr_model_paths() -> tuple[str, str, str]:
@@ -104,8 +104,19 @@ def _aliyun_configured() -> bool:
     return all(_env_has_value(name) for name in _ALIYUN_ASR_KEY_ENVS)
 
 
+def _funasr_configured() -> bool:
+    """SenseVoice 可执行文件与 GGUF 模型/ VAD 是否齐全（与 funasr_asr 路径一致）。"""
+    base = os.path.dirname(os.path.abspath(__file__))
+    rt = os.path.join(base, "funasr_runtime")
+    return all(os.path.isfile(p) for p in (
+        os.path.join(rt, "bin", "llama-funasr-sensevoice.exe"),
+        os.path.join(rt, "models", "sensevoice-small-q8.gguf"),
+        os.path.join(rt, "models", "fsmn-vad.gguf"),
+    ))
+
+
 def _asr_status() -> tuple[str, bool]:
-    """返回主后端及统一识别入口是否有可用后端（含 Vosk 自动回退）。"""
+    """返回主后端及统一识别入口是否有可用后端（含 Whisper/Vosk 自动回退）。"""
     backend = _asr_backend()
     try:
         vosk_path, whisper_path, medium_path = _asr_model_paths()
@@ -114,15 +125,19 @@ def _asr_status() -> tuple[str, bool]:
     except Exception:
         vosk_ok = whisper_ok = False
 
-    if backend == "whisper":
+    if backend == "funasr":
+        primary_ok = _funasr_configured()
+        fallback_ok = whisper_ok or vosk_ok
+    elif backend == "whisper":
         primary_ok = whisper_ok
+        fallback_ok = vosk_ok
     elif backend == "aliyun":
         primary_ok = _aliyun_configured()
+        fallback_ok = vosk_ok
     else:
         primary_ok = vosk_ok
+        fallback_ok = False
 
-    # asr_service 对非 vosk 主后端都会额外加载 Vosk 作为一次性回退。
-    fallback_ok = backend != "vosk" and vosk_ok
     return backend, bool(primary_ok or fallback_ok)
 
 

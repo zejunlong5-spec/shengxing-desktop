@@ -29,44 +29,83 @@ class MemoryAddReq(BaseModel):
 
 @router.get("/status")
 def memory_status():
-    """返回记忆表状态 + 向量覆盖度。"""
+    """返回记忆表状态 + 向量覆盖度（云端表与本地表分别统计）。"""
+    import os
     import sqlite3
-    from agent.memory import list_memory
+    from agent.memory import list_memory, _min_sim, _ensure_local_index
     from db import DB_PATH, _try_load_vec
+
+    # 打开面板时顺手把缺的本地向量补齐（本地推理几毫秒一条），覆盖度才是真数
+    try:
+        _ensure_local_index()
+    except Exception:
+        pass
 
     mems = list_memory()
     total = len(mems)
     vec_count = 0
+    local_vec_count = 0
+    vec_ok = False
     try:
         conn = sqlite3.connect(str(DB_PATH))
-        _try_load_vec(conn)
+        vec_ok = _try_load_vec(conn, log=False)
         row = conn.execute("SELECT COUNT(*) FROM user_memory_vec").fetchone()
         vec_count = row[0] if row else 0
+        try:
+            row = conn.execute("SELECT COUNT(*) FROM user_memory_vec_local").fetchone()
+            local_vec_count = row[0] if row else 0
+        except Exception:
+            local_vec_count = 0
         conn.close()
+    except Exception:
+        pass
+
+    provider = "none"
+    try:
+        from agent import local_embedding as le
+        if le.available():
+            provider = "local-bge-small-zh"
+        elif os.getenv("ZHIPU_API_KEY", "").strip():
+            provider = "cloud-zhipu-embedding-3"
     except Exception:
         pass
 
     return _wrap({
         "total": total,
         "vector_count": vec_count,
-        "coverage": f"{vec_count}/{total}",
+        "local_vector_count": local_vec_count,
+        "coverage": f"{local_vec_count}/{total}",
+        "cloud_coverage": f"{vec_count}/{total}",
+        "vec_provider": provider,
+        "min_sim": _min_sim(),
         "db_path": str(DB_PATH),
-        "backend": "sqlite-vec (cosine)",
+        # 如实上报：sqlite-vec 扩展没装上时，召回实际走 numpy 余弦兜底，不再谎称 sqlite-vec
+        "backend": "sqlite-vec (cosine)" if vec_ok else "numpy 余弦兜底（sqlite-vec 扩展不可用）",
     })
+
+
+@router.post("/reindex")
+def memory_reindex():
+    """全量重建本地语义向量（换模型或索引文本变更后用）。"""
+    from agent.memory import reindex_local
+    n = reindex_local()
+    return _wrap({"reindexed": n})
 
 
 @router.post("/add")
 def memory_add(req: MemoryAddReq):
-    """添加一条记忆（自动生成 embedding）。"""
-    from agent.memory import remember
+    """添加一条记忆（自动生成 embedding）。返回真实主键 id，而不是布尔值。"""
+    from agent.memory import remember, get_memory_id
+    category = req.category.strip() or "other"
     key = req.key.strip() or req.text[:8]
-    mid = remember(
-        category=req.category.strip() or "other",
+    remember(
+        category=category,
         key=key,
         value=req.text,
     )
+    mid = get_memory_id(category=category, key=key)
     return _wrap({
-        "id": mid, "category": req.category, "key": key, "value": req.text,
+        "id": mid, "category": category, "key": key, "value": req.text,
     })
 
 
@@ -85,15 +124,20 @@ def memory_search(req: MemorySearchReq):
             return 0.0
         return round(max(0.0, 1.0 - float(cosine_dist) / 2.0), 4)
 
+    from db import vec_available
+
+    vec_leg = "sqlite-vec cosine" if vec_available() else "numpy cosine"
     return _wrap({
         "query": req.query,
-        "backend": "sqlite-vec cosine + FTS5 + LIKE",
+        "backend": vec_leg + " + FTS5 + LIKE",
         "results": [
             {
                 "category": r.get("category", ""),
                 "key": r.get("key", ""),
                 "value": r.get("value", ""),
                 "cosine_dist": round(float(r.get("cosine_dist", 0)), 4) if r.get("cosine_dist") is not None else None,
+                # 余弦相似度（1=完全一致）；本地向量命中才有，阈值见 /status 的 min_sim
+                "similarity": round(1.0 - float(r["cosine_dist"]), 4) if r.get("cosine_dist") is not None else None,
                 "score": _to_score(r.get("cosine_dist")),
             }
             for r in results

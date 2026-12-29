@@ -61,12 +61,21 @@ def _cache_set(key: str, data) -> None:
 @router.get("/config")
 def flight_config():
     """前端用来判断机票数据源是否可用。
-    时刻表（飞猪）免 Key 始终可用；实时状态（飞常准）需要配置 VARIFLIGHT_API_KEY。"""
+
+    时刻表（飞猪）免 Key 始终可用；实时状态优先飞常准（需 VARIFLIGHT_API_KEY），
+    飞常准不可用（没配 key / 余额不足 / 上游无数据）时自动落到开放 ADS-B 兜底
+    （status_fallback=open_adsb，免 key，但只有航线与实时位置，没有延误/登机口）。"""
+    try:
+        import flight_open
+        fallback = "open_adsb" if flight_open.available() else ""
+    except Exception:  # noqa: BLE001
+        fallback = ""
     return ok({
         "configured": True,
         "source": "fliggy",
         "status_configured": variflight_client.is_configured(),
         "status_source": "variflight",
+        "status_fallback": fallback,
     })
 
 
@@ -326,6 +335,39 @@ def _status_cache_set(key: str, data) -> None:
                 _STATUS_CACHE.pop(k, None)
 
 
+def _open_fallback(flight_no: str, q_date: str, reason: str):
+    """飞常准不可用（没配 key / 余额不足 / 上游无数据）时，用开放 ADS-B 数据兜底。
+
+    2026-12-29 实测：飞常准账号返回 HTTP 403「余额不足」，实时航班动态整条不可用。
+    兜底链路（adsbdb 航线 + adsb.lol 实时位置）免 key、真实、实时，
+    能回答「这趟航班飞哪、现在在哪、还要多久」，但**没有**延误/登机口/准点率——
+    这些必须在返回里如实标注，不能让调用方误以为拿到了完整航班动态。
+    """
+    try:
+        import flight_open
+    except Exception as e:  # noqa: BLE001
+        logger.warning(f"开放航班数据模块不可用: {e}")
+        return None
+    if not flight_open.available():
+        return None
+    try:
+        data = flight_open.query_open_status(flight_no)
+    except Exception as e:  # noqa: BLE001
+        logger.warning(f"开放航班数据查询异常 {flight_no}: {e}")
+        return None
+    if not data or not data.get("ok"):
+        return None
+    data["configured"] = True
+    data["fallback_from"] = "variflight"
+    data["fallback_reason"] = reason
+    data["cached"] = False
+    data["date"] = data.get("date") or q_date
+    logger.info(
+        f"航班动态走开放数据兜底 {flight_no} {q_date}（原因：{reason[:60]}）"
+    )
+    return ok(data)
+
+
 @router.get("/status")
 def flight_status(
     flight_no: str = Query(..., alias="flightNo", description="航班号，含航司二字码，如 MU5102"),
@@ -342,16 +384,19 @@ def flight_status(
     q_dep = (_unwrap(dep) or "").strip().upper()
     q_arr = (_unwrap(arr) or "").strip().upper()
 
-    # 未配置 key → 友好提示，不报错
+    # 未配置 key → 先试开放数据兜底，实在没有再给友好提示（不报错）
     if not variflight_client.is_configured():
+        fb = _open_fallback(flight_no, q_date, "未配置飞常准 VARIFLIGHT_API_KEY")
+        if fb is not None:
+            return fb
         return ok({
             "configured": False,
             "source": "variflight",
             "flight_no": flight_no,
             "date": q_date,
             "hint": (
-                "未配置飞常准 VARIFLIGHT_API_KEY，无法查实时状态。"
-                "请前往 https://ai.variflight.com 注册（新用户送 50 元体验额度），"
+                "未配置飞常准 VARIFLIGHT_API_KEY，开放数据兜底也没查到这趟航班。"
+                "可前往 https://ai.variflight.com 注册（新用户送 50 元体验额度），"
                 "在控制台创建密钥后写入后端 .env 的 VARIFLIGHT_API_KEY，重启即可。"
                 "时刻表与参考价查询仍可用（飞猪免 key）。"
             ),
@@ -369,17 +414,29 @@ def flight_status(
             include_punctuality=True, include_location=True,
         )
     except variflight_client.VariflightConfigError as e:
+        fb = _open_fallback(flight_no, q_date, f"飞常准配置缺失：{e}")
+        if fb is not None:
+            return fb
         return ok({"configured": False, "source": "variflight", "flight_no": flight_no, "date": q_date, "hint": str(e)})
     except variflight_client.VariflightAuthError as e:
         logger.warning(f"飞常准鉴权失败 {flight_no} {q_date}: {e}")
+        fb = _open_fallback(flight_no, q_date, f"飞常准鉴权失败（多为余额不足）：{e}")
+        if fb is not None:
+            return fb
         return ok({"configured": True, "source": "variflight", "flight_no": flight_no, "date": q_date,
-                   "error": f"飞常准鉴权失败：{e}"})
+                   "error": f"飞常准鉴权失败：{e}；开放数据兜底也没查到这趟航班"})
     except variflight_client.VariflightApiError as e:
         logger.info(f"飞常准航班状态无数据 {flight_no} {q_date}: {e}")
+        fb = _open_fallback(flight_no, q_date, f"飞常准无该航班数据：{e}")
+        if fb is not None:
+            return fb
         return ok({"configured": True, "source": "variflight", "flight_no": flight_no, "date": q_date,
                    "error": f"未查询到该航班状态：{e}"})
     except Exception as e:
         logger.exception(f"飞常准航班状态查询异常 {flight_no} {q_date}")
+        fb = _open_fallback(flight_no, q_date, f"飞常准查询异常：{e}")
+        if fb is not None:
+            return fb
         return ok({"configured": True, "source": "variflight", "flight_no": flight_no, "date": q_date,
                    "error": f"航班状态查询失败：{e}"})
 

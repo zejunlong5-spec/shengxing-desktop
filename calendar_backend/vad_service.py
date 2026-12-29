@@ -135,8 +135,8 @@ def analyze_audio(audio: np.ndarray, *,
     return base
 
 
-def analyze_bytes(audio_bytes: bytes) -> Dict[str, Any]:
-    """音频字节（WAV/OGG/MP3 等）→ PCM → VAD 分析。"""
+def analyze_bytes(audio_bytes: bytes, **kwargs: Any) -> Dict[str, Any]:
+    """音频字节（WAV/OGG/MP3 等）→ PCM → VAD 分析；kwargs 透传给 analyze_audio。"""
     if not audio_bytes:
         return analyze_audio(np.zeros(0, dtype=np.float32))
     try:
@@ -149,4 +149,4 @@ def analyze_bytes(audio_bytes: bytes) -> Dict[str, Any]:
             "rejected": False, "error": f"音频解码失败: {type(e).__name__}: {e}",
         }
     audio = np.frombuffer(pcm, dtype=np.int16).astype(np.float32) / 32768.0
-    return analyze_audio(audio)
+    return analyze_audio(audio, **kwargs)

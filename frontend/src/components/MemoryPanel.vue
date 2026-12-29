@@ -43,9 +43,9 @@
         <span class="mp-key">{{ r.key }}</span>
         <span class="mp-eq">=</span>
         <span class="mp-value">{{ r.value }}</span>
-        <div class="mp-score-box" v-if="r.score != null">
-          <div class="mp-score-bar" :style="{ width: (r.score * 100) + '%', background: scoreColor(r.score) }"></div>
-          <span class="mp-score-num">{{ r.score.toFixed(2) }}</span>
+        <div class="mp-score-box" v-if="scoreOf(r) != null">
+          <div class="mp-score-bar" :style="{ width: (scoreOf(r) * 100) + '%', background: scoreColor(scoreOf(r)) }"></div>
+          <span class="mp-score-num">{{ scoreOf(r).toFixed(2) }}</span>
         </div>
       </div>
     </div>
@@ -73,20 +73,22 @@
 
     <!-- 状态 -->
     <div class="mp-status" v-if="status && status.total != null">
-      <el-tag size="small" :type="status.vector_count === status.total ? 'success' : 'warning'">
-        {{ status.backend || 'sqlite-vec' }}
+      <el-tag size="small" :type="vecCount === status.total ? 'success' : 'warning'">
+        {{ providerLabel }}
       </el-tag>
       <span>
-        <b>{{ status.total }}</b> 条 · 向量覆盖 <b>{{ status.coverage }}</b>
+        <b>{{ status.total }}</b> 条 · 语义向量覆盖 <b>{{ status.coverage }}</b>
         <span v-if="status.db_path" class="mp-dbpath">{{ shortPath(status.db_path) }}</span>
       </span>
+      <el-button link size="small" :loading="reindexing" @click="reindex">重建向量</el-button>
     </div>
   </div>
 </template>
 
 <script setup>
-import { ref, onMounted, watch } from 'vue'
+import { ref, computed, onMounted, watch } from 'vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
+import { unwrapEnvelope, memoryScore, memoryVectorCount, memoryProviderLabel } from '@/utils/apiEnvelope'
 // 与 api/index.js 相同的后端地址规则（Electron file:// 直连本地后端），避免相对路径在打包版失效
 const API_BASE = String(import.meta.env.VITE_API_BASE || '').replace(/\/+$/, '')
   || (import.meta.env.DEV ? '/api' : (window.location.protocol === 'file:' ? 'http://127.0.0.1:8000/api' : '/api'))
@@ -101,26 +103,43 @@ const status = ref(null)
 const tab = ref('search')
 const allMemories = ref([])
 const loadError = ref(false)
+const reindexing = ref(false)
+
+const unwrap = unwrapEnvelope
+const scoreOf = memoryScore
+const providerLabel = computed(() => memoryProviderLabel(status.value))
+const vecCount = computed(() => memoryVectorCount(status.value))
 
 const catMap = { preference: '偏好', location: '地点', route: '路线', person: '人物', other: '其他' }
 const catLabel = c => catMap[c] || c
-const scoreColor = s => s > 0.8 ? '#22c55e' : s > 0.5 ? '#f59e0b' : '#ef4444'
+const scoreColor = s => s >= 0.55 ? '#22c55e' : s >= 0.42 ? '#f59e0b' : '#ef4444'
 const shortPath = p => p ? p.split(/[\\/]/).slice(-2).join('/') : ''
 
 async function refreshStatus() {
   try {
     const r = await fetch(`${API_BASE}/memory/status`, { signal: AbortSignal.timeout(8000) })
     if (!r.ok) throw new Error('memory status failed')
-    status.value = await r.json()
+    status.value = unwrap(await r.json())
     loadError.value = false
   } catch { loadError.value = true }
+}
+
+async function reindex() {
+  reindexing.value = true
+  try {
+    const r = await fetch(`${API_BASE}/memory/reindex`, { method: 'POST', signal: AbortSignal.timeout(30000) })
+    if (!r.ok) throw new Error('memory reindex failed')
+    const d = unwrap(await r.json())
+    ElMessage.success(`已重建 ${d.reindexed ?? 0} 条语义向量`)
+    await refreshStatus()
+  } catch { ElMessage.error('重建失败') } finally { reindexing.value = false }
 }
 
 async function refreshList() {
   try {
     const r = await fetch(`${API_BASE}/memory/list`, { signal: AbortSignal.timeout(8000) })
     if (!r.ok) throw new Error('memory list failed')
-    const d = await r.json()
+    const d = unwrap(await r.json())
     allMemories.value = Array.isArray(d.items) ? d.items : (Array.isArray(d) ? d : [])
     loadError.value = false
   } catch { loadError.value = true }
@@ -142,7 +161,7 @@ async function addMemory() {
       signal: AbortSignal.timeout(8000)
     })
     if (!r.ok) throw new Error('memory add failed') // 否则后端报错也弹「已记住」假成功
-    const data = await r.json()
+    const data = unwrap(await r.json())
     ElMessage.success(`✅ 已记住 (id=${data.id})`)
     newMemory.value = ''
     newCategory.value = 'preference'
@@ -163,7 +182,7 @@ async function doSearch() {
       signal: AbortSignal.timeout(8000)
     })
     if (!r.ok) throw new Error('memory search failed')
-    const data = await r.json()
+    const data = unwrap(await r.json())
     results.value = Array.isArray(data.results) ? data.results : []
   } catch (e) {
     ElMessage.error('搜索失败')

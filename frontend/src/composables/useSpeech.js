@@ -327,7 +327,9 @@ export function useSpeech() {
     // 1) 后端 TTS（主路径）
     try {
       // 合成失败由下方浏览器语音兜底；不能每次自动问候都弹“网络异常”。
-      const blob = await synthesizeSpeech(text, voice, { silent: true })
+      const blob = options.preferLocal
+        ? await synthesizeSpeech(text, voice, { silent: true }, { preferLocal: true })
+        : await synthesizeSpeech(text, voice, { silent: true })
       if (!isLatest()) { superseded(); return }   // 连点时旧请求已过期，丢弃不播
       const isAudio = blob instanceof Blob && blob.type && blob.type.startsWith('audio') && blob.size > 1024
       if (!isAudio && blob instanceof Blob && blob.size > 0 && blob.size <= 1024) {

@@ -19,7 +19,8 @@
         <span>🧭 无障碍设施搜索 · 无障碍卫生间/电梯真实 POI</span>
         <span>🌫️ 实时空气 / 日落回家提醒 / 穿衣建议</span>
         <span>🗒️ 出门前一站式简报 · 一句话说清穿什么、带不带伞、几个日程</span>
-        <span>📄 念文件 / 找文件 / 下一件事还有多久</span>
+        <span>📄 念文件（含 PDF / Word）/ 找文件 / 下一件事还有多久</span>
+        <span>🪟 视觉识别独立窗口 · 手语 / 表情 / 识物不占主界面</span>
       </div>
       <div class="hero-tags">
         <el-tag effect="dark" type="primary">{{ p.category }}</el-tag>
@@ -77,7 +78,7 @@
       <p class="block-note">
         桌面端基于 Electron，桌面宠物「小伴」是透明置顶小窗，透明区域可鼠标穿透，头像与菜单仍可交互，支持拖动、表情和右键菜单；
         唤醒词「小伴」由前端 Sherpa-ONNX WASM 模型离线运行，但是否能在具体设备上稳定唤醒仍取决于麦克风、环境噪声和模型加载状态；
-        语音识别默认采用本地 faster-whisper（失败时按配置尝试 Vosk，也可切阿里云或可选智谱在线优先；开启在线通道后语音会上传，失败按策略回退本地），在线 edge-tts 失败后可按策略使用本地 SAPI 兜底，语义解析采用 LLM 主路径并以规则引擎兜底；
+        语音识别默认采用本地 SenseVoice（funasr，失败先回退 faster-whisper 再回退 Vosk；也可配置 `ASR_CLOUD=qwen` 千问 Qwen3-ASR-Flash 或智谱在线通道，开启在线通道后语音会上传，失败按策略回退本地），在线 edge-tts 失败后可按策略使用本地 SAPI 兜底，语义解析采用 LLM 主路径并以规则引擎兜底；
         音频与后端进程带看门狗和恢复策略，但不保证所有设备故障都能恢复。仅断外网且本机后端正常时，日程查看与手动编辑、明确的高频语音新增/查询及本地识别具备继续运行的条件；云端能力按实际网络与配置降级。
       </p>
     </section>
@@ -101,11 +102,11 @@
       <p class="block-note">
         AgentTeam 是声行的<strong>工程保障层</strong>而非面向用户的功能：让桌面应用在用户不感知的情况下保持后端健康、无弹窗打扰、版本同步和回归通过。
         所有守护进程均为 pythonw.exe 无窗口启动，弹窗治理有路径白名单覆盖声行自身进程；角色 Skill 与知识库真实存放在仓库
-        <code>agent-team/</code> 目录，随代码版本管理、随安装包分发。
+        <code>agent-team/</code> 目录，随代码版本管理；<strong>不随安装包分发</strong>（安装包只含后端、前端与 Python 运行时），编排与守护脚本本身位于仓库外的 <code>.trae/agent-team/</code>。
       </p>
 
       <div class="shortcut-group">
-        <h4>{{ agentTeamRoles.length }} 角色分工（由 team_daemon.py 每 60s 一轮调度，只读巡检不杀进程不改数据库；每个角色的 Skill 与知识库真实存放在仓库 <code>agent-team/skills/&lt;角色&gt;/SKILL.md</code> 与 <code>agent-team/knowledge-base/</code>）</h4>
+        <h4>{{ agentTeamRoles.length }} 角色分工（由常驻守护每 60s 一轮调度，默认只读：不改数据库、不杀声行进程；整理目录、文档同步、git 推送等写操作由 <code>SHENGXING_TEAM_ALLOW_WRITE</code> 开关控制，交付冻结期关闭；每个角色的 Skill 与知识库真实存放在仓库 <code>agent-team/skills/&lt;角色&gt;/SKILL.md</code> 与 <code>agent-team/knowledge-base/</code>）</h4>
         <table class="shortcut-table">
           <thead>
             <tr><th class="sc-key">角色</th><th class="sc-role">定位</th><th class="sc-desc">具体职责 / 产出</th></tr>
@@ -121,7 +122,7 @@
       </div>
 
       <div class="shortcut-group">
-        <h4>守护调度周期（按轮次触发，声行离线时仍跑清理/整理/推送，跳过需后端的探测/QA/E2E）</h4>
+        <h4>守护调度周期（按轮次触发；需后端的探测/QA/E2E 在声行未运行时跳过；整理目录、文档同步与 git 推送属写操作，由 <code>SHENGXING_TEAM_ALLOW_WRITE</code> 控制，交付冻结期显示为 SKIP）</h4>
         <table class="shortcut-table">
           <thead>
             <tr><th class="sc-key">触发</th><th class="sc-desc">任务</th></tr>
@@ -153,18 +154,23 @@
             <tr><th class="sc-key">方向</th><th class="sc-desc">改动要点</th></tr>
           </thead>
           <tbody>
-            <tr><td class="sc-key">语义记忆</td><td class="sc-desc">智谱 embedding-3 向量 + sqlite-vec 向量表，与 FTS5 / LIKE 融合召回；依赖缺失时自动降级，不阻塞启动</td></tr>
+            <tr><td class="sc-key">语义记忆</td><td class="sc-desc">智谱 embedding-3 向量 + sqlite-vec 向量表，与 FTS5 / LIKE 融合召回（2026-12-29 起改为<strong>向量 + FTS5 双路合并去重</strong>，字面命中不再被向量结果挤掉）；自动提取覆盖面扩到身高/体重/生日/过敏/忌口/语速/方言/紧急联系人与带关系的电话；依赖缺失时自动降级，不阻塞启动；2026-12-29 新增<strong>会话长期记忆</strong>（跨会话检索历史对话，向量存 <code>chat_message_vec_local</code>），并清洗掉旧正则误抽与测试残留（真库保留 8 条有效记忆，垃圾值归档进 <code>user_memory_archive</code>）</td></tr>
             <tr><td class="sc-key">流式语音</td><td class="sc-desc">新增 WebSocket 流式 ASR（FunASR 两层引擎，失败回退批处理）；录音状态机重写，保留停止短语与 VAD 自动停</td></tr>
             <tr><td class="sc-key">工作流</td><td class="sc-desc">录制与回放（独立 SQLite），支持向量检索；Agent 可检索并执行已录制工作流</td></tr>
             <tr><td class="sc-key">桌宠与读屏</td><td class="sc-desc">事件触发桌宠状态并自动回落；修复读屏润色读取响应字段错误；修复后端重启端口占用与 .env 加载路径</td></tr>
             <tr><td class="sc-key">体验治理</td><td class="sc-desc">后台进程统一无窗口启动；弹窗巡检按完整路径放行声行自身进程，避免误杀导致重启循环</td></tr>
+            <tr><td class="sc-key">视觉独立窗口</td><td class="sc-desc">手语识别、表情识别、识物（原扫码读出升级）统一放到「功能中心」打开的独立窗口（vision.html）：识别时主界面照常使用，关掉窗口不影响主程序，再次点菜单复用同一窗口并切页签；识物先本地 OpenCV 解二维码（不联网），不是二维码再调视觉大模型用口语说出是什么（需联网，断网退回本地 OCR 读字），电脑端支持「🖼 选图片识物」/拖入图片、摄像头「📸 拍当前画面识物」；表情识别修复 mediapipe 无法识别问题（接口 500、表情系数为空、微笑键名错误），人脸框/关键点与镜像预览按 cover 换算对齐、停止摄像头清空叠加层，面板显示引擎状态；表情/手势识别到时小伴气泡 + 语音同步播报，桌宠头像修复偏移拖不动</td></tr>
+            <tr><td class="sc-key">语音识别与方言</td><td class="sc-desc">本地主 ASR 由 faster-whisper-medium 切到 SenseVoice（funasr_runtime，实测短句 0.66–1.00 秒、长句 1.85–1.91 秒、12dB 噪声下仍准确，失败回退 whisper → vosk）；部分识别优先 SenseVoice 再回退 Vosk；在线通道新增千问 Qwen3-ASR-Flash（`ASR_CLOUD=qwen`，实测 0.60–0.65 秒、保留方言词，带熔断与本地降级，开启后音频上传）；湖北词表补 乌滴/乌地/屋地/屋头→家里</td></tr>
+            <tr><td class="sc-key">识物支持条形码</td><td class="sc-desc">识物新增商品条形码：`zxing-cpp` 本地解 EAN-13 / Code128 等（不联网；OpenCV 解不出时兜底二维码），有包装可读文字时再调视觉大模型口语总结品名（需联网），断网仅报条码数字并提示靠近拍包装正面；前端识物页新增「📊 条形码」标签与摄像头帧识别</td></tr>
+            <tr><td class="sc-key">离线识物与记忆增强</td><td class="sc-desc">识物在断网或没配视觉模型密钥时不再直接失败：新增本地 YOLOX-nano ONNX 离线识物（<code>calendar_backend/object_detect.py</code>，Apache-2.0，模型随包分发，CPU 约 20ms/帧、零密钥零联网），说出物品名称、左右方位、远近、画面明暗与主色，并叠加本地 OCR 读出的文字；前端识物页新增「📷 离线识物（本地模型）/ 离线场景」标签。记忆侧：自动提取覆盖面扩大，召回改为向量 + FTS5 双路合并，<code>/api/memory/add</code> 返回真实主键 id</td></tr>
+            <tr><td class="sc-key">听障实时字幕</td><td class="sc-desc">独立大字字幕窗口（captions.html，功能中心入口）：可选「电脑声音回环（Windows 网课/视频/会议）」或「麦克风（面对面）」，<strong>点窗口内「开始字幕」才开始采集，不自动打开麦克风或抓屏</strong>；界面有实时收音电平条和「没听到声音」提醒；说话时约每 0.7 秒用当前这一句最近 5 秒音频显示临时字幕（联网时临时结果优先千问，更快更准），停顿约 1 秒或最长 12 秒提交整句 `/api/voice/asr?raw=1` 逐字转写（保留「嗯/好」等口语，不做指令过滤）；后端用 Silero VAD（字幕阈值 0.35，更照顾轻声/演唱）拦截纯音乐/伴奏无人声片段（不出字、不调用识别），云端返回空文本时不再回退本地以免产生幻觉字；前端过滤纯标点与重复拟声词；支持 24–72px 大字、置顶、复制全文、清空，字幕记录只保存在本机（联网识别时当前句音频会发给千问）</td></tr>
             <tr><td class="sc-key">AgentTeam</td><td class="sc-desc">18 个角色的 Skill 与知识库以真实文件落地在仓库 <code>agent-team/</code>，随代码版本管理</td></tr>
           </tbody>
         </table>
       </div>
       <p class="block-note">
-        <strong>能力边界：</strong>手语识别目前仅支持有限静态手势（数字、点赞、剪刀、OK、张开、握拳等），仍在测试与数据积累阶段，
-        <strong>不能替代中国手语翻译，也尚未为聋哑人解决沟通问题</strong>；桌宠表情联动可用，但"识别用户表情"仍属实验；
+        <strong>能力边界：</strong>手语识别目前支持 MediaPipe 静态手势 7 类（张开手掌、拳头、向上指、点赞、拇指向下、剪刀、比心）+ 启发式兜底，以及仓库自带的 5 个演示手语词序列模型（你好 / 再见 / 谢谢 / 早上好 / 休息，30 帧输入，样本 200 条、自测准确率 0.7）。静态保持的手势按整段多数表决直接成词（👍→好的、✌️→耶 等），有动作的序列才交给 5 词模型；手在画面里时即时显示当前手势，手离开摄像头 0.5 秒后自动结算拼句、可朗读。仍在测试与数据积累阶段，
+        <strong>不能替代中国手语翻译，也尚未为聋哑人解决沟通问题</strong>；手语识别、表情识别、识物和听障实时字幕都在「功能中心」打开的独立窗口里运行（不影响主界面继续使用）；识物先本地解二维码/商品条形码（条码数字本地解码，包装品名总结需联网），非码内容交给视觉大模型描述，断网或无密钥时改用本地 YOLOX 模型给出物品/方位/远近/明暗/主色（<strong>只能识别 COCO 80 类常见物品，不认识具体品牌、型号和药品名</strong>），<strong>破损、严重反光或低清晰度的码不保证识别，识物结果需本人核对</strong>；听障实时字幕为开发测试阶段辅助功能，<strong>不是专业助听/速记设备</strong>，系统声音回环依赖 Windows 声卡与播放设备；纯音乐/伴奏没有人声时不会出字，也不能识别歌名（有歌词/人声才转写，歌曲演唱的转写准确率低于正常说话，个别字可能听错或漏字），方言口音、嘈杂环境或多人同时说话时仍需人工核对；桌宠表情联动可用，但"识别用户表情/手势"仍属实验；
         生产链路没有本地微调模型。当前主要受众是<strong>老年人、视障人士，以及希望更省事地完成日常事务的人</strong>。
       </p>
     </section>
@@ -250,7 +256,7 @@
       <ol class="demo-steps">
         <li><strong>先做本地能力：</strong>准备一条带明确日期和时间的测试日程，演示本地查看、语音查询，以及“新增 → 展示参数 → 确认/取消”。写操作只有明确确认后才提交，不能把尚未写入说成成功。</li>
         <li><strong>唤醒小伴（可选）：</strong>在安静、麦克风正常的环境喊「小伴」或双击桌宠开始对话。若唤醒失败，直接使用双击或文字输入继续，不把模型存在说成已验证真人唤醒率。</li>
-        <li><strong>语音查票（联网可选）：</strong>说“明天从武汉到北京的高铁”，仅展示 12306 当时实际返回的车次、席别与参考信息；接口失败或需要验证时如实说明，不编造余票，也不现场支付。</li>
+        <li><strong>语音查票（联网可选）：</strong>说“明天从武汉到北京的高铁”，仅展示 12306 当时实际返回的车次、席别与参考信息；接口失败或需要验证时如实说明，不编造余票，也不现场支付。设置「我的城市」后火车/机票出发地自动同步；机场到达城市跟随火车到达城市，无民航机场的城市（如东莞）会提示附近可选城市，多机场城市下拉直接列出本城机场。</li>
         <li><strong>出行串联（联网与配置可选）：</strong>说“明天去上海”，根据实际识别和上游返回展示查票、天气或行程建议；是否生成日程、打开地图或购票页由具体参数和你的选择决定，不承诺每次自动完成全部环节。</li>
         <li><strong>找地方并跳转（定位/Key/网络可选）：</strong>说“带我去最近的地铁站”，只有在定位、附近搜索和地图服务成功时才展示 POI 与路线网页；定位失败可手动选择城市，或改演示已准备好的地图链接。</li>
         <li><strong>无障碍辅助（服务可选）：</strong>复制一个可公开访问的网址，在桌宠提醒后说“读一下”；网页提取、LLM 摘要和 TTS 可用时再展示。视觉读屏依赖已配置的在线视觉模型，失败时改展示消息回听、大字模式和本页快捷键。</li>
@@ -328,6 +334,10 @@
             <tr><td class="sc-key">到点提醒</td><td class="sc-desc">主界面挂载时每分钟扫描 IndexedDB 并触发应用内通知、桌宠状态和语音；后端另有约 30 秒轮询/SSE。语音依赖主界面和 TTS 路径，不是完全脱离页面常驻；非秒级，退出、休眠或主界面卸载时不保证。</td></tr>
             <tr><td class="sc-key">限定电脑控制</td><td class="sc-desc">主进程与 IPC 安全测试 64 项、前端动作测试 4 项通过，覆盖音量/媒体固定按键、截屏（存 图片\屏幕截图\）、录屏（存 视频\录屏\）和白名单应用启动（浏览器、记事本、计算器、资源管理器、微信——已运行时激活已有窗口不重复多开），并验证任意命令、路径和越权字段会被拒绝；不提供代发微信消息或任意命令入口。</td></tr>
             <tr><td class="sc-key">本地统计数据</td><td class="sc-desc">本机事件、车站与已记录语音指标可由本地后端查询，无需外网；只反映数据库现有记录，统计口径见第 04 板块。</td></tr>
+            <tr><td class="sc-key">工作日/节假日查询</td><td class="sc-desc">「明天上班吗」「元旦放不放假」「这周六要不要补班」由 chinese-calendar 开源库判定，内置国务院官方节假日安排（含调休补班），纯本地数据、断外网可用；未收录年份如实说查不了，不猜。</td></tr>
+            <tr><td class="sc-key">识物（扫码 / 认东西）</td><td class="sc-desc">本地 OpenCV QRCodeDetector 优先解二维码（不联网、不调大模型），解不出用 `zxing-cpp` 兜底；商品条形码（EAN-13 / Code128 等）由 `zxing-cpp` 本地解码（不联网），有包装可读文字时再调视觉大模型总结品名（需联网），断网时只报条码数字并提示靠近拍包装正面；不是码再调视觉大模型用口语描述物品（需联网）；断网或没配视觉模型密钥时改用本地 YOLOX 模型说出物品名称、左右方位、远近、画面明暗与主色（只能识别 COCO 80 类常见物品，不认识品牌/型号/药名），并叠加本地 OCR 读图上文字。独立窗口里<strong>选图片识物 / 把图片拖进窗口</strong>，或开摄像头后「📸 拍当前画面识物」（摄像头开着时自动本地扫二维码/条码）。网址只提示类型不念长链接。破损、严重反光或低清晰度的码不保证识别；识物结果需本人核对。</td></tr>
+            <tr><td class="sc-key">念本地文件（PDF / Word）</td><td class="sc-desc">txt/md/csv/html 与图片（本地 OCR）之外，2026-12-29 起支持 PDF（pypdf 读文字层；加密、损坏、没有文字层分别如实说明原因；扫描件用本地 OCR 读前 3 页）与 .docx（python-docx 按阅读顺序抽段落与表格）；老式 .doc（真 OLE 格式）如实拒绝并建议另存为 .docx。全部本地解析、不联网；真实中文 PDF 实测 22 页 / 7376 字 / 0.25–0.79s，docx 最大 27514 字。</td></tr>
+            <tr><td class="sc-key">屏幕找字（控件树 + OCR）</td><td class="sc-desc">先查窗口控件树（pywinauto UIA，<strong>纯只读、绝不点击</strong>），没命中再本地截屏 + 本地 OCR；方位按物理像素换算（150% 缩放实测修正）。两者都看过仍没找到时如实说没找到，不猜位置、更不替用户点击。需后端运行与截图权限。</td></tr>
           </tbody>
         </table>
       </div>
@@ -336,7 +346,7 @@
         <table class="shortcut-table">
           <tbody>
             <tr><td class="sc-key">实时天气</td><td class="sc-desc">能识别「查天气」这句话，但天气数据仍要访问天气服务。</td></tr>
-            <tr><td class="sc-key">地图 / 出行</td><td class="sc-desc">定位、附近搜索、路线规划、导航、火车票、机票、航班动态、新闻。</td></tr>
+            <tr><td class="sc-key">地图 / 出行</td><td class="sc-desc">定位、附近搜索、路线规划、导航、火车票、机票、航班动态（飞常准不可用时改查 adsbdb / adsb.lol 开放数据，同样是第三方公开接口，查不到就如实说没查到）、新闻。</td></tr>
             <tr><td class="sc-key">网页朗读与摘要</td><td class="sc-desc">网页正文提取与 AI 摘要、智能朗读依赖联网与 LLM。</td></tr>
             <tr><td class="sc-key">开放域聊天</td><td class="sc-desc">写作、知识问答、复杂多步 Agent、自然音色在线 TTS。</td></tr>
             <tr><td class="sc-key">任意电脑操作</td><td class="sc-desc">发微信、任意打开软件、管理文件、执行命令——不在白名单内，离线 / 在线都不支持。</td></tr>
@@ -367,7 +377,7 @@ const stats = ref({ events: {}, voice: {}, system: {} })
 const statsVisible = ref(false)
 
 // AGENT_TEAM:BEGIN（由 cleaner.py --doc-sync 自动维护，勿手改）
-const agentTeam = { roles: 18, skills: 32, intervalSec: 60, round: 0, updatedAt: '2026-12-28 09:00' }
+const agentTeam = { roles: 18, skills: 18, intervalSec: 60, round: 0, updatedAt: '2026-12-29 21:40' }
 // AGENT_TEAM:END
 
 // 角色分工与调度表（结构稳定，手改后手动跑 doc-sync 同步一次；doc-sync 不会覆盖标记块外的数组）
@@ -379,7 +389,7 @@ const agentTeamRoles = [
   { name: '🧪 测试工程师',     role: '回归门禁',    duty: 'pytest / vitest / node --test 三层回归与发布前冒烟' },
   { name: '🔍 质量审校',       role: '根因与知识库',duty: 'crash.log 解读、根因定位、维护 03-bugs-and-fixes 踩坑记录' },
   { name: '🚀 优化师',         role: '巡检与侦察',  duty: '巡检策略、GitHub 开源侦察、patch_queue 管理与体验优化建议' },
-  { name: '🧹 后台清理师',     role: '清理与推送',  duty: '安全清缓存与残留 .bak/_asar_*、整理目录、同步 README 与介绍页、双端推送' },
+  { name: '🧹 后台清理师',     role: '清理与推送',  duty: '安全清缓存与残留 .bak/_asar_*（白名单）；整理目录、同步 README 与介绍页、双端推送属写操作，受写开关控制' },
   { name: '🧠 AI 训练师',      role: '效果与蒸馏',  duty: '对话样本采集、工具调用成功率评估、提示词/规则优化、离线蒸馏评测' },
   { name: '🧩 记忆训练大师',   role: '记忆质量',    duty: '审计 user_memory、挖掘候选记忆、评估 FTS5 与向量召回命中率' },
   { name: '🎙️ 语音体验官',     role: '语音体检',    duty: 'ASR/TTS 路由探活、ws-stream 流式会话、延迟与成功率、音频设备检查' },
@@ -389,14 +399,14 @@ const agentTeamRoles = [
   { name: '🐕 后台巡警',       role: '只读巡检',    duty: '定时只读巡检后端健康 / Python 同步 / DB / crash，异常写告警日志，不杀进程不重启' },
   { name: '🚫 弹窗盯哨',       role: '无弹窗保障',  duty: '巡检控制台黑窗来源，维护路径白名单与无窗口 spawn，避免打扰用户' },
   { name: '✅ 功能验证师',     role: '端到端验证',  duty: '确定性验证 10 大能力域，失败自动派单；轻量项不弹窗' },
-  { name: '🔢 版本守护',       role: '版本对比',    duty: '对比开发/生产/远端 HEAD，落后时报告并触发同步构建' },
+  { name: '🔢 版本守护',       role: '版本对比',    duty: '对比开发/生产/远端 HEAD，落后时报告；同步构建属写操作，受写开关控制' },
 ]
 const agentTeamSchedule = [
   { every: '每 1 轮（60s）',   task: '经理刷新 team_live_status.md / json' },
   { every: '每 5 轮（5min）',  task: '巡警 patrol.py 只读巡检' },
   { every: '每 10 轮（10min）',task: '清理师 --clean 安全清理 + backend_probe.py 后端探测' },
   { every: '每 15 轮（15min）',task: 'role_guardian.py --fix 自动修复' },
-  { every: '每 30 轮（30min）',task: '清理师 --organize --apply + --doc-sync + --push 双端；frontend_probe.py + qa_probe.py 前端/QA 回归' },
+  { every: '每 30 轮（30min）',task: 'frontend_probe.py + qa_probe.py 前端/QA 回归；清理师 --organize --apply / --doc-sync / --push 属写操作，冻结期 SKIP' },
   { every: '每 60 轮（60min）',task: '语音/安全/发布/文档/AI训练/记忆训练/优化师全量巡检' },
   { every: '每 360 轮（6h）',  task: 'optimizer_probe.py --scout GitHub 项目侦察' },
   { every: '每 720 轮（12h）', task: 'query_trains / query_flights / memory_test_safe.py 火车/机票/记忆端到端检查' },
@@ -422,19 +432,19 @@ const competitors = [
 
 const archLayers = [
   { name: '桌宠层', items: ['Electron 透明置顶窗口', '鼠标穿透 / 拖动 / 右键菜单', '多表情动画', '托盘 + 全局快捷键'] },
-  { name: '语音层', items: ['Sherpa-ONNX 唤醒词「小伴」（前端 WASM 离线）', 'faster-whisper / Vosk 本地 ASR（可选阿里云或智谱在线优先，失败回退）', 'edge-tts 语音播报 + 本地 SAPI 兜底', '音频看门狗、云通道熔断与按策略恢复'] },
+  { name: '语音层', items: ['Sherpa-ONNX 唤醒词「小伴」（前端 WASM 离线）', '本地主 ASR：SenseVoice（失败回退 faster-whisper → Vosk）；可选千问 Qwen3-ASR-Flash 在线方言通道（失败熔断回退本地）', 'edge-tts 语音播报 + 本地 SAPI 兜底', '听障实时字幕独立窗口（电脑声音回环 / 麦克风，手动开始，Silero VAD 拦截纯音乐，实时电平）', '音频看门狗、云通道熔断与按策略恢复'] },
   { name: '交互层', items: ['Vue 3', 'Element Plus', 'Pinia', 'IndexedDB 本地缓存', 'Electron 桌面端'] },
   { name: '语义层', items: ['LLM 意图解析', '规则引擎兜底', '模糊事件匹配', '出行领域编排'] },
   { name: '业务服务层', items: ['FastAPI', '日程 CRUD', '冲突检测', 'SSE 主动提醒', '12306 / 机票与机场查询 / 天气 / 高德', '受来源约束的新闻摘要'] },
   { name: '数据层', items: ['SQLite（WAL）', '本地优先双写同步', '运行指标埋点'] },
-  { name: '工程协作层', items: [`AgentTeam ${agentTeam.roles} 角色 × ${agentTeam.skills} Skill`, `team_daemon.py 每 ${agentTeam.intervalSec}s 巡检`, '共享知识库 team_knowledge_base', 'role_inbox 派单 / patch_queue 待应用', 'GitHub + Gitee 双端自动推送'] },
+  { name: '工程协作层', items: [`AgentTeam ${agentTeam.roles} 角色 × ${agentTeam.skills} Skill`, `常驻守护每 ${agentTeam.intervalSec}s 巡检（无窗口启动）`, '共享知识库 team_knowledge_base', 'role_inbox 派单 / patch_queue 待应用', '写操作开关 SHENGXING_TEAM_ALLOW_WRITE（默认关，冻结期不自动重打包/不推送）'] },
 ]
 
 const features = [
   {
     index: 'A',
     title: '桌面宠物「小伴」：常驻桌面，提供语音入口',
-    desc: '透明置顶小窗的透明区域可鼠标穿透，头像和菜单仍可交互；支持拖动、表情和右键菜单。麦克风、模型和音频链路正常时，喊「小伴」可开始聆听，也可双击桌宠直接进入对话。唤醒模型在前端以 WASM 离线运行，并有停止词和音频恢复回归保障。',
+    desc: '透明置顶小窗的透明区域可鼠标穿透，头像和菜单仍可交互；支持拖动、表情和右键菜单（头像水平居中改用固定负外边距，不再被浮动动画覆盖偏移；命中框放宽，头像边缘也能按住拖动）。麦克风、模型和音频链路正常时，喊「小伴」可开始聆听，也可双击桌宠直接进入对话。表情/手势识别到时气泡 + 语音同步播报。唤醒模型在前端以 WASM 离线运行，并有停止词和音频恢复回归保障。',
   },
   {
     index: 'B',
@@ -484,19 +494,24 @@ const features = [
   {
     index: 'K',
     title: '屏幕找字与无障碍设施：把「在哪」说清楚',
-    desc: '读屏会把整页文字念一遍，但听完仍可能不知道「确定」按钮在屏幕哪个位置。本作品新增「屏幕找字」：本地截屏 + 本地 OCR 后回答「在屏幕中间偏右」，不依赖前端传图、不需要联网。另提供「屏幕描述」：截屏后用视觉模型说清这是哪个软件、最关键的信息是什么、现在能做什么（实测 4.3 秒）。查询「无障碍卫生间」「无障碍电梯」时直接检索真实 POI（高德数据，武汉实测可返回「无障碍洗手间」等结果，并播报距离与地理方位）。屏幕找字依赖截图权限与 OCR 识别质量，文字被图标遮挡或界面刚切换时可能找不到，此时会明确说「没找到」而不是瞎猜。',
+    desc: '读屏会把整页文字念一遍，但听完仍可能不知道「确定」按钮在屏幕哪个位置。本作品新增「屏幕找字」：先查窗口控件树（pywinauto UIA，<strong>纯只读、绝不点击</strong>），命中直接说「在『微信』窗口里找到 1 处：『确定』按钮在屏幕下方偏右」；控件树没命中再本地截屏 + 本地 OCR 兜底，回答「在屏幕中间偏右」，不依赖前端传图、不需要联网。方位按物理像素换算（150% 缩放实测修正）。另提供「屏幕描述」：截屏后用视觉模型说清这是哪个软件、最关键的信息是什么、现在能做什么（实测 4.3 秒）。查询「无障碍卫生间」「无障碍电梯」时直接检索真实 POI（高德数据，武汉实测可返回「无障碍洗手间」等结果，并播报距离与地理方位）。控件树与截屏 OCR 都看过仍没找到时，会明确说「控件里没找到、截屏里也没认出文字」，不会瞎猜位置，更不会替用户点下去。',
   },
   {
     index: 'L',
     title: '出门前一站式简报：一次说清，不用连问五遍',
     desc: '一句话「出门前帮我理一下」，就把今天温度、该穿什么、带不带伞、空气质量、几点天黑、今天有几个日程串成一段话念完。这是本作品最核心的一处编排：视障用户出门前最怕的是逐个问题问五遍；本作品把散点信息合成一条广播。数据全部来自实时接口（Open-Meteo 天气与空气质量、本地日程库），任一接口失败时只跳过该段，不影响其余内容。',
   },
+  {
+    index: 'M',
+    title: '听得懂方言：老人不用改口说普通话',
+    desc: '面向老年视障用户，说家乡话也能用。本地主通道为 SenseVoice（普通话口音与抗噪强，实测短句 0.66–1.00 秒、长句 1.85–1.91 秒、加 12dB 白噪声仍准确；粤语可原样转写），失败时回退 faster-whisper 与 Vosk；联网且配置 `ASR_CLOUD=qwen` 时优先走千问 Qwen3-ASR-Flash（实测 0.60–0.65 秒、能保留“搞么子/为么斯/乌滴”等方言词；官方语言枚举 `zh` 覆盖普通话/四川话/闽南语/吴语、`yue` 覆盖粤语，开启后音频会上传，失败熔断后回退本地）。理解层在进模型前先做一次确定性的方言词归一（听日、明儿、明朝、下昼、克一哈、莫慌莫急、七饭、为么斯、要不得、唔使、几时、今仔日、天光日、今儿个 等，33 条单测覆盖），`/voice/asr`、`/voice/recognize`、`/agent/chat` 出口统一归一（桌宠低置信度反问/确认词也走这套），再配合 11 个方言区词表：粤语、川渝、河南、东北、吴语、湖北（武汉，专做厚 50+ 条，本轮补 乌滴/乌地/屋地/屋头→家里）、北方通用（京/津/冀/鲁/晋/陕甘）、闽南、客家、湘语、晋语。实测四川、河南、东北、武汉、粤语、吴语各一句 7/7 走对；武汉话补测 4/4、闽南/客家/北方通用/湘语补测 5/5，都能正确落到具体日期和时间。要说明的是：离线时非粤语真实方言口音的声学识别仍受本地模型限制；全国方言无法穷举（仅闽语就分厦漳泉、潮汕、雷州、海南等），词表覆盖的是各区最常用的时间词和高频词，没收录的土话会由模型按整句推断并用普通话复述确认，不要求用户改口。',
+  },
 ]
 
 // AgentTeam 角色分工与调度（工程保障层，模板里单独渲染）
 const agentTeamOverview = {
   title: `AgentTeam 协作运维：${agentTeam.roles} 角色 × ${agentTeam.skills} Skill 保障声行稳定运行`,
-  desc: `围绕本作品建立 ${agentTeam.roles} 个角色与 ${agentTeam.skills} 个专属 Skill 的协作体系，不靠人工逐项触发。team_daemon.py 每 ${agentTeam.intervalSec}s 一轮后台巡检，异常自动写入 role_inbox 派单，改进先进 patch_queue 待声行重启后生效。后台巡检只读，不杀进程、不改数据库，清理师仅清安全白名单缓存。角色/Skill 事实由 doc_sync 自动同步（最近同步 ${agentTeam.updatedAt}，守护第 ${agentTeam.round} 轮）。`,
+  desc: `围绕本作品建立 ${agentTeam.roles} 个角色与 ${agentTeam.skills} 个专属 Skill 的协作体系，不靠人工逐项触发。常驻守护每 ${agentTeam.intervalSec}s 一轮后台巡检，异常自动写入 role_inbox 派单，改进先进 patch_queue 待声行重启后生效。默认只读：不改数据库、不杀声行进程，清理师仅清安全白名单缓存；整理目录、文档同步、自动重打包与 git 推送等写操作由 SHENGXING_TEAM_ALLOW_WRITE 开关控制，交付冻结期关闭（看板上显示为 SKIP）。角色与 Skill 数量按仓库实物核对（${agentTeam.updatedAt} 核对：agent-team/skills/ 下 ${agentTeam.skills} 个 Skill 目录、knowledge-base/ 5 篇 + README），不是自动同步的实时数字。`,
 }
 
 // 常用快捷键：只列代码里真实实现、且标注生效条件的条目（新增快捷键时同步更新此处）
@@ -592,9 +607,9 @@ const values = [
 ]
 
 const verification = [
-  { title: '本轮已执行的自动化测试全部通过', desc: '截至 2026-12-23 复测：后端全量 665 passed（62.05 秒），前端 31 个文件 / 353 passed，Electron 40/40；2026-12-18 留档：九组离线专项 PASS、隔离临时库 HTTP 17/17、安装版运行中只读 API 冒烟 17/17、asar 产物一致性 12/12。不同测试集存在包含或重叠，不能相加为“总用例数”；该结论不包括尚未完成的新真人 UAT、多机兼容、噪声分层、长期稳定性和全部第三方在线服务验收。' },
-  { title: '665 项后端全量 pytest 通过', desc: '2026-12-23 对 v16d 当前代码全量复跑，665 passed、62.05 秒；覆盖日程语义、否定语境、确认参数、ASR 安全守卫、模型池、云熔断、离线意图与出行筛选。另有 2026-12-17 留档的 ASR 守卫/路由/智谱 HTTP 定向 41 passed 与九组离线专项后端高亮回归 664 passed；集合重叠，不累加。' },
-  { title: '40 项 Electron 测试通过', desc: '2026-12-23 复跑 40/40；覆盖后端恢复、会话授权、跨窗口语音所有权、固定动作白名单、路径安全、录屏与后端监督等主进程逻辑。' },
+  { title: '本轮已执行的自动化测试全部通过', desc: '截至 2026-12-29 晚 23:34–23:37 复测：后端全量 1055 passed（85.23 秒，1 条 pywinauto STA COM 提示 warning，不影响结果），前端 39 个文件 / 416 passed，Electron 63/63（10 个文件）；2026-12-18 留档：九组离线专项 PASS、隔离临时库 HTTP 17/17、安装版运行中只读 API 冒烟 17/17、asar 产物一致性 12/12。不同测试集存在包含或重叠，不能相加为“总用例数”；该结论不包括尚未完成的新真人 UAT、多机兼容、噪声分层、长期稳定性和全部第三方在线服务验收。' },
+  { title: '1055 项后端全量 pytest 通过', desc: '2026-12-29 晚对当前代码全量复跑，1055 passed、85.23 秒；覆盖日程语义、否定语境、确认参数、ASR 安全守卫、模型池、云熔断、离线意图与出行筛选，以及本轮新增的 PDF/Word 朗读（13 条单测 + 6 个真实中文文档实测）、离线神经 TTS（9 条单测：sherpa-onnx VITS 中文模型兜底，真实合成实测通过）、记忆向量召回在 sqlite-vec 扩展缺失时的 numpy 余弦兜底（6 条单测，含真实 BGE 模型语义召回）、控件树找字（12 条单测）、找文件搜索根、会话长期记忆与航班开放数据兜底。历史留档（2026-12-17 的 ASR 守卫/路由/智谱 HTTP 定向 41 passed、2026-12-23 的 665 passed）与当前集合重叠，不累加。' },
+  { title: '63 项 Electron 测试通过', desc: '2026-12-29 23:37 复跑 63/63（node --test，逐文件传入 10 个 *.test.cjs）；覆盖后端恢复、会话授权、跨窗口语音所有权、固定动作白名单、路径安全、录屏与后端监督等主进程逻辑。' },
   { title: '九组离线专项通过', desc: '停止词/剪贴板、TTS 降级、watchdog、对话/离线路由、火车筛选、电脑控制、简报调度与统计格式 9 组于 2026-12-18 复跑全部 PASS；专项数量不与 pytest 重复相加。' },
   { title: '隔离临时库 HTTP 17/17 + 安装版运行 API 17/17', desc: '2026-12-18 使用临时 SQLite 与 8011 端口验证日程新增、按日期/关键词查询、409 冲突、force 创建、修改、修改冲突、删除、404/422 与统计；随后对桌面安装版 17 项只读接口冒烟通过（健康、日程、简报分析、热点、站点、音色、TTS 合成、LLM 状态、统计、本地路由健康、Agent 工具/会话、航班配置、ASR 状态），未写正式数据。2026-12-17 的 29 项隔离 HTTP 与 3 项站点解析复测作为当日留档。' },
   { title: '35 项隔离界面检查通过', desc: '2026-12-17 留档：通过真实 Vue 页面与隔离 8012 后端验证日程新增、修改、搜索、冲突取消、删除确认与删后核对、安心模式、介绍、助手空会话、行程与设置；测试数据已清理，未发送真实助手消息、未订票支付。' },

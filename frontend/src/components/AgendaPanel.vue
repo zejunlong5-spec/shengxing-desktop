@@ -197,6 +197,10 @@
               </el-select>
               <el-button type="primary" size="small" :loading="store.flightLoading" class="trip-btn" @click="doFlightQuery">查询机票</el-button>
             </div>
+            <div v-if="toAirportCityHint" class="trip-row airport-hint-row">
+              <span class="trip-label"></span>
+              <span class="muted small">{{ toAirportCityHint }}</span>
+            </div>
             <div class="trip-row">
               <span class="trip-label">携程</span>
               <div class="trip-ctrl" style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
@@ -321,12 +325,18 @@
             <div class="fs-route">
               <div class="fs-leg">
                 <div class="fs-airport">{{ fsAirportLabel(fsDepCode) }}<em v-if="fsRouteCity(fsDepCode)" class="fs-code"> {{ fsDepCode }}</em><em v-if="fsDetail.dep_terminal" class="fs-term"> {{ fsDetail.dep_terminal }}</em></div>
-                <div class="fs-time">{{ fmtHm(fsDetail.scheduled_dep) }}<em v-if="fsDetail.actual_dep && fsDetail.actual_dep !== fsDetail.scheduled_dep" class="fs-actual"> / 实际 {{ fmtHm(fsDetail.actual_dep) }}</em></div>
+                <div class="fs-time">
+                  <template v-if="fsHasTimes">{{ fmtHm(fsDetail.scheduled_dep) }}<em v-if="fsDetail.actual_dep && fsDetail.actual_dep !== fsDetail.scheduled_dep" class="fs-actual"> / 实际 {{ fmtHm(fsDetail.actual_dep) }}</em></template>
+                  <span v-else class="muted small">开放数据没有起降时刻</span>
+                </div>
               </div>
               <div class="fs-arrow">→</div>
               <div class="fs-leg">
                 <div class="fs-airport">{{ fsAirportLabel(fsArrCode) }}<em v-if="fsRouteCity(fsArrCode)" class="fs-code"> {{ fsArrCode }}</em><em v-if="fsDetail.arr_terminal" class="fs-term"> {{ fsDetail.arr_terminal }}</em></div>
-                <div class="fs-time">{{ fmtHm(fsDetail.scheduled_arr) }}<em v-if="fsDetail.actual_arr && fsDetail.actual_arr !== fsDetail.scheduled_arr" class="fs-actual"> / 实际 {{ fmtHm(fsDetail.actual_arr) }}</em></div>
+                <div class="fs-time">
+                  <template v-if="fsHasTimes">{{ fmtHm(fsDetail.scheduled_arr) }}<em v-if="fsDetail.actual_arr && fsDetail.actual_arr !== fsDetail.scheduled_arr" class="fs-actual"> / 实际 {{ fmtHm(fsDetail.actual_arr) }}</em></template>
+                  <span v-else class="muted small">开放数据没有起降时刻</span>
+                </div>
               </div>
             </div>
             <div v-if="hasFsMeta" class="fs-meta">
@@ -357,10 +367,18 @@
             </div>
             <div v-if="store.flightStatus.realtime_location" class="fs-loc">
               📡 实时位置：{{ store.flightStatus.realtime_location.latitude }}, {{ store.flightStatus.realtime_location.longitude }}
-              <span v-if="store.flightStatus.realtime_location.altitude"> · 高度 {{ store.flightStatus.realtime_location.altitude }}</span>
-              <span v-if="store.flightStatus.realtime_location.ground_speed"> · 地速 {{ store.flightStatus.realtime_location.ground_speed }}</span>
+              <span v-if="store.flightStatus.realtime_location.altitude"> · 高度 {{ store.flightStatus.realtime_location.altitude }}<template v-if="fsIsOpen"> 米</template></span>
+              <span v-if="store.flightStatus.realtime_location.ground_speed"> · 地速 {{ store.flightStatus.realtime_location.ground_speed }}<template v-if="fsIsOpen"> 公里/时</template></span>
             </div>
-            <div class="fs-foot muted small">数据来源飞常准 · 更新于 {{ store.flightStatus.fetched_at }}<span v-if="store.flightStatus.cached">（缓存）</span></div>
+            <div v-if="fsIsOpen" class="fs-open">
+              <div v-if="store.flightStatus.spoken" class="fs-open-spoken">{{ store.flightStatus.spoken }}</div>
+              <div v-if="store.flightStatus.remaining_km" class="muted small">
+                离目的地约 {{ store.flightStatus.remaining_km }} 公里<template v-if="fsEtaText"> · 按当前地速估算还要约 {{ fsEtaText }}</template>
+              </div>
+              <div v-if="store.flightStatus.fallback_reason" class="muted small">飞常准当前不可用：{{ store.flightStatus.fallback_reason }}</div>
+              <div v-if="store.flightStatus.limitations" class="muted small">{{ store.flightStatus.limitations }}</div>
+            </div>
+            <div class="fs-foot muted small">数据来源{{ fsSourceLabel }} · 更新于 {{ store.flightStatus.fetched_at }}<span v-if="store.flightStatus.cached">（缓存）</span></div>
           </div>
         </template>
       </section>
@@ -586,7 +604,7 @@ function refreshReport() {
 const LS = (k, d = '') => (typeof localStorage !== 'undefined' && localStorage.getItem(k)) || d
 const fromCountry = ref(LS('trainFromCountry', '中国'))
 const toCountry = ref(LS('trainToCountry', '中国'))
-const fromCity = ref(store.trainFromCity || '')
+const fromCity = ref(store.trainFromCity || store.homeCity || '')
 const toCity = ref(store.trainToCity || '')
 const fromStation = ref(store.trainFromStation || '')
 const toStation = ref(store.trainToStation || '')
@@ -633,8 +651,13 @@ const transitMode = ref('train')
 const airportSubMode = ref('flight')
 const fromAirportCountry = ref('中国')
 const toAirportCountry = ref('中国')
-const fromAirportCity = ref('')
+const fromAirportCity = ref(store.airportFromCity || store.homeCity || '')
 const toAirportCity = ref('')
+// 到达机场城市若为「自动带入」（跟随火车到达 / 系统默认），记下这个自动值；
+// 用户手动改过之后（清空该标记）就不再被自动逻辑覆盖。
+const airportToAuto = ref('')
+// 火车到达城市没有民航机场时的提示（如东莞 → 建议广州/深圳/惠州）
+const toAirportCityHint = ref('')
 const fromAirport = ref('')
 const toAirport = ref('')
 const fromAirports = ref([])
@@ -718,16 +741,30 @@ async function searchAirports(isFrom, keyword = '') {
   const role = isFrom ? 'from' : 'to'
   const seq = ++airportSearchSeq[role]
   const country = isFrom ? fromAirportCountry.value : toAirportCountry.value
+  const city = (isFrom ? fromAirportCity.value : toAirportCity.value) || ''
   airportSearching.value[role] = true
   try {
-    const params = { type: 'airport' }
     const q = String(keyword || '').trim()
-    // 无输入时优先当前国家；有关键词时全球检索，避免国家/城市未选导致无结果。
-    if (!q && country) params.country = country
-    if (q) params.keyword = q
-    const res = await listStations(params)
+    let rows = []
+    // 没输关键词时先列「当前城市的机场」：北京→首都/大兴、上海→虹桥/浦东、成都→双流/天府……
+    // 多机场城市一眼就能选，不会再甩一份全国机场大列表让人翻。
+    // 城市没机场 / 城市为空时，才退回当前国家的机场列表（可继续输入关键词全球搜）。
+    if (!q && city) {
+      rows = await store.fetchAirportsForCity(city, country)
+    }
+    if (!q) {
+      if (!rows.length) {
+        // 无输入时优先当前国家；有关键词时全球检索，避免国家/城市未选导致无结果。
+        const params = { type: 'airport' }
+        if (country) params.country = country
+        const res = await listStations(params)
+        rows = (res.data || []).slice(0, 100)
+      }
+    } else {
+      const res = await listStations({ type: 'airport', keyword: q })
+      rows = (res.data || []).slice(0, 80)
+    }
     if (seq !== airportSearchSeq[role]) return
-    const rows = (res.data || []).slice(0, q ? 80 : 100)
     if (isFrom) fromAirports.value = rows
     else toAirports.value = rows
   } catch {
@@ -739,8 +776,11 @@ async function searchAirports(isFrom, keyword = '') {
 
 async function onAirportDropdownVisible(isFrom, open) {
   if (!open) return
+  const city = (isFrom ? fromAirportCity.value : toAirportCity.value) || ''
   const airports = isFrom ? fromAirports.value : toAirports.value
-  if (!airports.length) await searchAirports(isFrom, '')
+  // 有城市：每次展开都回到「该城市的机场」（避免上次关键词搜索的全局结果残留）；
+  // 没城市且列表为空的才去拉国家列表。
+  if (city || !airports.length) await searchAirports(isFrom, '')
 }
 
 /* ---------- 火车查询日期 ---------- */
@@ -915,6 +955,17 @@ const fsComfortItems = computed(() => {
 })
 const fsBaggage = computed(() => summarizeBaggage(store.flightStatus?.punctuality?.baggage))
 const fsAirline = computed(() => compactAirlineName(fsDetail.value.airline, store.flightStatus?.flight_no))
+// 飞常准不可用（没配 key / 余额不足 / 上游无数据）时，后端会落到免 key 的开放 ADS-B 数据。
+// 这时没有延误/登机口/准点率，来源与边界必须如实显示，不能继续写「数据来源飞常准」。
+const fsIsOpen = computed(() => store.flightStatus?.source === 'open_adsb')
+const fsSourceLabel = computed(() => (fsIsOpen.value ? '开放 ADS-B 数据（adsbdb + adsb.lol）' : '飞常准'))
+const fsHasTimes = computed(() => !!(fsDetail.value.scheduled_dep || fsDetail.value.scheduled_arr))
+const fsEtaText = computed(() => {
+  const m = Number(store.flightStatus?.eta_minutes || 0)
+  if (!m) return ''
+  if (m >= 60) return `${Math.floor(m / 60)} 小时 ${m % 60} 分钟`
+  return `${m} 分钟`
+})
 const fsCities = ref({})
 const fsRouteCity = code => fsCities.value[String(code || '').toUpperCase()] || ''
 const fsAirportLabel = code => {
@@ -968,17 +1019,82 @@ async function onTransitModeChange(mode) {
       store.fetchAirportCities(fromAirportCountry.value),
       store.fetchAirportCities(toAirportCountry.value),
     ])
-    if (!fromAirportCity.value && fromAirportCityOptions.value.length) {
-      fromAirportCity.value = fromAirportCityOptions.value[0].value
-      await onFromAirportCityChange(fromAirportCity.value)
+    const airportCityValues = fromAirportCityOptions.value.map((c) => c.value)
+    const hasFrom = !!fromAirportCity.value && airportCityValues.includes(fromAirportCity.value)
+    if (!hasFrom && airportCityValues.length) {
+      // 出发城市默认跟随「我的城市」（机场城市表里有就用它），否则取列表第一个
+      const home = store.homeCity
+      const pick = (home && airportCityValues.includes(home)) ? home : airportCityValues[0]
+      fromAirportCity.value = pick
+      await onFromAirportCityChange(pick)
+    } else if (fromAirportCity.value && !fromAirports.value.length) {
+      // 已有出发城市：只补拉机场列表，不清掉用户已选的机场
+      fromAirports.value = await store.fetchAirportsForCity(fromAirportCity.value, fromAirportCountry.value)
+      if (!fromAirport.value && fromAirports.value.length) fromAirport.value = fromAirports.value[0].station_name
     }
-    if (!toAirportCity.value && toAirportCityOptions.value.length) {
-      toAirportCity.value = toAirportCityOptions.value[0].value
-      await onToAirportCityChange(toAirportCity.value)
-    }
+    // 到达城市跟随火车票的到达城市（该城市有机场才用；没有就给提示，不默认塞「阿坝」这类首个城市）
+    await syncToAirportCityFromTrain()
   } else {
     await store.fetchTrainCountries(true)
     await store.fetchTrainCities(fromCountry.value)
+  }
+}
+
+// 常见无民航机场城市 → 附近可替代的机场城市（仅用于提示，最终以机场城市表为准）
+const AIRPORT_NEARBY_CITIES = {
+  '东莞': ['广州', '深圳', '惠州'],
+  '佛山': ['广州', '珠海'],
+  '中山': ['珠海', '广州'],
+  '江门': ['珠海', '广州'],
+  '苏州': ['上海', '无锡', '常州'],
+  '嘉兴': ['上海', '杭州'],
+  '绍兴': ['杭州', '宁波'],
+  '湖州': ['杭州'],
+  '潍坊': ['青岛', '济南'],
+  '株洲': ['长沙'],
+  '湘潭': ['长沙'],
+  '廊坊': ['北京', '天津'],
+  '保定': ['北京', '石家庄'],
+}
+function airportCityHintFor(city) {
+  const opts = toAirportCityOptions.value
+  const near = (AIRPORT_NEARBY_CITIES[city] || []).filter((c) => opts.some((o) => o.value === c))
+  return near.length
+    ? `${city}没有民航机场，可改选附近城市：${near.join(' / ')}`
+    : `${city}没有民航机场，请改选有机场的城市`
+}
+
+// 到达城市联动：优先跟随火车票的到达城市；该城市无机场时给提示（提示里附附近机场城市）。
+// 上次自动带入的值（airportToAuto）可被重算；用户手动选过的城市（@change 里清掉标记）不覆盖。
+async function syncToAirportCityFromTrain() {
+  const trainTo = (toCity.value || '').trim()
+  const opts = toAirportCityOptions.value
+  const hasCity = (c) => !!c && opts.some((o) => o.value === c)
+  const auto = !toAirportCity.value || toAirportCity.value === airportToAuto.value
+  if (!auto) return
+  if (hasCity(trainTo)) {
+    if (toAirportCity.value !== trainTo || !toAirports.value.length) {
+      toAirportCity.value = trainTo
+      await onToAirportCityChange(trainTo, true)
+      airportToAuto.value = trainTo
+      toAirportCityHint.value = ''
+    }
+    return
+  }
+  if (trainTo) {
+    toAirportCityHint.value = airportCityHintFor(trainTo)
+    // 清掉上次自动带入的城市（例如「阿坝」），不让它冒充目的地
+    toAirportCity.value = ''
+    toAirport.value = ''
+    toAirports.value = []
+    airportToAuto.value = ''
+    return
+  }
+  toAirportCityHint.value = ''
+  if (!toAirportCity.value && opts.length) {
+    toAirportCity.value = opts[0].value
+    await onToAirportCityChange(toAirportCity.value, true)
+    airportToAuto.value = toAirportCity.value
   }
 }
 
@@ -988,8 +1104,12 @@ async function onFromCountryChange(country) {
   fromCity.value = ''; fromStation.value = ''; fromStations.value = []
   await store.fetchTrainCities(country)
   if (fromTrainCityOptions.value.length) {
-    fromCity.value = fromTrainCityOptions.value[0].value
-    await onFromCityChange(fromCity.value)
+    // 出发城市优先用「我的城市」（该国家有才行），否则取列表第一个
+    const home = store.homeCity
+    const pick = (home && fromTrainCityOptions.value.some((c) => c.value === home))
+      ? home : fromTrainCityOptions.value[0].value
+    fromCity.value = pick
+    await onFromCityChange(pick)
   }
 }
 
@@ -1027,16 +1147,19 @@ async function onFromAirportCityChange(city) {
   fromAirportResolved.value = null
   fromAirports.value = []
   fromAirport.value = ''
+  store.setAirportFromCity(city)
   if (city) {
     fromAirports.value = await store.fetchAirportsForCity(city, fromAirportCountry.value)
     if (fromAirports.value.length) fromAirport.value = fromAirports.value[0].station_name
   }
 }
 
-async function onToAirportCityChange(city) {
+async function onToAirportCityChange(city, auto = false) {
   toAirportResolved.value = null
   toAirports.value = []
   toAirport.value = ''
+  toAirportCityHint.value = ''
+  if (!auto) airportToAuto.value = ''   // 用户手动选的到达城市，下次切 tab 不覆盖
   if (city) {
     toAirports.value = await store.fetchAirportsForCity(city, toAirportCountry.value)
     if (toAirports.value.length) toAirport.value = toAirports.value[0].station_name
@@ -1731,6 +1854,27 @@ watch(() => store.tripVoiceRequest, () => {
   if (agendaReady) consumeStoreTripRequest()
 })
 
+// 设置面板改「我的城市」→ 立刻同步车次/机票的出发城市。
+// AgendaPanel 是常驻组件，fromCity/fromAirportCity 是 setup 时读一次 store 的 ref，
+// 不 watch 的话改完设置这里还停在旧城市（用户看到的就是"改了还是北京"）。
+watch(() => store.trainFromCity, async (v) => {
+  if (!v || v === fromCity.value) return
+  const opts = fromTrainCityOptions.value
+  if (opts.length && !opts.some((c) => c.value === v)) return   // 当前国家没这个城市，不动
+  fromCity.value = v
+  if (opts.length) await onFromCityChange(v)
+})
+
+watch(() => store.airportFromCity, async (v) => {
+  if (!v || v === fromAirportCity.value) return
+  fromAirportCity.value = v
+  fromAirport.value = ''
+  fromAirports.value = []
+  if (transitMode.value !== 'airport') return
+  if (!fromAirportCityOptions.value.length) await store.fetchAirportCities(fromAirportCountry.value)
+  if (fromAirportCityOptions.value.some((c) => c.value === v)) await onFromAirportCityChange(v)
+})
+
 watch(() => store.agendaVisible, async (v) => {
   if (!v) { agendaReady = false; return }
   agendaReady = false
@@ -1749,6 +1893,13 @@ watch(() => store.agendaVisible, async (v) => {
   }
   await store.fetchTrainCities(fromCountry.value)
   await store.fetchTrainCities(toCountry.value)
+  // 「我的城市」= 默认出发地：没存过出发城市（或存的城市已不在当前国家列表里）时回落到它
+  if (store.homeCity && fromTrainCityOptions.value.length
+      && !fromTrainCityOptions.value.some((c) => c.value === fromCity.value)
+      && fromTrainCityOptions.value.some((c) => c.value === store.homeCity)) {
+    fromCity.value = store.homeCity
+    store.setTrainCities(fromCity.value, toCity.value)
+  }
   if (transitMode.value === 'airport') {
     store.fetchAirportCountries(true)
     store.fetchAirportCities(fromAirportCountry.value)
@@ -2002,6 +2153,9 @@ watch(() => store.agendaVisible, (visible) => {
 .fs-baggage-detail p { margin: 2px 0 0; color: #777; overflow-wrap: anywhere; }
 .fs-baggage-note { color: #999 !important; margin-top: 7px !important; }
 .fs-loc { color: #1f6feb; }
+.fs-open { margin-top: 7px; padding: 6px 8px; background: #f6f9ff; border: 1px solid #e3ecfa; border-radius: 5px; line-height: 1.6; }
+.fs-open-spoken { color: #333; font-size: 13px; }
+.fs-open .muted { margin-top: 3px; }
 .fs-foot { margin-top: 8px; color: #999; border-top: 1px dashed #d6e2f0; padding-top: 5px; }
 .flight-item {
   display: flex;

@@ -162,14 +162,18 @@ export const recognizeAsrPartial = (audioBlob) => {
  * 文本转语音（DashScope qwen3-tts，返回音频 Blob）。
  * voice 为空时使用后端默认音色（Cherry）。
  */
-export const synthesizeSpeech = (text, voice, config = {}) => {
+export const synthesizeSpeech = (text, voice, config = {}, opts = {}) => {
   // 朗读语速：设置面板写入 localStorage.tts_rate（如 '+50%'），后端要 float 倍数（0.5–2.0）
   const RATE_MAP = { '-25%': 0.75, '+0%': 1, '+25%': 1.25, '+50%': 1.5, '+75%': 1.75, '+100%': 2 }
   let rate = 1
   try {
     rate = RATE_MAP[localStorage.getItem('tts_rate') || '+0%'] ?? 1
   } catch { /* 非浏览器环境用默认速度 */ }
-  const body = voice ? { text, voice, rate } : { text, rate }
+  // preferLocal：识物/表情/手势这类要「识别到就马上说」的短句，让后端优先本地 SAPI（~0.7s 出声），
+  // 不等 edge-tts（实测网络慢时要 7~11 秒，听起来就像没播报）
+  const body = voice
+    ? { text, voice, rate, ...(opts.preferLocal ? { prefer_local: true } : {}) }
+    : { text, rate, ...(opts.preferLocal ? { prefer_local: true } : {}) }
   return http.post('/voice/synthesize', body, {
     responseType: 'blob',
     timeout: 45000,
@@ -456,4 +460,16 @@ export const detectSignFrame = (frameBase64, classify = true, config = {}) =>
     silent: true,  // 实时流里单帧失败不弹全局 toast
     ...config,
   })
+
+/** 取"已完成的一段手语"的识别结果（后端 30 帧序列模型，31 类）。
+ *  data.new_signs[] = [{ gesture, zh, confidence, frames, duration_ms, source, top3 }]
+ *  data.sentence    = 已拼接的中文句子
+ *  data.current_sign / data.total_completed
+ *  注意：这是"消费型"接口，取走的 sign 不会重复返回。 */
+export const getSignSequence = (config = {}) =>
+  http.get('/sign/sequence', { timeout: 10000, silent: true, ...config })
+
+/** 清空手语序列缓冲（开始新一段对话时调用）。 */
+export const resetSignSequence = (config = {}) =>
+  http.post('/sign/sequence/reset', {}, { timeout: 10000, silent: true, ...config })
 

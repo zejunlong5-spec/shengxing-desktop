@@ -16,6 +16,7 @@ const mocks = vi.hoisted(() => ({
   fetchAirportsForCity: vi.fn(),
   setTrainStations: vi.fn(),
   setTrainCities: vi.fn(),
+  setAirportFromCity: vi.fn(),
   clearTripVoiceRequest: vi.fn(),
   warning: vi.fn(),
   success: vi.fn(),
@@ -59,6 +60,10 @@ const state = reactive({
   searchFlights: mocks.searchFlights,
   setTrainStations: mocks.setTrainStations,
   setTrainCities: mocks.setTrainCities,
+  setAirportFromCity: mocks.setAirportFromCity,
+  homeCity: '',
+  trainFromCity: '',
+  airportFromCity: '',
   clearTripVoiceRequest: mocks.clearTripVoiceRequest,
   closeAgenda: vi.fn(),
 })
@@ -680,5 +685,145 @@ describe('查询失败与部分结果的可见语义', () => {
     expect(alerts.some(title => title && title.includes('部分机场航线查询失败'))).toBe(true)
     expect(text).toContain('MU2503')
     expect(wrapper.find('.flight-error').exists()).toBe(false)
+  })
+})
+
+describe('「我的城市」同步到车次/机票出发城市', () => {
+  beforeEach(() => {
+    state.homeCity = ''
+    state.airportFromCity = ''
+    state.airportCitiesByCountry = {}
+  })
+
+  it('store.trainFromCity 变了（设置里改了我的城市）→ 车次出发城市跟着变', async () => {
+    state.trainCitiesByCountry = { 中国: [{ name: '北京' }, { name: '武汉' }] }
+    state.trainFromCity = '北京'
+    const wrapper = await mountPanel()
+    expect(wrapper.vm.fromCity).toBe('北京')
+
+    state.trainFromCity = '武汉'
+    await nextTick()
+    await new Promise((r) => setTimeout(r, 0))
+    await nextTick()
+
+    expect(wrapper.vm.fromCity).toBe('武汉')
+    expect(mocks.setTrainCities).toHaveBeenCalledWith('武汉', expect.anything())
+  })
+
+  it('空出发城市时用 homeCity 兜底（默认选第一个的旧行为只在无 homeCity 时生效）', async () => {
+    state.trainCitiesByCountry = { 中国: [{ name: '北京' }, { name: '武汉' }] }
+    state.trainFromCity = ''
+    state.homeCity = '武汉'
+    const wrapper = await mountPanel()
+    expect(wrapper.vm.fromCity).toBe('武汉')
+  })
+
+  it('进入机场页：出发城市优先跟随 homeCity', async () => {
+    state.homeCity = '武汉'
+    state.airportCitiesByCountry = { 中国: [{ name: '北京' }, { name: '武汉' }] }
+    const wrapper = await mountPanel()
+    await wrapper.vm.onTransitModeChange('airport')
+    expect(wrapper.vm.fromAirportCity).toBe('武汉')
+    expect(mocks.fetchAirportsForCity).toHaveBeenCalledWith('武汉', '中国')
+  })
+
+  it('homeCity 不在机场城市表里 → 回落列表第一个（不选到无效值）', async () => {
+    state.homeCity = '东莞'
+    state.airportCitiesByCountry = { 中国: [{ name: '北京' }, { name: '武汉' }] }
+    const wrapper = await mountPanel()
+    await wrapper.vm.onTransitModeChange('airport')
+    expect(wrapper.vm.fromAirportCity).toBe('北京')
+  })
+})
+
+describe('机场页到达城市跟随火车到达城市', () => {
+  beforeEach(() => {
+    state.homeCity = '武汉'
+    state.airportFromCity = ''
+    state.trainCitiesByCountry = {
+      中国: [{ name: '北京' }, { name: '武汉' }, { name: '广州' }, { name: '深圳' }, { name: '惠州' }, { name: '东莞' }],
+    }
+    // 机场城市表里没有东莞（东莞无民航机场）—— 这正是用户选「东莞」时要在机场页给提示的场景
+    state.airportCitiesByCountry = {
+      中国: [{ name: '北京' }, { name: '武汉' }, { name: '广州' }, { name: '深圳' }, { name: '惠州' }],
+    }
+    mocks.fetchAirportsForCity.mockImplementation(async (city) => {
+      if (city === '武汉') return [station('武汉', '武汉天河国际机场', 'WUH')]
+      if (city === '广州') return [station('广州', '广州白云国际机场', 'CAN')]
+      return []
+    })
+  })
+
+  it('到达城市有机场 → 机场页到达城市/机场自动跟着火车到达城市', async () => {
+    state.trainToCity = '广州'
+    const wrapper = await mountPanel()
+    await wrapper.vm.onTransitModeChange('airport')
+    expect(wrapper.vm.toAirportCity).toBe('广州')
+    expect(wrapper.vm.toAirport).toBe('广州白云国际机场')
+  })
+
+  it('到达城市没有民航机场（东莞）→ 不默认塞首个城市，给出提示与附近机场城市', async () => {
+    state.trainToCity = '东莞'
+    const wrapper = await mountPanel()
+    await wrapper.vm.onTransitModeChange('airport')
+    expect(wrapper.vm.toAirportCity).toBe('')
+    expect(wrapper.vm.toAirport).toBe('')
+    expect(wrapper.vm.toAirportCityHint).toContain('东莞没有民航机场')
+    expect(wrapper.vm.toAirportCityHint).toContain('广州')
+    expect(wrapper.vm.toAirportCityHint).toContain('深圳')
+  })
+
+  it('用户手动选过到达城市后，再切回机场页不覆盖他的选择', async () => {
+    state.trainToCity = '广州'
+    const wrapper = await mountPanel()
+    await wrapper.vm.onTransitModeChange('airport')
+    expect(wrapper.vm.toAirportCity).toBe('广州')
+    wrapper.vm.toAirportCity = '深圳'                // LetterSelect v-model 先更新
+    await wrapper.vm.onToAirportCityChange('深圳')   // 用户手动改
+    await wrapper.vm.onTransitModeChange('airport')
+    expect(wrapper.vm.toAirportCity).toBe('深圳')
+    expect(wrapper.vm.toAirportCityHint).toBe('')
+  })
+})
+
+describe('机场下拉：多机场城市直接列出该城市的机场', () => {
+  beforeEach(() => {
+    state.homeCity = '北京'
+    state.airportFromCity = ''
+    state.trainToCity = ''
+    state.airportCitiesByCountry = { 中国: [{ name: '北京' }, { name: '武汉' }] }
+    mocks.fetchAirportsForCity.mockImplementation(async (city) => {
+      if (city === '北京') {
+        return [station('北京', '北京首都国际机场', 'PEK'), station('北京', '北京大兴国际机场', 'PKX')]
+      }
+      if (city === '武汉') return [station('武汉', '武汉天河国际机场', 'WUH')]
+      return []
+    })
+  })
+
+  it('城市=北京（两个机场）→ 展开下拉只列首都/大兴，不再甩全国机场大列表；输入关键词仍全球搜', async () => {
+    const wrapper = await mountPanel()
+    await wrapper.vm.onTransitModeChange('airport')
+    expect(wrapper.vm.fromAirportCity).toBe('北京')
+
+    mocks.listStations.mockClear()
+    await wrapper.vm.onAirportDropdownVisible(true, true)
+    expect(wrapper.vm.fromAirportOptions.map((o) => o.label)).toEqual([
+      '北京首都国际机场（PEK）',
+      '北京大兴国际机场（PKX）',
+    ])
+    expect(mocks.listStations).not.toHaveBeenCalled()
+
+    await wrapper.vm.searchAirports(true, '大兴')
+    expect(mocks.listStations).toHaveBeenLastCalledWith({ type: 'airport', keyword: '大兴' })
+  })
+
+  it('清空关键词再查（remote-method 传空串）→ 回到当前城市的机场，不是全国列表', async () => {
+    const wrapper = await mountPanel()
+    await wrapper.vm.onTransitModeChange('airport')
+    mocks.listStations.mockClear()
+    await wrapper.vm.searchAirports(true, '')
+    expect(mocks.listStations).not.toHaveBeenCalled()
+    expect(wrapper.vm.fromAirportOptions.map((o) => o.value)).toEqual(['北京首都国际机场', '北京大兴国际机场'])
   })
 })
