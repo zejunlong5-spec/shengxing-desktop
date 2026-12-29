@@ -63,6 +63,8 @@ describe('useWakeWord wake variants', () => {
     expect(config.keywords[0].matches.some((m) => (
       m.tokens.join(' ') === 'x iǎo x iǎo b àn'
     ))).toBe(true)
+    // 0.15 会漏掉带逗号停顿的「小伴，明天下午三点提醒我开会」（得分 0.12~0.15），回归锁到 0.10
+    expect(config.keywords[0].threshold).toBe(0.1)
     expect(config.keywords[1].label).toBe('__stop__')
     wake.stop()
   })
