@@ -46,6 +46,15 @@ RETRY_PROMPT = (
 
 _UNRELIABLE_FALLBACK = "我没看清屏幕上的具体文字，可以把要读的窗口放大或停留在那个页面，再让我读一次。"
 
+# 完整读屏（mode="full"）：把 OCR 按阅读顺序重排后的全部文字读出来，不概括、不省略。
+# 上限避免一张密密麻麻的代码/表格读上十分钟；超出时在结尾如实提示先读到这里。
+_FULL_READ_LIMIT = 1500
+FULL_READ_PROMPT = (
+    "这是一张电脑屏幕截图。请把画面上所有能看清的文字按从上到下、从左到右的顺序逐字读出来，"
+    "不要概括、不要省略、不要改写、不要补充不存在的内容。保留数字和关键标点。"
+    "忽略桌宠、悬浮球等悬浮图标。看不清的字就说“看不清”，不要猜。不要念网址。"
+)
+
 # 这些是旧模板幻觉里的典型片段；只有重复出现时才判定，避免误伤正常描述。
 _TEMPLATE_MARKERS = (
     "这类提示信息", "数据或结论", "几个标题", "页面底部有一个提醒",
@@ -343,6 +352,8 @@ class ReadScreenReq(BaseModel):
     image: str = Field(..., description="屏幕截图的 base64（可带 data: 前缀）")
     prompt: str = Field("", description="可选，自定义提取要求；为空用默认提示词")
     provider: str = Field("zhipu", description="视觉模型供应商，默认 zhipu（用 ZHIPU_API_KEY）")
+    # summary：概括要点（默认，兼容旧调用）；full：把屏幕上能看清的文字完整读一遍（不概括、不省略）
+    mode: str = Field("summary", description="summary=概括要点；full=完整读出屏幕文字")
 
 
 @router.post("/read-screen")
@@ -359,9 +370,39 @@ async def read_screen(req: ReadScreenReq):
         raise HTTPException(status_code=400, detail="图片过大，请缩小后再试")
     prompt = (req.prompt or "").strip() or DEFAULT_PROMPT
     provider = (req.provider or "zhipu").strip().lower()
+    mode = (req.mode or "summary").strip().lower()
 
     # ── Phase 1: 本地 RapidOCR（零成本） ──
     ocr_text = await _try_ocr_local(image_bytes)
+
+    # ── 完整读屏：把 OCR 全文直接读出来（零额外成本、零 LLM 幻觉、不概括不省略） ──
+    if mode == "full":
+        if ocr_text and re.search(r"[\w\u4e00-\u9fff]", ocr_text):
+            joined = _compact_ocr_text(ocr_text, limit=100000)
+            truncated = len(joined) > _FULL_READ_LIMIT
+            text = joined[:_FULL_READ_LIMIT].rstrip("，,、 ")
+            if truncated:
+                text = (text or joined[:10]) + "。屏幕上内容比较多，先读到这里。"
+            logger.info(f"完整读屏: RapidOCR 全文 {len(joined)} chars → 读取 {len(text)} chars")
+            return {"status": "ok", "data": {
+                "text": text, "source": "ocr_local_full", "truncated": truncated,
+            }}
+        # OCR 没认出字（图片型页面/纯图像）：让视觉模型逐字读一遍
+        logger.info(f"完整读屏: OCR 未命中 → fallback VLM 逐字读 (provider={provider})")
+        try:
+            text = await chat_with_image(
+                img, FULL_READ_PROMPT, provider=provider, temperature=0.0, max_tokens=900
+            )
+        except RuntimeError as e:
+            raise HTTPException(status_code=503, detail=str(e))
+        except Exception:
+            logger.exception("完整读屏：视觉模型调用失败")
+            raise HTTPException(status_code=502, detail="没能看清屏幕内容，换个页面再试试")
+        text = _clean_tech_words((text or "").strip())
+        if not text:
+            text = _UNRELIABLE_FALLBACK
+        return {"status": "ok", "data": {"text": text, "source": "vlm_cloud_full", "truncated": False}}
+
     if ocr_text and len(ocr_text.strip()) >= 30:
         # OCR 识别出足够文字 → 用 LLM 轻量润色（glm-5.3-flash token 极少）
         logger.info(f"屏幕读取: RapidOCR 命中 ({len(ocr_text)} chars) → LLM 润色")
@@ -693,4 +734,85 @@ async def recognize_object(req: RecognizeObjectReq):
     raise HTTPException(
         status_code=503,
         detail="识物需要联网调用视觉大模型，现在连不上，请检查网络后再试",
+    )
+
+
+# ── 识屏（识别屏幕上是什么：软件/界面/图片/物体，不是逐字念屏上文字） ──────────
+# 与「读屏」分工：读屏 = 把屏幕上的字读出来（/read-screen）；
+# 识屏 = 用一句话说清屏幕上是哪个软件、什么界面/画面、有什么东西（/recognize-screen）。
+class RecognizeScreenReq(BaseModel):
+    image: str = Field(..., description="屏幕截图的 base64（可带 data: 前缀）")
+
+
+SCREEN_RECOGNIZE_PROMPT = (
+    "你是给视障人士和老年人用的识屏助手。请用简短自然的中文口语说清这张电脑屏幕截图里是什么东西。"
+    "先说这是哪个软件或什么类型的界面（例如聊天窗口、网页、文档、表格、图片、视频、设置页面、桌面）；"
+    "再说屏幕上最主要的区域、画面或东西是什么（例如正在和一个朋友聊天、页面中间是一张猫的图片、"
+    "表格里是一份课程表、弹出了一个提示框）；如果屏幕上有具体的物品、人物或场景，也说出来是什么。"
+    "只依据画面实际能看到的内容，看不清或不确定就说不确定，不要编造。不要逐字念整屏文字，不要分点，"
+    "不要念网址，不要出现英文单词或缩写。100字以内。"
+)
+
+
+@router.post("/recognize-screen")
+async def recognize_screen(req: RecognizeScreenReq):
+    img = (req.image or "").strip()
+    data_url = None
+    if img.startswith("data:"):
+        data_url = img
+        img = img.split(",", 1)[-1]
+    try:
+        image_bytes = base64.b64decode(img, validate=True)
+    except (binascii.Error, ValueError):
+        raise HTTPException(status_code=400, detail="图片数据不合法")
+    if len(img) > _MAX_IMAGE_B64:
+        raise HTTPException(status_code=400, detail="图片过大，请缩小后再试")
+
+    # 1) 云端视觉大模型识屏（默认 glm-4v-flash 免费额度）
+    try:
+        b64_for_model = data_url or ("data:image/jpeg;base64," + img)
+        vtext = await chat_with_image(
+            b64_for_model, SCREEN_RECOGNIZE_PROMPT, provider="zhipu", temperature=0.1, max_tokens=260
+        )
+        vtext = _clean_tech_words((vtext or "").strip())
+        if vtext and not _looks_unreliable_vision_text(vtext):
+            return {
+                "status": "ok",
+                "data": {"kind": "screen", "text": vtext[:500], "source": "vlm_cloud"},
+            }
+        logger.warning("识屏视觉模型输出为空或疑似套模板，改走本地离线兜底")
+    except Exception as e:  # noqa: BLE001
+        logger.warning(f"识屏视觉模型调用失败，改走本地离线兜底: {e}")
+
+    # 2) 本地离线兜底：YOLOX 物品/场景 + OCR 摘要线索
+    scene = await asyncio.to_thread(_describe_scene_local, image_bytes)
+    ocr_text = await _try_ocr_local(image_bytes)
+    ocr_part = _compact_ocr_text(ocr_text, limit=140) if ocr_text else ""
+    if scene and scene.get("available"):
+        text = scene.get("text") or ""
+        if ocr_part:
+            text = f"{text}屏幕上能看清的文字有：{ocr_part}"
+        items = scene.get("items") or []
+        source = "local_detect" if items else "local_scene"
+        if ocr_part:
+            source += "+ocr"
+        return {
+            "status": "ok",
+            "data": {
+                "kind": "screen", "text": text[:500], "source": source,
+                "items": items, "brightness": scene.get("brightness"), "color": scene.get("color"),
+            },
+        }
+    if ocr_part:
+        return {
+            "status": "ok",
+            "data": {
+                "kind": "screen",
+                "text": "识屏需要联网，先读出屏幕上能看清的文字：" + ocr_part,
+                "source": "ocr_local_fallback",
+            },
+        }
+    raise HTTPException(
+        status_code=503,
+        detail="识屏需要联网调用视觉大模型，现在连不上，请检查网络后再试",
     )

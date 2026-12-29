@@ -103,3 +103,29 @@ test('没有任何视频数据时不留下空录制文件', async () => {
     fs.rmSync(dir, { recursive: true, force: true })
   }
 })
+
+test('start({source}) 把选屏器选中的窗口记到本次录制上', async () => {
+  const { recorder, dir } = await harness()
+  try {
+    const started = await recorder.start({ source: { id: 'window:123:0', name: '记事本' } })
+    assert.equal(started.ok, true, started.error)
+    const rec = recorder.current
+    assert.deepEqual(rec.source, { id: 'window:123:0', name: '记事本' })
+    await recorder.stop()
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('_chooseSource 优先使用选中的来源；否则退回 captureSource / 主屏', async () => {
+  let fallbackCalls = 0
+  const recorder = new ScreenRecorder({
+    captureSource: async () => { fallbackCalls += 1; return { id: 'screen:fallback', name: '主屏' } },
+  })
+  const chosen = await recorder._chooseSource({ source: { id: 'window:9:0', name: '浏览器' } })
+  assert.equal(chosen.id, 'window:9:0')
+  assert.equal(fallbackCalls, 0)
+  const fallback = await recorder._chooseSource({})
+  assert.equal(fallback.id, 'screen:fallback')
+  assert.equal(fallbackCalls, 1)
+})

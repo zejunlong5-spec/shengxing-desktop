@@ -1818,30 +1818,199 @@ function startClipboardWatch() {
   }, 1500)
 }
 
-// ── 屏幕读取：截当前主屏 → JPEG base64，交给后端视觉模型提取关键信息 ──
-ipcMain.handle('screen:capture', async () => {
-  try {
-    const primary = screen.getPrimaryDisplay()
-    // desktopCapturer 的 thumbnailSize 使用物理像素。高分屏若只传逻辑尺寸，
-    // 会把 150% 缩放下的文字主动缩小 1.5 倍，视觉模型更容易漏字/猜内容。
-    const scale = primary.scaleFactor || 1
-    const { width: logicalW, height: logicalH } = primary.size || primary.workAreaSize
-    const width = Math.round(logicalW * scale)
-    const height = Math.round(logicalH * scale)
-    const sources = await desktopCapturer.getSources({
-      types: ['screen'],
-      thumbnailSize: { width, height },
+// ── 屏幕取图 / 选屏器：截图、录屏、读屏、识屏统一先选“全屏 / 某个屏幕 / 某个窗口” ──
+// 选屏器是独立小窗口（picker.html），由 pickCaptureSource(purpose) 打开，
+// 返回 {ok:true, source:{id,name,kind}} 或 {ok:false, cancelled:true}。
+let capturePicker = null // { purpose, sources, resolve, win }
+
+function finishCapturePicker(result) {
+  const cur = capturePicker
+  if (!cur) return
+  capturePicker = null
+  try { if (cur.win && !cur.win.isDestroyed()) cur.win.hide() } catch (_) {}
+  try { if (cur.win && !cur.win.isDestroyed()) cur.win.close() } catch (_) {}
+  // 等隐藏/关闭先落到屏幕再开始截屏，避免“全屏”截图把选屏器自己也截进去
+  setTimeout(() => {
+    try { cur.resolve(result ? { ok: true, source: result } : { ok: false, cancelled: true }) } catch (_) {}
+  }, 90)
+}
+
+async function listCaptureSourcesForPicker() {
+  const primary = screen.getPrimaryDisplay()
+  const scale = primary.scaleFactor || 1
+  const { width: lw, height: lh } = primary.size || primary.workAreaSize
+  const width = Math.max(320, Math.round(lw * scale * 0.35))
+  const height = Math.max(200, Math.round(lh * scale * 0.35))
+  const sources = await desktopCapturer.getSources({
+    types: ['screen', 'window'],
+    thumbnailSize: { width, height },
+    fetchWindowIcons: true,
+  })
+  const primaryId = String(primary.id)
+  const screenCount = sources.filter(s => String(s.id || '').startsWith('screen:')).length
+  const list = []
+  for (const s of sources) {
+    const id = String(s.id || '')
+    if (!id) continue
+    const isScreen = id.startsWith('screen:')
+    const rawName = String(s.name || '').trim()
+    if (!isScreen) {
+      if (!rawName) continue
+      // 不把桌宠自己和选屏器自己列进去
+      if (rawName === '小伴' || rawName.startsWith('声行 · 选择要')) continue
+    }
+    let displayId = ''
+    try { displayId = String(s.display_id || '') } catch (_) {}
+    const isPrimary = isScreen && (displayId === primaryId || (!displayId && screenCount === 1))
+    list.push({
+      id,
+      kind: isScreen ? 'screen' : 'window',
+      name: isScreen ? (isPrimary ? '整个屏幕（主屏幕）' : `扩展屏幕 ${displayId || ''}`.trim()) : rawName.slice(0, 80),
+      primary: isPrimary,
+      thumbnail: s.thumbnail && !s.thumbnail.isEmpty() ? s.thumbnail.toDataURL() : '',
+      icon: !isScreen && s.appIcon && !s.appIcon.isEmpty() ? s.appIcon.toDataURL() : '',
     })
-    if (!sources.length) throw new Error('没找到屏幕')
-    const source = sources.find(s => String(s.display_id) === String(primary.id)) || sources[0]
-    const size = source.thumbnail.getSize()
-    diag(`screen:capture display=${primary.id} scale=${scale} requested=${width}x${height} actual=${size.width}x${size.height}`)
+  }
+  list.sort((a, b) => Number(b.primary) - Number(a.primary) || (a.kind === b.kind ? 0 : (a.kind === 'screen' ? -1 : 1)))
+  return list
+}
+
+function pickCaptureSource(purpose = '操作') {
+  const label = String(purpose || '操作').replace(/[^\u4e00-\u9fa5A-Za-z0-9]/g, '').slice(0, 8) || '操作'
+  return new Promise((resolve) => {
+    let settled = false
+    const settle = (v) => { if (settled) return; settled = true; try { resolve(v) } catch (_) {} }
+    ;(async () => {
+      try {
+        if (capturePicker) finishCapturePicker(null)
+        const sources = await listCaptureSourcesForPicker()
+        const win = new BrowserWindow({
+          width: 780,
+          height: 580,
+          minWidth: 620,
+          minHeight: 430,
+          title: `声行 · 选择要${label}的屏幕或窗口`,
+          icon: path.join(__dirname, 'app-icon.ico'),
+          backgroundColor: '#0b1220',
+          autoHideMenuBar: true,
+          alwaysOnTop: true,
+          show: false,
+          webPreferences: {
+            contextIsolation: true,
+            nodeIntegration: false,
+            sandbox: true,
+            preload: path.join(__dirname, 'preload.cjs'),
+          },
+        })
+        capturePicker = { purpose: label, sources, resolve: settle, win }
+        win.on('closed', () => {
+          if (capturePicker && capturePicker.win === win) finishCapturePicker(null)
+        })
+        win.webContents.setWindowOpenHandler(() => ({ action: 'deny' }))
+        win.webContents.on('will-navigate', (event) => event.preventDefault())
+        const devUrl = process.env.ELECTRON_RENDERER_URL
+        if (devUrl) await win.loadURL(devUrl.replace(/\/+$/, '') + '/picker.html')
+        else await win.loadFile(path.join(__dirname, '..', 'dist', 'picker.html'))
+        if (capturePicker && capturePicker.win === win && !win.isDestroyed()) {
+          win.show()
+          win.focus()
+          diag(`picker opened purpose=${label} sources=${sources.length}`)
+        }
+      } catch (e) {
+        diag('pickCaptureSource err: ' + (e && e.stack ? e.stack : e))
+        if (capturePicker && capturePicker.resolve === settle) finishCapturePicker(null)
+        else settle({ ok: false, cancelled: true, error: '打开选屏窗口失败：' + String(e && e.message || e) })
+      }
+    })()
+  })
+}
+
+ipcMain.handle('screen:pick-source', async (_e, purpose) => pickCaptureSource(purpose))
+ipcMain.handle('picker:list-sources', async () => {
+  const cur = capturePicker
+  if (!cur) return { ok: false, cancelled: true, purpose: '', sources: [] }
+  return { ok: true, purpose: cur.purpose, sources: cur.sources.map(s => ({ ...s })) }
+})
+ipcMain.handle('picker:select', (_e, id) => {
+  const cur = capturePicker
+  if (!cur) return { ok: false, cancelled: true }
+  const found = (cur.sources || []).find(s => s.id === String(id || ''))
+  if (!found) return { ok: false, error: '没有找到所选屏幕或窗口' }
+  finishCapturePicker({ id: found.id, name: found.name, kind: found.kind })
+  return { ok: true }
+})
+ipcMain.on('picker:cancel', () => finishCapturePicker(null))
+
+// 取图：不传 sourceId → 主屏整屏 JPEG；传 {sourceId} → 指定屏幕或窗口（按该来源成像）
+async function grabSourceImage(payload = {}, format = 'jpeg') {
+  const primary = screen.getPrimaryDisplay()
+  // desktopCapturer 的 thumbnailSize 使用物理像素。高分屏若只传逻辑尺寸，
+  // 会把 150% 缩放下的文字主动缩小 1.5 倍，视觉模型更容易漏字/猜内容。
+  const scale = primary.scaleFactor || 1
+  const { width: logicalW, height: logicalH } = primary.size || primary.workAreaSize
+  const fullW = Math.round(logicalW * scale)
+  const fullH = Math.round(logicalH * scale)
+  const sourceId = payload && typeof payload === 'object' && payload.sourceId ? String(payload.sourceId) : ''
+  const isWindow = sourceId.startsWith('window:')
+  const types = sourceId ? (isWindow ? ['window'] : ['screen']) : ['screen']
+  // 窗口来源只拉窗口列表；单窗口封顶 2560×1600，避免多窗口按 4K 缩略图占满内存
+  const thumbW = sourceId ? Math.min(fullW, 2560) : fullW
+  const thumbH = sourceId ? Math.min(fullH, 1600) : fullH
+  const sources = await desktopCapturer.getSources({
+    types,
+    thumbnailSize: { width: thumbW, height: thumbH },
+  })
+  if (!sources.length) throw new Error(sourceId ? '所选窗口已经关闭，请重新选择' : '没找到屏幕')
+  let source = null
+  if (sourceId) source = sources.find(s => String(s.id) === sourceId)
+  else source = sources.find(s => String(s.display_id) === String(primary.id)) || sources[0]
+  if (!source) throw new Error('所选窗口已经关闭，请重新选择')
+  const size = source.thumbnail.getSize()
+  const image = format === 'png' ? source.thumbnail.toPNG() : source.thumbnail.toJPEG(80)
+  return { source, size, image }
+}
+
+const captureWithSource = async (payload = {}, format = 'png') => {
+  try {
+    const { source, size, image } = await grabSourceImage(payload, format)
+    return {
+      ok: true,
+      image: image.toString('base64'),
+      width: size.width,
+      height: size.height,
+      name: String(source.name || ''),
+    }
+  } catch (e) {
+    return { ok: false, error: String(e && e.message || e) }
+  }
+}
+
+const resolveSourceMeta = async (payload = {}) => {
+  const sourceId = payload && payload.sourceId ? String(payload.sourceId) : ''
+  if (!sourceId) return null
+  const types = sourceId.startsWith('window:') ? ['window'] : ['screen']
+  const sources = await desktopCapturer.getSources({
+    types,
+    thumbnailSize: { width: 1, height: 1 },
+    fetchWindowIcons: false,
+  })
+  const found = sources.find(s => String(s.id) === sourceId)
+  if (!found) throw new Error('所选窗口已经关闭，请重新选择')
+  return { id: String(found.id), name: String(found.name || '所选窗口') }
+}
+
+ipcMain.handle('screen:capture', async (_event, options = {}) => {
+  try {
+    const picked = options && typeof options === 'object' ? options : {}
+    const { source, size, image } = await grabSourceImage(picked, 'jpeg')
+    diag(`screen:capture source=${source.id} actual=${size.width}x${size.height} name=${String(source.name || '').slice(0, 40)}`)
     // JPEG 质量 80：保留足够文字边缘，体积仍远低于接口 8MB base64 上限。
     return {
       ok: true,
-      image: source.thumbnail.toJPEG(80).toString('base64'),
+      image: image.toString('base64'),
       width: size.width,
       height: size.height,
+      name: String(source.name || ''),
     }
   } catch (e) {
     return { ok: false, error: String(e && e.message || e) }
@@ -1849,7 +2018,7 @@ ipcMain.handle('screen:capture', async () => {
 })
 
 // ── 安全电脑控制：音量 / 媒体键 / 截屏保存 / 固定应用白名单 ──────────
-registerComputerControlIpc({ app, diag })
+registerComputerControlIpc({ app, diag, pickCaptureSource, captureWithSource, resolveSourceMeta })
 
 // ── 桌宠状态转发：主窗口语音状态 → pet 切形象状态 ─────────────────
 ipcMain.on('pet:set-state', (_evt, state) => {

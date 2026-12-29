@@ -20,7 +20,7 @@ Windows 桌面端（桌宠「小伴」+ 语音优先）。出门前一句话查�
 | 查票编排 | 一句话串联查车次/航班、天气，并经确认写入日程/提醒 | 能查单项信息，跨应用串联与写回日程能力因机型/助手而异 | 不查票，只读屏 | 12306 适老版查票购票强、高德找路导航强，但不与个人日程/提醒串联 |
 | 桌面常开 | 桌宠常驻桌面、托盘/快捷键入口，不用先找 App | 随身可用，但需拿起/解锁手机 | 随系统常开，覆盖全部桌面软件 | 手机端使用，路上场景更合适 |
 | 写入确认 | 新增/修改/删除日程先展示具体目标与参数、确认后才写入，防误操作 | 写入确认方式因助手而异 | 不负责业务写入确认 | 购票支付有官方确认流程，不涉及日程写入 |
-| 读屏 | 提供网页朗读、读屏幕摘要等辅助，**不替代读屏器** | 有语音反馈，不替代系统读屏 | 系统级读屏，覆盖最全，是视障用户的基础工具 | 依赖手机系统读屏/无障碍功能 |
+| 读屏 / 识屏 | 提供网页朗读、读屏幕完整文字、小伴识屏（说出屏幕上是什么软件/界面/画面）等辅助，**不替代读屏器** | 有语音反馈，不替代系统读屏 | 系统级读屏，覆盖最全，是视障用户的基础工具 | 依赖手机系统读屏/无障碍功能 |
 
 一句话：读屏解决「听见界面」，手机助手与官方适老版解决「路上随身办」，声行补的是「在家/出门前，在桌面上用一句话把查询与日程确认串起来」这一段。
 
@@ -60,6 +60,9 @@ Windows 桌面端（桌宠「小伴」+ 语音优先）。出门前一句话查�
 | 🧑‍🤝‍🧑 **AgentTeam（开发期工程保障）** | 仓库内 `agent-team/skills/` 18 个 Skill 目录（2026-12-28 核对）；是开发过程工具，不是用户功能，详见下文压缩说明 |
 | 🧠 **语义记忆** | 自动从对话里抽取稳定信息（家/公司/学校、常坐车次航班、家人、身高体重生日、过敏忌口、语速偏好、方言、紧急联系人与带关系的电话）；召回为**本地语义向量 + FTS5 双路合并去重**——本地 BGE-small-zh-v1.5（ONNX int8，模型随包 `models/bge_small_zh/`，零密钥零联网，CPU 约 3ms/条）优先，命中带余弦相似度并按阈值 0.40 过滤无关记忆；云端智谱 embedding-3 仅在本地模型缺失时兜底（2026-12-29 实测该账号 embedding 返回 HTTP 429「余额不足或无可用资源包」）；**2026-12-29 新增会话长期记忆**：跨会话检索历史对话（`agent/session_memory.py`，向量存 `chat_message_vec_local`），问「我上次说过什么」不再只靠当前会话；「功能中心 → 记忆向量」面板可搜索 / 查看 / 删除 / 重建索引 |
 | 流式语音 | WebSocket 流式 ASR（FunASR 两层引擎，失败回退批处理）；听障实时字幕另走独立窗口 + 分片 `/asr-partial` / 整句 `/asr?raw=1` |
+| 💬 **回复流式气泡（2026-12-30）** | 小伴对话改走 `/api/agent/chat/stream`（SSE）：气泡边生成边刷新（≥80ms 节流），第一个字出来就显示，不用等整段想完；生成完再用权威完整回复统一朗读（不逐字念）；取消或中途中断保留已显示的部分；仅网络层异常或服务端明确 http 错误才回退非流式，避免工具副作用重复 |
+| 🖼️ **小伴识屏（2026-12-30）** | 说「识屏」或右键菜单「识屏（看看屏幕上是什么）」→ 说清当前是什么软件、界面或画面（`/api/vision/recognize-screen`：视觉模型 → 本地场景检测+OCR → 仅 OCR 三层降级，全失败才如实报错），结果气泡+语音同步播报；**与读屏不同**：读屏是把屏幕文字**完整读一遍**（`mode=full`：本地 OCR 全文最多 1500 字，超出截断并提示；无 OCR 时走视觉模型全文朗读），识屏是说出「屏幕上是什么」 |
+| 🪟 **截屏/录屏/读屏/识屏统一选屏 + 语音确认（2026-12-30）** | 右键菜单/主界面快捷项点这四项，先弹独立「选屏器」窗口（主屏/扩展屏/各窗口缩略图+图标+名称，主屏排第一并标「主屏幕」，Esc 或取消不执行；不列出小伴自己与选屏器），选中全屏或某个窗口后才开始；语音触发时若没说清操作（如「看看屏幕」）先追问读屏还是识屏，没说清全屏还是窗口先追问范围，再复述「我这就……可以吗？」得到确认才真正执行；所选窗口中途关掉会如实提示「所选窗口已经关闭，请重新选择」 |
 
 主线功能是语音日程（带写入确认）、出门前出行查询编排、安心模式/消息回听与桌宠入口。手语识别、表情识别、工作流录制、新闻等属**探索/实验能力**，不作为本次申报的主线能力（手语不等同中国手语，见设计边界）。手语识别、表情识别与识物统一放在**功能中心打开的独立窗口**（`vision.html`）里：识别时仍可正常使用声行主界面，关掉独立窗口不影响主程序。表情/手势识别到时，桌宠小伴**气泡 + 语音同步说话**（不是只弹气泡）。
 
@@ -73,7 +76,7 @@ Windows 桌面端（桌宠「小伴」+ 语音优先）。出门前一句话查�
 |---|---|---|
 | 语音日程（含写回确认） | 说话 → 确认 → 写入 | 已实跑 |
 | 出门前查车次/航班/天气 | 一句话串联 | 已实跑（12306 实时余票、飞猪实时航班、Open-Meteo 实时天气） |
-| 读屏（整页朗读） | 快捷键触发 | 已实跑，本地 OCR 4.2–4.9s、302 字 |
+| 读屏（整页/全屏文字完整朗读） | 桌宠说「读屏」或右键菜单，先选全屏/窗口并确认 | 已实跑：`mode=full` 完整读屏（2026-12-30 端到端验证）；**小伴识屏**（说出屏幕上是什么）同日上线 |
 | **屏幕找字（说出按钮在哪）** | 「帮我找屏幕上的确定」 | 本轮新增，实测「确定」→ 屏幕偏左 |
 | **无障碍设施搜索** | 「附近有无障碍卫生间」 | 本轮新增，武汉实测返回「无障碍洗手间（中核世纪广场）」等 3 条 |
 | 公交换乘口语播报 | 「怎么坐公交去黄鹤楼」 | 本轮新增，武汉站→黄鹤楼 69 分钟 / 5 号线 15 站 / ¥5 |
@@ -141,6 +144,7 @@ AgentTeam 是开发期用 AI 辅助巡检/整理的工程保障手段，不占�
 | 离线神经 TTS + 昵称/清理（v37） | **2026-12-29 23:10–23:28**：① `sherpa_onnx 2.0.3` + `onnxruntime 1.32.0` 早已在打包运行时里却从没被后端用过——新增 `calendar_backend/offline_tts.py`（VITS 中文模型 `vits-zh-hf-fanchen-C`：115.65MB ONNX + lexicon/tokens/3 个 fst + jieba dict，18 文件 118.2MB，Apache-2.0 k2-fsa/sherpa-onnx，放 `models/` 不进 git 随包走），插进 `tts.py` 在 edge-tts / DashScope 之后、SAPI 之前当第 3 层：超 80 字 / 缺模型 / 失败自动落 SAPI；实测（2 线程 CPU）首句含加载 1.6–1.96s、12–21 字 0.7–1.6s、68 字 4.87s；新增 `tests/test_offline_tts.py` 9 条单测（含真模型合成）；② 真库 `user_memory` 昵称改为「小泽」并 reindex 8 条（不写死代码：别人装是空库，说「叫我XX」由 `agent/memory.py` 自学习）；③ 清掉两份残留 `calendar.db`（1,163,264B / 946,176B，已移至 `%TEMP%\sx_stray_db_backup`）；④ 打包闸门加 `sherpa_onnx` + `offline_tts.model_files_ok()` 断言。v37 部署验收：部署版 `synthesize_wav` 1.62s / 65,992B RIFF；模拟 edge 失败时 0.71s 走离线合成而非 SAPI；126 字自动跳过离线直落 SAPI |
 | 记忆向量修复（v38） | **2026-12-29 23:33–23:45**：交付前排查发现「本地语义向量」在安装版里**整条失效**——`sqlite-vec` 从未写进 `requirements.txt`，打包源 `package-python-runtime/Lib/site-packages/sqlite_vec/` 只剩 `__pycache__`（`__init__.py` 与 `vec0.dll` 丢失），`_query_vec` 直接返回 None，安装版只剩 FTS5 字面匹配；`/api/memory/status` 却仍硬编码上报 `sqlite-vec (cosine)`。修法：① 把 `sqlite_vec` 0.1.9（MIT/Apache）补回打包源并在 `requirements.txt` 钉 `sqlite-vec==0.1.9`；② `agent/memory.py::_query_vec` 增加 numpy 纯 Python 余弦兜底（字段/排序与扩展路径一致），扩展再丢也不静默失效；③ `/api/memory/status` 与 `/api/memory/search` 的 backend 字段改为实测上报；④ 打包闸门新增「`sqlite_vec` 真加载 + 真算一次 `vec_distance_cosine`」；⑤ 删掉 VITS 模型目录里上游自带的 export 脚本（曾被依赖体检当成必需模块 `onnx`/`torch` 报阻断）。新增 `tests/test_memory_vec_fallback.py` 6 条。全量 **1055 passed / 85.23s**；`dep_audit` 阻断 0 警告 0；v38 已打包部署：包内 `vec0.dll` 就位、闸门 PASS 含「记忆向量(sqlite-vec 真加载+余弦)」，部署版 `/api/memory/status` backend=`sqlite-vec (cosine)`、`/api/memory/search`「我喜欢坐什么样的位置」→ `preference/seat=靠窗` sim 0.5364、「我叫什么名字」→ `nickname=小泽` 0.4622 / `name=龙泽俊` 0.4551，`backend.log` 不再刷 sqlite-vec 不可用，巡警 4/4 OK |
 | 唤醒门限修复（v39） | **2026-12-30 00:15–00:32**：补测唤醒时，39 条 TTS 样本里唯一漏网的是「小伴，明天下午三点提醒我开会」（VITS 女声 1.0 语速、逗号停顿）——门限 0.15 下连续 3 次 0 命中，逐档扫描其 KWS 得分落在 0.12~0.15（0.12 起即命中）。把 `useWakeWord.js` 的 `KWS_THRESHOLD` 从 0.15 降到 **0.10** 留余量，`useWakeWord.test.js` 新增断言锁死 0.10。复验（与前端同款 gain=2.0 + tanh）：**正例 21/21 全命中**（含五种语速的该句、导航/火车票/天气/双唤醒/小小伴），**负例 18/18 零误触**（小王/小李/小朋友/小心/小编/小兵/小声/伙伴/办法等；0.06 门限下仍 0 误触）。vitest 全量 39 文件 416 passed（23.60s）；v39 打包部署：闸门 PASS（asar 与 dist 逐字节一致），后端 pid 3328、`/api/health` ok，启动日志 spotter ready + 麦克风阵列 + tracks=1，巡警 4/4 OK |
+| 流式气泡 + 读屏/识屏 + 统一选屏 + 语音确认（v40） | **2026-12-30 00:33–01:57**：① **流式气泡**：桌宠回复改走 `/api/agent/chat/stream`（SSE，新增 `src/pet/chatStream.js` + 10 条单测），首个增量即展示、后续 ≥80ms 节流刷新，完成后用完整回复统一朗读；取消/中断保留已出部分，仅网络异常或 `code=http` 回退非流式。② **读屏改真读完**：`/api/vision/read-screen` 加 `mode=full`（本地 OCR 全文上限 1500 字，超出截断提示；无 OCR 走视觉模型全文朗读）。③ **新增小伴识屏**：`/api/vision/recognize-screen`（视觉模型→本地场景+OCR→仅 OCR→503 如实报错），说出屏幕上是什么软件/界面/画面，气泡+语音播报。④ **统一选屏**：新增独立选屏器窗口（`picker.html` + `src/picker/main.js`），截屏/录屏/读屏/识屏点菜单或快捷项后都先选「整个屏幕（主屏幕）/扩展屏/某个窗口」，Esc 取消不执行；选中来源按物理像素取图（窗口封顶 2560×1600），所选窗口已关闭时如实提示重选。⑤ **语音唤醒+确认**：`utils/screenCommands.js` 解析读屏/识屏/截屏/录屏/停止录屏与全屏/窗口范围；说不清操作（「看看屏幕」）先追问读屏还是识屏，缺范围追问全屏/窗口，再复述确认「可以吗」得到肯定答复才执行（最多重试 3 次，可取消）。⑥ 测试：后端 `test_vision_screen_features.py` 11 条、前端 `screenCommands` 33 条、`chatStream` 10 条、`screenRecorder` +2 条；全量 pytest **1064 passed / 85.24s**（71 个 `test_*.py`）、vitest `src+electron/pet` **45 文件 / 552 passed / 20.86s**（其中 `src` 41 文件 / 459 passed）、Electron **10 文件 / 65 passed**。⑦ **端到端实测**（部署版 v40b，mock TTS/视觉/LLM 零付费调用）：桌宠语音/菜单 15 项 + 选屏器/录屏 6 项全 PASS——选主屏/选窗口截图各生成有效 PNG、识屏 Esc 取消不调接口、语音识屏先复述确认再执行、模糊指令先追问、读屏先问范围再确认且请求 `mode=full`、流式气泡 5 段中间态且首段比全文早 3.2s、录屏开始→停止生成有效 webm；另实测选中瞬时关闭的通知窗口时如实回复「所选窗口已经关闭，请重新选择。」⑧ **E2E 抓到并修掉一个真 bug**：`pickCaptureSource()` 引用了函数作用域外的 `DIST` 报 `ReferenceError: DIST is not defined`，导致选屏器打不开；改为 `path.join(__dirname, '..', 'dist', 'picker.html')` 后重打包 v40b（`声行安装程序.exe` 1,373,920,533B / 01:52）重新部署复测全过；部署实例主进程 pid 4012 / 后端 pid 50580、`/api/health` ok、spotter ready + 麦克风 tracks=1、巡警 4/4 OK。说明：本轮所有 E2E 均 mock TTS/视觉模型/LLM 避免付费，真实视觉模型输出质量与真人喊「小伴」唤醒仍需小泽现场确认 |
 
 > 细节与踩坑记录见 `agent-team/knowledge-base/`。
 
@@ -169,8 +173,9 @@ TimePlay/
 ├── test-regression.ps1    # 回归脚本：后端 pytest + 前端 vitest + Electron node:test
 │
 ├── frontend/              # Electron + Vue 3 前端
+│   ├── picker.html        # 选屏器独立窗口页面（截屏/录屏/读屏/识屏选全屏或窗口）
 │   ├── electron/          # 主进程 main.cjs 等 + 10 个 *.test.cjs
-│   ├── src/               # App.vue、components/、pet/、composables/、stores/、api/、config/、db/、utils/、assets/
+│   ├── src/               # App.vue、components/、pet/、picker/、composables/、stores/、api/、config/、db/、utils/、assets/
 │   ├── public/            # 唤醒词模型等静态资源
 │   └── package.json       # 脚本：dev / build / electron / test / test:electron / dist:win
 │
@@ -183,7 +188,7 @@ TimePlay/
     ├── workflow/ / utils/ # 工作流与工具
     ├── training/          # 手语等训练脚本（实验）
     ├── models/ / funasr_runtime/  # 本地语音模型（体积大，见装机口径）
-    ├── tests/             # 68 个 test_*.py + conftest.py（2026-12-29 实数）
+    ├── tests/             # 71 个 test_*.py + conftest.py（2026-12-30 实数）
     └── requirements.txt
 ```
 
@@ -191,13 +196,13 @@ TimePlay/
 
 ## 测试状态（统一口径，2026-12-30）
 
-只留一个口径：以可复现命令的最近一次实跑为准。**2026-12-29 晚 23:36–23:37 pytest 1055 passed（85.23s）、Electron 63 passed；2026-12-30 00:23 前端复跑 vitest 416 passed（39 个文件，23.60s）；合计 1534 个用例 0 失败**（v39 只改前端唤醒门限，后端与 Electron 未改；旧文档中互相矛盾的通过数已删除，不再引用）。
+只留一个口径：以可复现命令的最近一次实跑为准。**2026-12-30 凌晨（v40）pytest 1064 passed（85.24s，71 个 `test_*.py`）、vitest `src` 41 文件 459 passed（20.54s）、`src+electron/pet` 45 文件 552 passed（20.86s）、Electron 10 文件 65 passed；合计 1588 个用例 0 失败**（旧文档中互相矛盾的通过数已删除，不再引用）。
 
-| 套件 | 文件数（2026-12-29 实数） | 复现命令 | 最近实跑结果 |
+| 套件 | 文件数（2026-12-30 实数） | 复现命令 | 最近实跑结果 |
 |---|---|---|---|
-| pytest 后端 | `calendar_backend/tests/` 70 个 `test_*.py` + `conftest.py` | 在 `calendar_backend/` 下 `.venv\Scripts\python -m pytest -q` | **2026-12-29 23:36 在 Windows 本机实跑：1055 passed，0 failed，1 warning（85.23s）**；那 1 条 warning 是 pywinauto 的 STA COM 线程提示，不影响结果（较 22:26 的 1040 新增离线 TTS 9 条 + 记忆向量 numpy 兜底 6 条） |
-| vitest 前端 | `frontend/src/`（`vitest run src` 实跑 39 个测试文件） | 在 `frontend/` 下 `npm test`（即 `vitest run src`） | **2026-12-30 00:23 在 Windows 本机实跑：39 个文件 / 416 个用例全过，0 失败（23.60s）**；v39 唤醒门限 0.10 回归断言已含在内 |
-| Electron 桌面壳 | `frontend/electron/` 10 个 `*.test.cjs` | 在 `frontend/` 下 `npm run test:electron`（即 `node --test electron/*.test.cjs`） | **2026-12-29 23:37 在 Windows（本机）实跑：63 用例全过、0 失败、0 跳过**（Node v22.23.2，逐文件传入 10 个 `*.test.cjs`）。此前 Linux（VM）实跑的 38 用例 36 过 2 败属平台性质（微信/QQ 路径拼接用宿主 `path`、`screenRecorder` 顶层 `require('electron')` 脱离 Electron 时报错），Windows 下不出现 |
+| pytest 后端 | `calendar_backend/tests/` 71 个 `test_*.py` + `conftest.py` | 在 `calendar_backend/` 下 `.venv\Scripts\python -m pytest -q` | **2026-12-30 凌晨 v40 在 Windows 本机实跑：1064 passed，0 failed，1 warning（85.24s）**；那 1 条 warning 是 pywinauto 的 STA COM 线程提示，不影响结果（较 v39 的 1055 新增 `test_vision_screen_features.py` 11 条：读屏 full/识屏/降级分支） |
+| vitest 前端 | `frontend/src/` 41 个测试文件；连同 `electron/pet/` 共 45 个 | 在 `frontend/` 下 `npm test`（`vitest run src`）；四套用 `npm run test:all`（`vitest run src electron/pet/` + Electron） | **2026-12-30 凌晨 v40 在 Windows 本机实跑：`src` 41 文件 / 459 passed（20.54s）；`src+electron/pet` 45 文件 / 552 passed（20.86s），0 失败**；新增 `chatStream.test.js` 10 条、`screenCommands.test.js` 33 条 |
+| Electron 桌面壳 | `frontend/electron/` 10 个 `*.test.cjs` | 在 `frontend/` 下 `npm run test:electron`（即 `node --test electron/*.test.cjs`） | **2026-12-30 凌晨 v40 在 Windows（本机）实跑：65 用例全过、0 失败、0 跳过**（Node v22.23.2，逐文件传入 10 个 `*.test.cjs`；较 v39 的 63 新增 `screenRecorder.test.cjs` 2 条选源用例）。此前 Linux（VM）实跑的 38 用例 36 过 2 败属平台性质（微信/QQ 路径拼接用宿主 `path`、`screenRecorder` 顶层 `require('electron')` 脱离 Electron 时报错），Windows 下不出现 |
 
 一键回归：仓库根目录 `.\test-regression.ps1`（串联以上三套；注意它不跑 `electron/pet/` 下的测试文件）。
 

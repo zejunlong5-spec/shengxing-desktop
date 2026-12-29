@@ -395,9 +395,17 @@ export const summarizePage = (text, exclude = '') =>
 
 // ---- 屏幕读取（截图 → 视觉模型提取关键信息） ----
 
-/** 把屏幕截图 base64 发给后端视觉模型，返回口语化文本。data = { text } */
-export const readScreen = (image, prompt = '', provider = 'zhipu') =>
-  http.post('/vision/read-screen', { image, prompt, provider }, { timeout: 45000 })
+/** 把屏幕截图 base64 发给后端视觉接口。mode='summary' 概括说要点；mode='full' 完整读出屏幕文字（不概括）。data = { text } */
+export const readScreen = (image, prompt = '', provider = 'zhipu', mode = 'summary') =>
+  http.post(
+    '/vision/read-screen',
+    { image, prompt, provider, ...(mode && mode !== 'summary' ? { mode } : {}) },
+    { timeout: mode === 'full' ? 60000 : 45000 },
+  )
+
+/** 识屏：说清屏幕上是什么软件/界面/画面/有什么东西（不逐字念文字）。data = { text, source } */
+export const recognizeScreen = (image, provider = 'zhipu') =>
+  http.post('/vision/recognize-screen', { image, provider }, { timeout: 45000 })
 
 // ---- LLM 模型状态 / 切换 ----
 

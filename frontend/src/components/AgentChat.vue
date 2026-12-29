@@ -250,7 +250,7 @@
 <script setup>
 import { ref, computed, nextTick, onMounted, onBeforeUnmount, watch } from 'vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
-import { agentChat, agentChatStream, getLlmStatus, switchLlm, readScreen, recognizeAsr, recognizeAsrPartial } from '@/api'
+import { agentChat, agentChatStream, getLlmStatus, switchLlm, readScreen, recognizeScreen, recognizeAsr, recognizeAsrPartial } from '@/api'
 import { runComputerAction } from '@/utils/computerAction'
 import { cleanAssistantText, hasToolCallMetadata } from '@/utils/chatContent'
 import { useSpeech } from '@/composables/useSpeech'
@@ -265,6 +265,7 @@ import { useCalendarStore } from '@/stores/calendar'
 import { applyEventChanges } from '@/utils/eventChanges'
 import { useSettingsStore } from '@/stores/settings'
 import { parseModeCommand, MODE_VOICE_REPLY } from '@/utils/modeVoiceCommand'
+import { parseScreenCommand, nextScreenVoiceStep } from '@/utils/screenCommands'
 import { skipNextContextForMode } from '@/utils/modeAnnouncement'
 import { useCue } from '@/composables/useCue'
 import { acknowledgeReminders } from '@/composables/useReminder'
@@ -292,6 +293,7 @@ const quickActions = computed(() => settings.isCare ? [
   { icon: '💊', text: '提醒我今晚八点吃药' },
   { icon: '⏰', text: '明天早上七点叫我起床' },
   { icon: '📖', text: '读一下屏幕上有什么' },
+  { icon: '🔍', text: '识屏' },
   { icon: '📍', text: '我现在在哪里' },
   { icon: '⚙️', text: '切换到标准模式', mode: 'standard' },
 ] : [
@@ -300,6 +302,7 @@ const quickActions = computed(() => settings.isCare ? [
   { icon: '🏠', text: '回家导航' },
   { icon: '💊', text: '提醒我今晚八点吃药' },
   { icon: '📖', text: '读一下屏幕上有什么' },
+  { icon: '🔍', text: '识屏' },
 ])
 // 默认只展示最常用的 4 个，避免整屏按钮把聊天记录挤没；其余在「更多需求」里。
 const showAllQuickActions = ref(false)
@@ -765,39 +768,58 @@ function _scheduleProgress(gen) {
   }, 4500)
 }
 
-// 屏幕读取触发词：用户说「读屏幕/念一下这个页面/现在屏幕上有什么」等时触发
-function _isScreenReadCmd(text) {
-  return /(读|念|看).{0,3}(屏幕|画面|当前页面|这个页面|页面内容)|屏幕上.{0,4}(什么|内容|有啥|显示)|读取屏幕/.test(text || '')
-}
-
-// 截当前主屏 → 后端视觉模型提取关键信息 → 显示并朗读
-async function doReadScreen(content) {
+// 屏幕类指令（读屏 / 识屏 / 截屏 / 录屏 / 停止录屏）：本地解析，先弹选屏器选全屏或窗口再执行，不走 agent。
+// 读屏 = 完整读出屏幕上的文字；识屏 = 说清屏幕上是什么软件/界面/东西；说法模糊时先追问，不直接动手。
+const SCREEN_OP_LABEL = { read: '读屏', recognize: '识屏', screenshot: '截图', record_start: '录屏', record_stop: '录屏' }
+async function doScreenCommand(content, cmd) {
   const gen = ++chatGeneration
   const requestSessionId = store.activeId
   input.value = ''
   store.appendUser(content, requestSessionId)
   loading.value = true
   stopSpeak()
-  pushMsg('assistant', '好的，我看一下屏幕……', [], requestSessionId)
-  speakIfChatCurrent(gen, '好的，我看一下屏幕')
-  try {
-    if (!window.electron?.screenCapture) {
-      pushMsg('assistant', '当前环境不支持读取屏幕。', [], requestSessionId)
-      speakIfChatCurrent(gen, '当前环境不支持读取屏幕'); return
-    }
-    const cap = await window.electron.screenCapture()
-    if (!cap || !cap.ok) {
-      pushMsg('assistant', '截屏失败了：' + (cap?.error || '未知错误'), [], requestSessionId)
-      speakIfChatCurrent(gen, '截屏失败了'); return
-    }
-    const res = await readScreen(cap.image)
-    const text = (res && res.data && res.data.text) || '没看清屏幕上有什么。'
+  const finish = (text) => {
     pushMsg('assistant', text, [], requestSessionId)
     speakIfChatCurrent(gen, markersToSpeech(text), undefined, text)
+  }
+  try {
+    if (!cmd.op) {
+      finish(nextScreenVoiceStep({ op: null, ambiguous: true }).question)
+      return
+    }
+    const label = SCREEN_OP_LABEL[cmd.op] || '屏幕操作'
+    if (cmd.op === 'record_stop') {
+      if (!window.electron?.computerAction) { finish('当前环境不支持录屏。'); return }
+      const r = await window.electron.computerAction({ action: 'stop_screen_record' })
+      finish(r?.ok ? (r?.message || '录屏已保存到视频文件夹。') : (r?.error || '停止录屏失败'))
+      return
+    }
+    if (!window.electron?.screenCapture) { finish(`当前环境不支持${label}。`); return }
+    if (typeof window.electron.pickCaptureSource !== 'function') { finish(`请升级声行后再使用${label}。`); return }
+    speakIfChatCurrent(gen, `请在弹出的窗口里点一下要${label}的屏幕或窗口。`)
+    const picked = await window.electron.pickCaptureSource(label)
+    if (!picked || !picked.ok) { finish(`好的，已取消${label}。`); return }
+    const sourceId = picked.source?.id ? String(picked.source.id) : ''
+    if (cmd.op === 'screenshot') {
+      const r = await window.electron.screenScreenshot({ sourceId })
+      finish(r?.ok ? (r?.message || '截图已保存到图片文件夹。') : (r?.error || '截图失败'))
+      return
+    }
+    if (cmd.op === 'record_start') {
+      const r = await window.electron.startScreenRecordSelected({ sourceId })
+      finish(r?.ok ? (r?.message || '录屏已开始，说“停止录屏”即可结束并保存。') : (r?.error || '开始录屏失败'))
+      return
+    }
+    const cap = await window.electron.screenCapture({ sourceId })
+    if (!cap || !cap.ok) { finish('截屏失败了：' + (cap?.error || '未知错误')); return }
+    const res = cmd.op === 'read'
+      ? await readScreen(cap.image, '', 'zhipu', 'full')
+      : await recognizeScreen(cap.image)
+    const fallback = cmd.op === 'read' ? '没看清屏幕上有什么。' : '没认出屏幕上是什么。'
+    finish((res && res.data && res.data.text) || fallback)
   } catch (e) {
-    console.error('[read-screen]', e)
-    pushMsg('assistant', '读取屏幕时出了点问题，你可以再说一次。', [], requestSessionId)
-    speakIfChatCurrent(gen, '读取屏幕时出了点问题')
+    console.error('[screen-command]', e)
+    finish(`${SCREEN_OP_LABEL[cmd.op] || '屏幕操作'}时出了点问题，你可以再说一次。`)
   } finally {
     _clearProgress()
     loading.value = false
@@ -833,8 +855,9 @@ async function send(text) {
   }
   // 阅读器激活时，「继续/下一段/不念了」本地处理，不走 agent
   if (pageReader.tryHandleCommand(content, store.activeId)) return
-  // 屏幕读取：读屏幕/念一下这个页面 → 截图给视觉模型，不走 agent、不需要定位
-  if (_isScreenReadCmd(content)) { doReadScreen(content); return }
+  // 屏幕类指令：读屏/识屏/截屏/录屏/停止录屏 → 先选屏幕或窗口再执行，不走 agent、不需要定位
+  const screenCmd = parseScreenCommand(content)
+  if (screenCmd) { doScreenCommand(content, screenCmd); return }
   // 先给可见/可听反馈，再做会话恢复和按需定位，避免普通查询被 GPS 超时堵在“无响应”状态。
   const chatWasOpen = isChatCurrent(gen)
   input.value = ''

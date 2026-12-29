@@ -43,9 +43,21 @@ contextBridge.exposeInMainWorld('electron', {
   /** 实时字幕窗口置顶开关 → {ok, pinned} */
   setCaptionsPin: (on) => ipcRenderer.invoke('captions:pin', !!on),
 
-  // ── 屏幕读取：截主屏 → 后端视觉模型提取关键信息 ────────────────
-  /** 截取当前主屏，返回 {ok, image(base64)} 或 {ok:false,error} */
-  screenCapture: () => ipcRenderer.invoke('screen:capture'),
+  // ── 屏幕读取 / 选屏器（截图、录屏、读屏、识屏统一先选全屏或窗口）────
+  /** 截取屏幕：不传参截主屏；传 {sourceId} 截指定屏幕/窗口 → {ok, image(base64), width, height, name?} */
+  screenCapture: (options) => ipcRenderer.invoke('screen:capture', options && typeof options === 'object' ? options : {}),
+  /** 弹出“选择屏幕或窗口”选择器 → {ok:true, source:{id,name,kind}} 或 {ok:false, cancelled:true} */
+  pickCaptureSource: (purpose) => ipcRenderer.invoke('screen:pick-source', String(purpose || '')),
+  /** 选屏器窗口：读取待选屏幕/窗口列表（含缩略图） */
+  pickerListSources: () => ipcRenderer.invoke('picker:list-sources'),
+  /** 选屏器窗口：确认选中某一来源 */
+  pickerSelect: (id) => ipcRenderer.invoke('picker:select', String(id || '')),
+  /** 选屏器窗口：取消关闭 */
+  pickerCancel: () => ipcRenderer.send('picker:cancel'),
+  /** 截取所选来源（{sourceId} 或 {scope:'primary'}）并保存截图文件 */
+  screenScreenshot: (options) => ipcRenderer.invoke('screen:screenshot', options && typeof options === 'object' ? options : {}),
+  /** 按所选来源开始录屏（{sourceId} 录窗口；{scope:'primary'} 或空录主屏） */
+  startScreenRecordSelected: (options) => ipcRenderer.invoke('screen:record-start', options && typeof options === 'object' ? options : {}),
   /** 安全电脑控制：只接受 {action, appId?} 白名单动作，不接受命令、路径或参数 */
   computerAction: (payload) => ipcRenderer.invoke('computer:action', payload),
   /** 当前实际生效的全局快捷键（如 Control+Shift+H）→ {ok,hotkey} */

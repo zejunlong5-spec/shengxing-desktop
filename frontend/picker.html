@@ -1,0 +1,83 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>声行 · 选择屏幕或窗口</title>
+  <style>
+    * { margin: 0; padding: 0; box-sizing: border-box; }
+    html, body { height: 100%; }
+    body {
+      font-family: "Microsoft YaHei", "PingFang SC", system-ui, sans-serif;
+      background: linear-gradient(160deg, #0b1220 0%, #17233b 55%, #1d2d4d 100%);
+      color: #eef3fb;
+      display: flex; flex-direction: column; overflow: hidden;
+      user-select: none; -webkit-user-select: none;
+    }
+    header { padding: 20px 26px 10px; flex: none; }
+    header h1 { font-size: 20px; font-weight: 700; letter-spacing: 0.5px; }
+    header p { margin-top: 6px; font-size: 13px; color: #9fb2cf; line-height: 1.6; }
+    header p b { color: #7cc4ff; font-weight: 600; }
+    #grid {
+      flex: 1; overflow-y: auto; padding: 14px 26px 18px;
+      display: grid; grid-template-columns: repeat(auto-fill, minmax(210px, 1fr));
+      gap: 14px; align-content: start;
+    }
+    #grid::-webkit-scrollbar { width: 8px; }
+    #grid::-webkit-scrollbar-thumb { background: rgba(255,255,255,.18); border-radius: 4px; }
+    .card {
+      position: relative; display: flex; flex-direction: column;
+      background: rgba(255,255,255,.06); border: 1.5px solid rgba(255,255,255,.10);
+      border-radius: 12px; padding: 10px; cursor: pointer;
+      transition: transform .12s ease, border-color .12s ease, background .12s ease, box-shadow .12s ease;
+      outline: none;
+    }
+    .card:hover, .card:focus-visible {
+      background: rgba(124,196,255,.12); border-color: #6db8ff;
+      box-shadow: 0 6px 22px rgba(45,130,255,.25); transform: translateY(-2px);
+    }
+    .card.primary { border-color: rgba(110,231,183,.55); }
+    .thumb-wrap {
+      position: relative; width: 100%; aspect-ratio: 16 / 10; border-radius: 8px;
+      background: rgba(0,0,0,.35); overflow: hidden; display: flex; align-items: center; justify-content: center;
+    }
+    .thumb-wrap img { width: 100%; height: 100%; object-fit: contain; display: block; }
+    .thumb-wrap .no-thumb { font-size: 12px; color: #7e93b3; }
+    .badge {
+      position: absolute; top: 8px; left: 8px; font-size: 11px; padding: 2px 8px;
+      border-radius: 999px; background: rgba(15,23,42,.78); color: #cfe3ff; border: 1px solid rgba(255,255,255,.14);
+    }
+    .card.primary .badge { background: rgba(6,78,59,.85); color: #a7f3d0; border-color: rgba(110,231,183,.4); }
+    .meta { display: flex; align-items: center; gap: 8px; margin-top: 9px; min-width: 0; }
+    .meta .icon { width: 20px; height: 20px; border-radius: 4px; flex: none; object-fit: contain; }
+    .meta .name {
+      font-size: 13px; font-weight: 600; color: #e8f0fc; line-height: 1.4;
+      overflow: hidden; text-overflow: ellipsis; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical;
+    }
+    .empty { grid-column: 1 / -1; text-align: center; color: #93a7c6; font-size: 14px; padding: 42px 0 22px; line-height: 1.8; }
+    footer {
+      flex: none; display: flex; align-items: center; justify-content: space-between;
+      padding: 12px 26px 16px; border-top: 1px solid rgba(255,255,255,.08);
+      font-size: 12.5px; color: #8ea4c4;
+    }
+    footer button {
+      font: inherit; color: #dbe7f8; background: rgba(255,255,255,.08);
+      border: 1px solid rgba(255,255,255,.16); border-radius: 8px;
+      padding: 7px 20px; cursor: pointer;
+    }
+    footer button:hover { background: rgba(255,255,255,.16); }
+  </style>
+</head>
+<body>
+  <header>
+    <h1 id="title">请选择要操作的屏幕或窗口</h1>
+    <p>点一下下面的画面就会开始；按 <b>Esc</b> 或点“取消”不做任何操作。</p>
+  </header>
+  <main id="grid"><div class="empty" id="loading">正在列出屏幕和窗口…</div></main>
+  <footer>
+    <span id="hint">提示：点选“整个屏幕”可处理所有可见内容；点选某个窗口只处理该窗口。</span>
+    <button id="cancel" type="button">取消（Esc）</button>
+  </footer>
+  <script type="module" src="/src/picker/main.js"></script>
+</body>
+</html>

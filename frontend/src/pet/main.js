@@ -38,6 +38,10 @@ import { createPartialActivityGuard } from './partialActivity'
 import { createPetHoverReporter } from './pointerState'
 import { createBriefingScheduler, todayKey, isBriefingCommand } from './briefingScheduler'
 import { createNewsScheduler } from './newsScheduler'
+import { consumeAgentChatStream } from './chatStream'
+import {
+  parseScreenCommand, parseOpAnswer, parseScopeAnswer, nextScreenVoiceStep,
+} from '../utils/screenCommands'
 import { runComputerAction } from '../utils/computerAction'
 import { calendarDB } from '../db'
 
@@ -581,6 +585,17 @@ function showBubble(text, ms, sources = null, token = null){
   bubbleWatchdogTimer = setTimeout(watchdog, BUBBLE_IDLE_TTL_MS)
   return seq
 }
+// 流式回复：只就地替换气泡正文（不新开气泡、不重播出现动画、不重置关闭计时/看门狗/seq）。
+// 用于大模型边生成边显示：首字到达即把「想一下…」换成正在生成的正文，缩短干等感。
+function updateBubbleText(seq, text){
+  if(!bubbleEl || seq == null || seq !== bubbleSeq || text == null) return false
+  const node = bubbleEl.querySelector('.bubble-text')
+  if(!node) return false
+  const value = String(text)
+  if(node.textContent === value) return true
+  node.textContent = value
+  return true
+}
 // seq 非空时只隐藏仍属于该次显示的气泡，避免上一轮播报收尾时关掉新内容。
 function hideBubble(seq = null){
   if(seq != null && seq !== bubbleSeq) return
@@ -619,8 +634,8 @@ const MENU_ITEMS = [
   { label:'⏭️ 下一首',       action:'media-next', state:'gesture' },
   { label:'⏮️ 上一首',       action:'media-prev', state:'gesture' },
   { sep:true },
-  { label:'截取当前屏幕',    action:'screenshot', state:'thinking' },
-  { label:'开始录屏',        action:'start-screen-record', state:'recording' },
+  { label:'截屏（全屏或窗口）', action:'screenshot', state:'thinking' },
+  { label:'录屏（全屏或窗口）', action:'start-screen-record', state:'recording' },
   { label:'停止录屏',        action:'stop-screen-record', state:'idle' },
   { sep:true },
   { label:'今天有什么安排',  action:'today',   state:'reminder' },
@@ -630,7 +645,8 @@ const MENU_ITEMS = [
   { label:'附近有什么好吃的', action:'food',    state:'located' },
   { label:'帮我订火车票/机票', action:'ticket', state:'navigate' },
   { label:'给我讲个笑话',    action:'joke',    state:'welcome' },
-  { label:'读取屏幕信息',    action:'read-screen', state:'thinking' },
+  { label:'读屏（念屏幕上的文字）', action:'read-screen', state:'thinking' },
+  { label:'识屏（看看屏幕上是什么）', action:'recognize-screen', state:'thinking' },
   { label:'朗读剪贴板网址',  action:'read-clipboard', state:'thinking' },
   { sep:true },
   { label:'快速记一句话',    action:'note',    state:'recording' },
@@ -784,48 +800,9 @@ function onMenuAction(action, state){
     return
   }
 
-  // 截屏/录屏：走现成的 computerAction IPC，完成后 speakOut 播报
-  if(action === 'screenshot'){
-    setState('thinking')
-    showBubble('正在截取屏幕...', 1500)
-    window.electron?.computerAction?.({ action: 'screenshot' })
-      .then(async r => {
-        const ok = !!r?.ok
-        const reply = ok ? '截图已保存到图片文件夹。' : (r?.error || '截图失败')
-        showBubble(reply, 2500)
-        setState('speaking')
-        await speakOut(reply, false)
-        scheduleBubbleHide(null, 2500, 'idle')
-      })
-      .catch(async e => {
-        const reply = '截图失败：' + (e?.message || e)
-        showBubble(reply, 2200)
-        setState('speaking')
-        await speakOut(reply, false)
-        scheduleBubbleHide(null, 2200, 'idle')
-      })
-    return
-  }
-  if(action === 'start-screen-record'){
-    setState('thinking')
-    showBubble('正在开始录屏...', 1500)
-    window.electron?.computerAction?.({ action: 'start_screen_record' })
-      .then(async r => {
-        const ok = !!r?.ok
-        const reply = ok ? '录屏已开始，再次右键菜单可停止。' : (r?.error || '开始录屏失败')
-        showBubble(reply, 2500)
-        setState('speaking')
-        await speakOut(reply, false)
-        if(ok) setState('recording')
-        else scheduleBubbleHide(null, 2500, 'idle')
-      })
-      .catch(async e => {
-        const reply = '开始录屏失败：' + (e?.message || e)
-        showBubble(reply, 2200)
-        setState('speaking')
-        await speakOut(reply, false)
-        scheduleBubbleHide(null, 2200, 'idle')
-      })
+  // 截屏 / 录屏：不论从菜单还是语音来，先弹选屏器选“全屏 / 某个屏幕 / 某个窗口”再执行
+  if(action === 'screenshot' || action === 'start-screen-record'){
+    screenMenuFlow(action === 'screenshot' ? 'screenshot' : 'record_start')
     return
   }
   if(action === 'stop-screen-record'){
@@ -857,6 +834,7 @@ function onMenuAction(action, state){
   if(action === 'ticket'){ answerQuestion('帮我订一张火车票'); return }
   if(action === 'joke'){ answerQuestion('给我讲个笑话吧'); return }
   if(action === 'read-screen'){ answerReadScreen(); return }
+  if(action === 'recognize-screen'){ answerRecognizeScreen(); return }
   if(action === 'read-clipboard'){ answerReadClipboard(); return }
   if(action === 'note'){ pendingPrefix = '帮我记一下：'; startVoiceFlow(); return }
   window.electron?.petOpenMain?.()
@@ -1275,6 +1253,9 @@ function cancelVoiceFlow(){
   navigating = false
   log('cancelVoiceFlow 触发 inRecording=', inRecording, 'voiceBusy=', voiceBusy)
   if(inRecording && stopRecordingFn){ try{ stopRecordingFn() }catch(_){} }
+  // 正在等大模型回复时取消：立刻中断 SSE 连接（后端 finally 会取消任务并释放会话锁），
+  // 不再白等整段生成，也省掉无意义的 token 消耗。
+  try{ activeChatAbort?.abort() }catch(_){}
   cleanupMedia()
   hideBubble()
   resetImgStyle()
@@ -1407,9 +1388,10 @@ async function startVoiceFlow(options = {}){
       if(!cancelRequested) scheduleBubbleHide(bubbleSeq, 800, 'idle')
       return   // finally 收尾：voiceBusy=false + finishVoiceRound
     }
-    // 屏幕读取：读屏幕/念一下这个页面 → 截图给视觉模型，不走 agent、不打开聊天页
-    if(_isScreenReadCmd(finalText)){
-      await doReadScreenPet(finalText)
+    // 屏幕类指令（读屏 / 识屏 / 截屏 / 录屏 / 停止录屏）：本地处理，先追问缺项或复述确认后才执行，不走 agent
+    const screenIntent = parseScreenCommand(finalText)
+    if(screenIntent){
+      await handleScreenVoiceIntent(screenIntent)
       return   // finally 收尾
     }
     await runReply(finalText)
@@ -1426,35 +1408,229 @@ async function startVoiceFlow(options = {}){
   }
 }
 
-// 屏幕读取触发词（与智能助手页 AgentChat 保持一致）
-function _isScreenReadCmd(text){
-  return /(读|念|看).{0,3}(屏幕|画面|当前页面|这个页面|页面内容)|屏幕上.{0,4}(什么|内容|有啥|显示)|读取屏幕/.test(text || '')
+// ── 屏幕类操作：读屏 / 识屏 / 截屏 / 录屏（全屏或窗口先选、语音先确认）──────
+// 读屏 = 把屏幕/窗口上的文字完整读一遍；识屏 = 说清屏幕上是什么软件/界面/东西。
+function screenOpLabel(op){
+  return op === 'read' ? '读屏' : op === 'recognize' ? '识屏' : op === 'screenshot' ? '截图' : op === 'record_start' ? '录屏' : '录屏'
 }
-
-// 截主屏 → 后端视觉模型提取关键信息 → 气泡显示 + TTS 朗读（桌宠语音唤醒触发，不打开聊天页）
-async function doReadScreenPet(userText){
-  setState('thinking')
-  showBubble('好的，我看一下屏幕……', 0)
+async function pickScreenFor(purpose){
+  if(!window.electron?.pickCaptureSource) return { id: '', name: '主屏幕', kind: 'screen' }
   try{
+    setState('thinking')
+    showBubble(`请选择要${purpose}的屏幕或窗口……`, 0)
+    await speakOut(`请在弹出的窗口里点一下要${purpose}的屏幕或窗口。`, false)
+    if(cancelRequested) return null
+    const r = await window.electron.pickCaptureSource(purpose)
+    if(!r || !r.ok) return null
+    const src = r.source || {}
+    log('[screen] 已选择来源:', purpose, JSON.stringify({ id: src.id, kind: src.kind, name: src.name }))
+    return { id: String(src.id || ''), name: String(src.name || '所选窗口'), kind: String(src.kind || 'screen') }
+  }catch(e){
+    log('[screen] pickCaptureSource err', e)
+    return null
+  }
+}
+async function screenSayReply(text, ms = 2200){
+  const seq = showBubble(text, 0)
+  setState('speaking')
+  await speakOut(text, false)
+  if(cancelRequested || seq == null) return
+  setState('confirm')
+  scheduleBubbleHide(seq, ms, 'idle')
+}
+async function screenAskAndListen(question){
+  showBubble(question, 0)
+  setState('speaking')
+  await speakOut(question, false)
+  if(cancelRequested) return null
+  setState('recording')
+  showBubble('在听…', 0)
+  const blob = await recordUntilSilence()
+  hideBubble()
+  if(cancelRequested) return null
+  if(!blob) return ''
+  const asr = await doAsr(blob)
+  if(cancelRequested) return null
+  const text = String(asr?.text || '').trim()
+  log('[screen] 追问回答:', JSON.stringify(question), '→', JSON.stringify(text), 'conf=', asr?.confidence)
+  return text
+}
+// 语音触发：没说清楚先追问（缺操作问操作、缺范围问全屏还是窗口），说清楚也要复述确认一次才执行
+async function handleScreenVoiceIntent(intent){
+  let op = intent && intent.op ? intent.op : null
+  let scope = intent && intent.scope ? intent.scope : null
+  let ambiguous = !!(intent && intent.ambiguous)
+  let retries = 0
+  while(retries < 3){
+    const step = nextScreenVoiceStep({ op, scope, ambiguous })
+    if(step.step === 'execute'){
+      await stopScreenRecordPet()
+      return
+    }
+    const needConfirm = step.step === 'confirm'
+    const question = (!needConfirm && retries > 0) ? ('没听清，' + step.question) : step.question
+    const answer = await screenAskAndListen(question)
+    if(cancelRequested) return
+    if(answer == null) return
+    if(!answer){
+      await screenSayReply('没听到回答，先不做屏幕操作。', 2400)
+      return
+    }
+    if(isConfirmNo(answer) || isExitControlText(answer)){
+      await screenSayReply('好的，那先不做。', 1800)
+      return
+    }
+    if(needConfirm){
+      if(isConfirmYes(answer)){
+        await runConfirmedScreenOp(op, scope)
+      }else{
+        await screenSayReply('没听清你的确认，先不做，需要时再叫我。', 2400)
+      }
+      return
+    }
+    retries++
+    if(step.step === 'op'){
+      const parsedOp = parseOpAnswer(answer)
+      if(parsedOp){
+        op = parsedOp
+        ambiguous = false
+        if(scope == null){
+          const parsed = parseScreenCommand(answer)
+          scope = (parsed && parsed.scope) || parseScopeAnswer(answer) || null
+        }
+      }else{
+        ambiguous = false
+      }
+    }else{
+      const parsedScope = parseScopeAnswer(answer)
+      if(parsedScope) scope = parsedScope
+    }
+  }
+  await screenSayReply('没听清你的选择，先不操作屏幕了。需要时再说“读屏”或“识屏”。', 2800)
+}
+// 用户确认之后才走到这里：全屏直接做；窗口先弹选屏器让用户点要处理的窗口
+async function runConfirmedScreenOp(op, scope){
+  if(op === 'record_stop'){ await stopScreenRecordPet(); return }
+  if(op === 'read' || op === 'recognize'){
+    let src = null
+    if(scope === 'window'){
+      src = await pickScreenFor(screenOpLabel(op))
+      if(!src){ await screenSayReply(`好的，已取消${screenOpLabel(op)}。`, 1800); return }
+    }
+    if(op === 'read') await doReadScreenPet('读屏', { sourceId: src?.id || '', sourceName: src?.name || '全屏' })
+    else await doRecognizeScreenPet('识屏', { sourceId: src?.id || '', sourceName: src?.name || '全屏' })
+    return
+  }
+  if(op === 'screenshot' || op === 'record_start'){
+    let src = null
+    if(scope === 'window'){
+      src = await pickScreenFor(screenOpLabel(op))
+      if(!src){ await screenSayReply(`好的，已取消${screenOpLabel(op)}。`, 1800); return }
+    }
+    if(op === 'screenshot') await doScreenshotWithSource(src)
+    else await doRecordWithSource(src)
+    return
+  }
+}
+async function screenMenuFlow(op){
+  try{
+    const purpose = screenOpLabel(op)
+    const src = await pickScreenFor(purpose)
+    if(!src){ await screenSayReply(`好的，已取消${purpose}。`, 1800); return }
+    if(op === 'screenshot') await doScreenshotWithSource(src)
+    else if(op === 'record_start') await doRecordWithSource(src)
+    else if(op === 'read') await doReadScreenPet('读屏', { sourceId: src.id, sourceName: src.name })
+    else await doRecognizeScreenPet('识屏', { sourceId: src.id, sourceName: src.name })
+  }catch(err){
+    log('[screen] menu flow error', err)
+    showBubble(`${screenOpLabel(op)}时出了点小问题，稍后再试试`, 2400)
+    setState('error'); setTimeout(()=>{ if(currentState==='error') setState('idle') }, 1800)
+  }
+}
+async function doScreenshotWithSource(src){
+  setState('thinking')
+  showBubble('正在截取屏幕……', 0)
+  try{
+    const api = window.electron
+    if(!api){ showBubble('当前环境不支持截图', 2200); setState('error'); return }
+    let r
+    if(typeof api.screenScreenshot === 'function') r = await api.screenScreenshot(src && src.id ? { sourceId: src.id } : {})
+    else r = await api.computerAction?.({ action: 'screenshot' })
+    const ok = !!r?.ok
+    const reply = ok ? (r?.message || '截图已保存到图片文件夹。') : (r?.error || '截图失败')
+    log('[screen] screenshot', ok ? 'ok' : 'fail', JSON.stringify(src?.name || '全屏'))
+    await screenSayReply(reply, 2500)
+  }catch(e){
+    log('[screen] screenshot err', e)
+    await screenSayReply('截图失败：' + (e?.message || e), 2400)
+  }
+}
+async function doRecordWithSource(src){
+  setState('thinking')
+  showBubble('正在开始录屏……', 0)
+  try{
+    const api = window.electron
+    if(!api){ showBubble('当前环境不支持录屏', 2200); setState('error'); return }
+    let r
+    if(typeof api.startScreenRecordSelected === 'function') r = await api.startScreenRecordSelected(src && src.id ? { sourceId: src.id } : {})
+    else r = await api.computerAction?.({ action: 'start_screen_record' })
+    const ok = !!r?.ok
+    const reply = ok ? (r?.message || '录屏已开始，说“停止录屏”或点右键菜单可停止。') : (r?.error || '开始录屏失败')
+    log('[screen] record-start', ok ? 'ok' : 'fail', JSON.stringify(src?.name || '全屏'))
+    const seq = showBubble(reply, 0)
+    setState('speaking')
+    await speakOut(reply, false)
+    if(cancelRequested || seq == null) return
+    if(ok){
+      setState('recording')
+      scheduleBubbleHide(seq, 2600, 'recording')
+    }else{
+      setState('confirm')
+      scheduleBubbleHide(seq, 2600, 'idle')
+    }
+  }catch(e){
+    log('[screen] record-start err', e)
+    await screenSayReply('开始录屏失败：' + (e?.message || e), 2400)
+  }
+}
+async function stopScreenRecordPet(){
+  setState('thinking')
+  showBubble('正在停止录屏……', 0)
+  try{
+    const r = await window.electron?.computerAction?.({ action: 'stop_screen_record' })
+    const ok = !!r?.ok
+    const reply = ok ? (r?.message || '录屏已保存到视频文件夹。') : (r?.error || '停止录屏失败')
+    log('[screen] record-stop', ok ? 'ok' : 'fail')
+    await screenSayReply(reply, 2500)
+  }catch(e){
+    log('[screen] record-stop err', e)
+    await screenSayReply('停止录屏失败：' + (e?.message || e), 2400)
+  }
+}
+// 读屏：截屏（主屏或选中的窗口）→ 后端完整读出屏幕文字（mode:'full'，不概括）→ 气泡显示 + 完整播报
+async function doReadScreenPet(userText, opts = {}){
+  try{
+    setState('thinking')
+    showBubble(opts.sourceId ? `好的，我把「${opts.sourceName || '所选窗口'}」上的文字读一遍……` : '好的，我把屏幕上的文字读一遍……', 0)
     if(!window.electron?.screenCapture){
       showBubble('当前环境不支持读取屏幕', 2500); setState('error')
       setTimeout(()=>{ if(currentState==='error') setState('idle') }, 1800); return
     }
-    const cap = await window.electron.screenCapture()
+    const cap = await window.electron.screenCapture(opts.sourceId ? { sourceId: opts.sourceId } : {})
     if(!cap || !cap.ok){
-      showBubble('截屏失败了', 2500); setState('error')
-      setTimeout(()=>{ if(currentState==='error') setState('idle') }, 1800); return
+      showBubble((cap && cap.error) || '截屏失败了', 2500); setState('error')
+      setTimeout(()=>{ if(currentState==='error' || currentState==='thinking') setState('idle') }, 1800); return
     }
     const sid = await ensureSessionId()
-    broadcastChatMsg({ role: 'user', text: userText, steps: [] }, sid)   // 同步到助手页留痕
+    broadcastChatMsg({ role: 'user', text: userText, steps: [] }, sid)
     const ctrl = new AbortController()
-    const t = setTimeout(()=> ctrl.abort(), 50000)
+    const t = setTimeout(()=> ctrl.abort(), 60000)
     let text = ''
     try{
       const r = await fetch(API + '/vision/read-screen', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ image: cap.image, provider: 'zhipu' }),
+        body: JSON.stringify({ image: cap.image, provider: 'zhipu', mode: 'full' }),
         signal: ctrl.signal,
       })
       const j = await r.json().catch(()=>({}))
@@ -1462,16 +1638,64 @@ async function doReadScreenPet(userText){
     }catch(e){ log('read-screen err', e) }
     finally{ clearTimeout(t) }
     if(!text) text = '没看清屏幕上有什么。'
-    broadcastChatMsg({ role: 'assistant', text, steps: [] }, sid)   // 助手页同步展示（不重复播报）
+    log('[screen] read-screen ok chars=', text.length, 'source=', JSON.stringify(opts.sourceName || '全屏'))
+    if(cancelRequested) return
+    broadcastChatMsg({ role: 'assistant', text, steps: [] }, sid)
     const seq = showBubble(stripMarkers(text), 0)
     setState('speaking')
-    await speakOut(markersToSpeech(text))   // 主流程内 wake 已暂停，manageWake 默认 false
+    await speakOut(markersToSpeech(text), false)
     if(cancelRequested || seq == null) return
     setState('confirm')
     scheduleBubbleHide(seq, 800, 'idle')
   }catch(err){
     log('read screen flow error', err)
     showBubble('读取屏幕时出了点问题，再说一次？', 2500)
+    setState('error'); setTimeout(()=>{ if(currentState==='error') setState('idle') }, 1800)
+  }
+}
+// 识屏：截屏（主屏或选中的窗口）→ 后端说清屏幕上是什么软件/界面/东西 → 气泡显示 + 播报
+async function doRecognizeScreenPet(userText, opts = {}){
+  try{
+    setState('thinking')
+    showBubble(opts.sourceId ? `好的，我看看「${opts.sourceName || '所选窗口'}」上是什么……` : '好的，我看看屏幕上是什么……', 0)
+    if(!window.electron?.screenCapture){
+      showBubble('当前环境不支持识屏', 2500); setState('error')
+      setTimeout(()=>{ if(currentState==='error') setState('idle') }, 1800); return
+    }
+    const cap = await window.electron.screenCapture(opts.sourceId ? { sourceId: opts.sourceId } : {})
+    if(!cap || !cap.ok){
+      showBubble((cap && cap.error) || '截屏失败了', 2500); setState('error')
+      setTimeout(()=>{ if(currentState==='error' || currentState==='thinking') setState('idle') }, 1800); return
+    }
+    const sid = await ensureSessionId()
+    broadcastChatMsg({ role: 'user', text: userText, steps: [] }, sid)
+    const ctrl = new AbortController()
+    const t = setTimeout(()=> ctrl.abort(), 45000)
+    let text = ''
+    try{
+      const r = await fetch(API + '/vision/recognize-screen', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ image: cap.image, provider: 'zhipu' }),
+        signal: ctrl.signal,
+      })
+      const j = await r.json().catch(()=>({}))
+      text = ((j && j.data && j.data.text) || '').trim()
+    }catch(e){ log('recognize-screen err', e) }
+    finally{ clearTimeout(t) }
+    if(!text) text = '没认出屏幕上是什么。'
+    log('[screen] recognize-screen ok chars=', text.length, 'source=', JSON.stringify(opts.sourceName || '全屏'))
+    if(cancelRequested) return
+    broadcastChatMsg({ role: 'assistant', text, steps: [] }, sid)
+    const seq = showBubble(stripMarkers(text), 0)
+    setState('speaking')
+    await speakOut(markersToSpeech(text), false)
+    if(cancelRequested || seq == null) return
+    setState('confirm')
+    scheduleBubbleHide(seq, 800, 'idle')
+  }catch(err){
+    log('recognize screen flow error', err)
+    showBubble('识屏时出了点问题，再说一次？', 2500)
     setState('error'); setTimeout(()=>{ if(currentState==='error') setState('idle') }, 1800)
   }
 }
@@ -1494,6 +1718,13 @@ async function runReply(userText){
   }
   setState('thinking')   // 大模型思考中
   showBubble('想一下…', 0)
+  // 流式显示用：首字到达前保持「想一下…」；正文边生成边就地刷新气泡（节流约 80ms），
+  // 最终仍以 done 帧清洗后的权威 reply 整段重显，再交给 TTS 播报。
+  const thinkT0 = Date.now()
+  let firstDeltaMs = -1
+  let liveSeq = null
+  let liveShown = ''
+  let liveLastAt = 0
   const sid = await ensureSessionId()   // 本轮固定一个会话：广播与后端请求共用同一 id，避免切换竞态岔开
   // 盲人友好：想读网页但没说网址 → 自动从剪贴板取 URL 拼给后端，不用念网址
   let sendText = userText
@@ -1512,7 +1743,28 @@ async function runReply(userText){
     }
   }
   broadcastChatMsg({ role: 'user', text: sendText, steps: [] }, sid)   // 实时同步到智能助手页
-  const result = await doChat(sendText, sid)
+  const result = await doChat(sendText, sid, {
+    onFirstDelta(){
+      firstDeltaMs = Date.now() - thinkT0
+      log('[diag] 思考首字 ms=', firstDeltaMs)
+    },
+    onProgress(partial){
+      if(cancelRequested) return
+      const clean = stripMarkers(humanReadableText(partial)).trimEnd()
+      if(!clean || clean === liveShown) return
+      const now = Date.now()
+      if(liveSeq == null){
+        // 第一段可见正文：把「想一下…」直接换成正在生成的回复
+        liveSeq = showBubble(clean, 0)
+        liveShown = clean
+        liveLastAt = now
+        return
+      }
+      if(now - liveLastAt < 80) return
+      if(updateBubbleText(liveSeq, clean)){ liveShown = clean; liveLastAt = now }
+    },
+  })
+  log('[diag] 思考完成 ms=', Date.now() - thinkT0, '首字 ms=', firstDeltaMs, '回复字数=', ((result && result.reply) || '').length)
   _tlog('runReply 完成 reply=', ((result && result.reply) || '').slice(0, 50), 'read_pages=', JSON.stringify((result && result.read_pages) || []))
   if(cancelRequested){ return }
   if(!result || !result.reply){ showBubble('我卡住了，稍后再试试', 2500); setState('error'); setTimeout(()=>{ if(currentState==='error') setState('idle') }, 1800); return }
@@ -1833,7 +2085,7 @@ async function answerDailyBriefing({ fromVoice = false } = {}){
   }
 }
 
-// 右键菜单「读取屏幕信息」：截屏 → 视觉模型 → 朗读（不录音、不开聊天页）
+// 右键菜单「读屏」：先弹选屏器选全屏/某个屏幕/某个窗口 → 完整读出文字 → 播报（不录音、不开聊天页）
 async function answerReadScreen(){
   if(voiceBusy) return
   voiceBusy = true
@@ -1841,7 +2093,7 @@ async function answerReadScreen(){
   hideMenu()
   avatar.classList.remove('hover')
   try{
-    await doReadScreenPet('读取屏幕信息')
+    await screenMenuFlow('read')
   }catch(err){
     log('read-screen menu error', err)
     showBubble('读取屏幕时出了点小问题，稍后再试试', 2500)
@@ -1852,6 +2104,28 @@ async function answerReadScreen(){
     voiceBusy = false
     cleanupMedia()
     finishVoiceRound({ cancelled: wasCancelled })   // 取消后不得重新进入持续对话
+  }
+}
+
+// 右键菜单「识屏」：先弹选屏器 → 说清屏幕上是什么软件/界面/东西 → 播报
+async function answerRecognizeScreen(){
+  if(voiceBusy) return
+  voiceBusy = true
+  cancelRequested = false
+  hideMenu()
+  avatar.classList.remove('hover')
+  try{
+    await screenMenuFlow('recognize')
+  }catch(err){
+    log('recognize-screen menu error', err)
+    showBubble('识屏时出了点小问题，稍后再试试', 2500)
+    resetImgStyle()
+    setState('error'); setTimeout(()=>{ if(currentState==='error') setState('idle') }, 1800)
+  }finally{
+    const wasCancelled = cancelRequested
+    voiceBusy = false
+    cleanupMedia()
+    finishVoiceRound({ cancelled: wasCancelled })
   }
 }
 
@@ -2144,7 +2418,10 @@ async function ensureSessionId(){
   return activeSessionId
 }
 
-async function doChat(text, sid){
+// 正在等回复的对话请求：语音取消（cancelVoiceFlow）时立刻 abort，后端 SSE finally 会取消任务。
+let activeChatAbort = null
+
+async function doChat(text, sid, opts = {}){
   // 带上定位（高德 GCJ02），导航 / 附近搜索才准确；拿不到就不带（后端会降级）
   sid = sid || (await ensureSessionId()) || 'pet'   // 兜底：主进程异常时退化为独立 pet 会话
   const loc = await getLocation()
@@ -2152,16 +2429,51 @@ async function doChat(text, sid){
   if(loc){ body.lat = loc.lat; body.lon = loc.lon }
   log('chat 请求 message:', JSON.stringify(text), 'loc=', loc ? (loc.lat+','+loc.lon) : 'none')
   const ctrl = new AbortController()
+  activeChatAbort = ctrl
   const t = setTimeout(()=> ctrl.abort(), 90000)
+  let streamed = ''
+  let sawDelta = false
+  const onDelta = (piece) => {
+    if(typeof piece !== 'string' || !piece) return
+    if(!sawDelta){ sawDelta = true; try { opts.onFirstDelta?.() } catch (_) {} }
+    streamed += piece
+    try { opts.onProgress?.(streamed) } catch (_) {}
+  }
   try{
-    const r = await fetch(API + '/agent/chat', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(body),
-      signal: ctrl.signal,
-    })
-    const j = await r.json().catch(()=>({}))
-    const data = (j && j.data) || {}
+    let data = null
+    try{
+      // 优先走 SSE 流式：正文边生成边刷气泡（与主窗口助手页同一条 /agent/chat/stream 通道）
+      const done = await consumeAgentChatStream({ apiBase: API, body, signal: ctrl.signal, onDelta })
+      data = (done && typeof done === 'object' && done.data && !('reply' in done)) ? done.data : (done || {})
+    }catch(e){
+      // 用户取消或 90s 超时：不重试，避免用户已叫停又偷偷重发（重复生成/重复扣费）
+      if(cancelRequested || ctrl.signal.aborted){
+        log('chat 流式请求中止:', e?.name || '', e?.message || e)
+        return ''
+      }
+      // 已经吐出部分正文 = agent 本轮（含可能的工具写入）已执行过，绝不自动重发；
+      // 把已生成的部分作为回复，避免重复建日程/重复查票。
+      if(sawDelta && streamed.trim()){
+        log('chat 流式中断，保留已生成部分:', e?.message || e, 'len=', streamed.length)
+        return { reply: streamed.trim(), read_pages: [], steps: [], highlights: [], computer_action: null }
+      }
+      // 只有「连接没建立起来」的失败才回退非流式：HTTP 非 2xx（code=http）或网络层失败（fetch TypeError）。
+      // 服务端已开流后又报错（code=server_error/incomplete）不回退，防止工具副作用重复执行。
+      const safeToFallback = e?.name === 'TypeError' || (e?.name === 'AgentStreamError' && e?.code === 'http')
+      if(!safeToFallback){
+        log('chat 流式失败（不重试）:', e?.name || '', e?.message || e)
+        return ''
+      }
+      log('chat 流式不可用，回退非流式 /agent/chat:', e?.name || '', e?.message || e)
+      const r = await fetch(API + '/agent/chat', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(body),
+        signal: ctrl.signal,
+      })
+      const j = await r.json().catch(()=>({}))
+      data = (j && j.data) || {}
+    }
     const reply = ((data.reply || data.text) || '').trim()
     // 语音建/改/删日程：回写 IndexedDB（主窗口通过 BroadcastChannel 收到后刷新日历）
     if (data.event_changes?.length) {
@@ -2170,7 +2482,10 @@ async function doChat(text, sid){
     log('chat 回复:', JSON.stringify(reply), 'read_pages=', JSON.stringify(data.read_pages || []))
     return { reply, read_pages: data.read_pages || [], steps: data.steps || [], highlights: data.highlights || [], computer_action: data.computer_action || null }
   }catch(e){ log('chat err', e); return '' }
-  finally{ clearTimeout(t) }
+  finally{
+    clearTimeout(t)
+    if(activeChatAbort === ctrl) activeChatAbort = null
+  }
 }
 
 async function doTts(text, options = {}){
@@ -2570,6 +2885,15 @@ function setupTestHarness(){
     },
     /** 项3：在反问后的确认环节提交应答（'是'继续 / '不是'取消） */
     answerConfirm(ans){ _injectedAsr.push({ text: String(ans || ''), confidence: 0.95 }); _tlog('项3 提交确认应答:', ans) },
+    /** 测试：免麦注入一条高置信度 ASR 并走完整语音流程（配合 CDP mock fetch 验证流式气泡/取消，不调真实付费 LLM） */
+    injectText(text){
+      _testEvents.length = 0
+      if (voiceBusy) { _tlog('injectText SKIP：voiceBusy=true'); return false }
+      _injectedAsr = [{ text: String(text || '测试'), confidence: 0.95 }]
+      _tlog('注入 ASR(高置信度) 并启动语音流程 text=', text)
+      startVoiceFlow()
+      return true
+    },
 
     /** 项2：走 IPC 全链路（preload→main→pet）暂停/恢复唤醒，断言状态变化 */
     async ipcWake(){

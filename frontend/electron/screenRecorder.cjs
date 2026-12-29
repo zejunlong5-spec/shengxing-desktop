@@ -140,7 +140,10 @@ class ScreenRecorder {
     return event && event.sender === rec.win.webContents ? rec : null
   }
 
-  async _chooseSource() {
+  async _chooseSource(rec) {
+    // 用户在选屏器里选过的来源优先：{id,name}（屏幕或某个窗口）
+    const chosen = rec && rec.source
+    if (chosen && chosen.id) return chosen
     if (typeof this.captureSource === 'function') return await this.captureSource()
     const { desktopCapturer, screen } = require('electron')
     const sources = await desktopCapturer.getSources({
@@ -165,7 +168,7 @@ class ScreenRecorder {
         callback(null)
         return
       }
-      this._chooseSource().then((source) => {
+      this._chooseSource(rec).then((source) => {
         callback({
           video: { id: String(source.id), name: String(source.name || '主屏幕') },
           // 不请求麦克风；只录制系统播放声音。音频不可用时由采集页降级为无声。
@@ -251,15 +254,19 @@ class ScreenRecorder {
     win.webContents.send('recorder:start', {})
   }
 
-  async start() {
+  async start(options = {}) {
     if (this.current) {
       return publicFailure(this.current.phase === 'stopping' ? 'STOPPING' : 'ALREADY_RECORDING')
     }
     this.lastResult = null
+    const wanted = options && options.source && options.source.id
+      ? { id: String(options.source.id), name: String(options.source.name || '所选窗口') }
+      : null
     const rec = {
       phase: 'starting',
       started: deferred(),
       finished: deferred(),
+      source: wanted,
       handle: null,
       filePath: '',
       bytes: 0,
